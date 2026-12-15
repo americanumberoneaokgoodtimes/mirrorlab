@@ -20,9 +20,9 @@ uv run --with fastapi --with uvicorn --with python-multipart --with opencv-pytho
 # GPU extras (RAFT flow, Retinexformer): add --with torch --with torchvision --with einops --with huggingface-hub
 ```
 
-`GET /` serves `index.html` from the script's directory, so open http://127.0.0.1:8000. You can also open `index.html` directly as a file (origin `null` is in the default CORS list).
+`GET /` serves `index.html` from the script's directory, so open http://127.0.0.1:8000. You can also open `index.html` directly as a file (the backend refuses origin `null` unless started with `--allow-file-origin`).
 
-CLI flags: `--runs-dir` (default `./runs`, relative to the CWD and not to the script), `--api-token`, `--max-concurrent-jobs`, `--max-runs-gb`, `--cors-origins`. Matching env vars: `MIRRORLAB_API_TOKEN`, `MIRRORLAB_MAX_RUNS_GB`, `MIRRORLAB_CORS_ORIGINS`. External model code is found through `MIRRORLAB_RETINEXFORMER_DIR` / `MIRRORLAB_WINDOWSEAT_DIR`, or through `Retinexformer/` and `windowseat-reflection-removal/` next to the script. ffmpeg/ffprobe are optional; the code falls back to OpenCV and a pure-Python MJPEG slicer.
+CLI flags: `--runs-dir` (default `./runs`, relative to the CWD and not to the script), `--api-token`, `--max-concurrent-jobs`, `--max-runs-gb`, `--cors-origins`, `--allow-file-origin`. Matching env vars: `MIRRORLAB_API_TOKEN`, `MIRRORLAB_MAX_RUNS_GB`, `MIRRORLAB_CORS_ORIGINS`. External model code is found through `MIRRORLAB_RETINEXFORMER_DIR` / `MIRRORLAB_WINDOWSEAT_DIR`, or through `Retinexformer/` and `windowseat-reflection-removal/` next to the script. ffmpeg/ffprobe are optional; the code falls back to OpenCV and a pure-Python MJPEG slicer.
 
 There are no tests in the repo. To check changes, run `python -m py_compile MirrorLab.py` and `node --check` on the page's script, start the server and use the UI, or curl `/api/health`.
 

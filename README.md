@@ -24,8 +24,11 @@ optional but recommended.
 | `--runs-dir` | | `./runs` (relative to the current directory) |
 | `--api-token` | `MIRRORLAB_API_TOKEN` | none |
 | `--max-runs-gb` | `MIRRORLAB_MAX_RUNS_GB` | see `--help` |
-| `--cors-origins` | `MIRRORLAB_CORS_ORIGINS` | localhost, 127.0.0.1 and `null` |
+| `--cors-origins` | `MIRRORLAB_CORS_ORIGINS` | localhost and 127.0.0.1 on the bound port |
+| `--allow-file-origin` | | off; adds origin `null` so `index.html` opened as a file (or a sandboxed iframe) can use the API |
 | `--max-concurrent-jobs` | | `1` |
+
+Cross-origin requests from foreign or `null` origins get 403 (same-origin, including via a LAN address, always works), and on a loopback bind a non-loopback `Host` header gets 400. When binding to a non-loopback host the Host check is off, so `--api-token` is then required in practice.
 
 `runs/` holds uploaded evidence. Back it up and delete from it deliberately.
 

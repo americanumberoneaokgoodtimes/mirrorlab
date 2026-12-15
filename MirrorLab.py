@@ -73,7 +73,8 @@ import uvicorn
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from urllib.parse import urlsplit
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field, field_validator, model_validator
 
@@ -159,8 +160,7 @@ RUNS_DIR.mkdir(parents=True, exist_ok=True)
 DEFAULT_CORS_ORIGINS = [
     "http://127.0.0.1:8000",
     "http://localhost:8000",
-    "null",
-]
+]  # "null" (file:// pages, sandboxed iframes) only with --allow-file-origin
 API_TOKEN: str | None = os.environ.get("MIRRORLAB_API_TOKEN") or None
 MAX_RUNS_GB: float | None = (
     float(os.environ["MIRRORLAB_MAX_RUNS_GB"])
@@ -5219,13 +5219,6 @@ class UploadSizeLimitMiddleware:
 
 
 app.add_middleware(UploadSizeLimitMiddleware)
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=_initial_cors_origins(),
-    allow_credentials=False,
-    allow_methods=["GET", "POST", "DELETE", "OPTIONS"],
-    allow_headers=["Content-Type", "Authorization", "X-MirrorLab-Token"],
-)
 
 
 @app.middleware("http")
@@ -5247,11 +5240,83 @@ async def api_token_guard(request: Request, call_next: Any) -> Any:
     return await call_next(request)
 
 
-def configure_cors_origins(origins: list[str]) -> None:
-    app.user_middleware = [
-        m for m in app.user_middleware if m.cls is not CORSMiddleware
-    ]
-    app.add_middleware(
+ALLOWED_ORIGINS: list[str] = _initial_cors_origins()
+LOOPBACK_HOST_HEADERS = {"127.0.0.1", "localhost", "[::1]"}
+RESTRICT_HOST = True  # loopback bind: accept only loopback Host headers (DNS rebinding)
+
+
+def _split_host_header(value: str) -> str:
+    value = value.strip().lower()
+    if value.startswith("["):
+        return value[: value.find("]") + 1] if "]" in value else value
+    return value.split(":", 1)[0]
+
+
+class HostGuardMiddleware:
+    """Answer 400 to a Host header that is not loopback while the server is bound to loopback."""
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] in ("http", "websocket") and RESTRICT_HOST:
+            host = dict(scope.get("headers") or []).get(b"host", b"").decode("latin-1")
+            if _split_host_header(host) not in LOOPBACK_HOST_HEADERS:
+                await PlainTextResponse("Invalid host header", status_code=400)(scope, receive, send)
+                return
+        await self.app(scope, receive, send)
+
+
+class OriginGuardMiddleware:
+    """Refuse requests from a foreign or null Origin, so a web page cannot use this server.
+
+    An Origin equal to the request's own Host (the UI served by this backend) is same-origin and
+    always passes. /api/health stays readable; any other /api route, and any state-changing
+    request, needs an allowed Origin when an Origin header is present. Requests without an
+    Origin header (curl, scripts, same-origin GET) are unaffected.
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope["type"] == "http":
+            headers = dict(scope.get("headers") or [])
+            origin = headers.get(b"origin", b"").decode("latin-1")
+            method = scope.get("method", "GET")
+            path = scope.get("path", "")
+            if origin and method != "OPTIONS" and origin not in ALLOWED_ORIGINS:
+                host = headers.get(b"host", b"").decode("latin-1").strip().lower()
+                same_origin = origin != "null" and urlsplit(origin).netloc.lower() == host and bool(host)
+                guarded = (path.startswith("/api/") and path != "/api/health") or method not in ("GET", "HEAD")
+                if guarded and not same_origin:
+                    await JSONResponse(
+                        status_code=403,
+                        content={
+                            "detail": f"Cross-origin request from {origin!r} refused. Allow it with "
+                            "--cors-origins (or --allow-file-origin for file:// pages)."
+                        },
+                    )(scope, receive, send)
+                    return
+        await self.app(scope, receive, send)
+
+
+def configure_security(
+    origins: list[str], allow_file_origin: bool = False, restrict_host: bool = True
+) -> None:
+    """Set the allowed origins and Host policy, and rebuild the stack with CORS outermost."""
+    global ALLOWED_ORIGINS, RESTRICT_HOST
+    origins = [o for o in origins if o != "null"]
+    if allow_file_origin:
+        origins.append("null")
+    ALLOWED_ORIGINS = origins
+    RESTRICT_HOST = restrict_host
+    ours = (CORSMiddleware, HostGuardMiddleware, OriginGuardMiddleware)
+    app.middleware_stack = None  # allow re-adding after the app has started
+    app.user_middleware = [m for m in app.user_middleware if m.cls not in ours]
+    app.add_middleware(OriginGuardMiddleware)
+    app.add_middleware(HostGuardMiddleware)
+    app.add_middleware(  # added last = outermost, so 400/401/403 answers carry CORS headers too
         CORSMiddleware,
         allow_origins=origins,
         allow_credentials=False,
@@ -5259,6 +5324,13 @@ def configure_cors_origins(origins: list[str]) -> None:
         allow_headers=["Content-Type", "Authorization", "X-MirrorLab-Token"],
     )
     app.middleware_stack = None
+
+
+def configure_cors_origins(origins: list[str]) -> None:
+    configure_security(origins, allow_file_origin="null" in origins, restrict_host=RESTRICT_HOST)
+
+
+configure_security(ALLOWED_ORIGINS)  # also applies under `uvicorn MirrorLab:app`
 
 
 def _analyze_uploaded_media(
@@ -5749,7 +5821,12 @@ def main() -> None:
     parser.add_argument(
         "--cors-origins",
         default=None,
-        help="Comma-separated allowed CORS origins (default: $MIRRORLAB_CORS_ORIGINS, else localhost, 127.0.0.1 on bound port, and null)",
+        help="Comma-separated allowed CORS origins (default: $MIRRORLAB_CORS_ORIGINS, else localhost and 127.0.0.1 on the bound port)",
+    )
+    parser.add_argument(
+        "--allow-file-origin",
+        action="store_true",
+        help="Also allow origin 'null' (index.html opened as a file, or any sandboxed iframe). Use with --api-token",
     )
     parser.add_argument(
         "--api-token",
@@ -5787,9 +5864,12 @@ def main() -> None:
         origins = [
             f"http://127.0.0.1:{args.port}",
             f"http://localhost:{args.port}",
-            "null",
         ]
-    configure_cors_origins(origins)
+    configure_security(
+        origins,
+        allow_file_origin=args.allow_file_origin or "null" in origins,
+        restrict_host=args.host in LOOPBACK_HOSTS,
+    )
 
     if args.host not in LOOPBACK_HOSTS and not API_TOKEN:
         logger.warning(
