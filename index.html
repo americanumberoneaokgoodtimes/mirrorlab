@@ -379,7 +379,7 @@
               </div>
             </label>
             <div class="pt-1 border-t border-lab-800/80 text-[10px]">
-              <div class="flex justify-between text-slate-400"><span>Sensitivity</span><span id="val-b9-sens" class="font-mono text-sky-300">1.3×</span></div>
+              <div class="flex justify-between text-slate-400"><span title="Scales the heat-map overlay only; detection thresholds are fixed (z, contrast, texture floor).">Heat-map gain</span><span id="val-b9-sens" class="font-mono text-sky-300">1.3×</span></div>
               <input id="param-b9-sens" type="range" min="0.5" max="2.5" step="0.1" value="1.3" class="w-full h-1" />
             </div>
           </div>
@@ -3098,6 +3098,8 @@
 
       const B9_Z_MIN = 8;
       const B9_CONTRAST_MIN = 12;
+      const B9_TEXTURE_PCT = 99;
+      const B9_TEXTURE_RATIO = 3;
       const B9_REF_WIDTH = 440;
       const B9_RADII = [6, 12, 20];
       const B9_MIN_DIST = 28;
@@ -3133,7 +3135,7 @@
         const iiLum = buildIntegralImage(meanLum, w, h);
         const iiChr = buildIntegralImage(meanChroma, w, h);
         const scoreMap = new Float32Array(n);
-        const contrastMap = new Float32Array(n);
+        const signedMap = new Float32Array(n);
         const bestRad = new Uint16Array(n).fill(radii[1]);
         const valid = h > 2 * margin && w > 2 * margin;
 
@@ -3160,7 +3162,9 @@
               );
               const symWeight = 1.0 / (1.0 + rimStd / 28.0);
 
-              const lumTerm = (Math.max(0, avgRing - avgIn) * 1.25 + Math.max(0, avgIn - avgRing) * 0.7) * symWeight;
+              const diff = avgRing - avgIn;
+              const lumSigned = (diff > 0 ? 1.25 * diff : 0.7 * diff) * symWeight;
+              const lumTerm = Math.abs(lumSigned);
               const sumChrIn = boxSumIntegral(iiChr, w, x - rIn, y - rIn, x + rIn, y + rIn);
               const sumChrTot = boxSumIntegral(iiChr, w, x - rOut, y - rOut, x + rOut, y + rOut);
               const chrIn = sumChrIn / areaIn;
@@ -3171,7 +3175,7 @@
               const p = y * w + x;
               if (sc > scoreMap[p]) {
                 scoreMap[p] = sc;
-                contrastMap[p] = lumTerm;
+                signedMap[p] = lumSigned;
                 bestRad[p] = rIn;
               }
             }
@@ -3179,12 +3183,14 @@
         }
 
         const candidates = [];
-        let peakRaw = 0, peakZ = 0, median = 0, madSigma = 0;
+        let peakRaw = 0, peakZ = 0, median = 0, madSigma = 0, textureFloor = 0;
         if (valid) {
+          // z is taken on the UNRECTIFIED signed contrast: zero-mean noise then has median ~0 and a
+          // real spread, so z measures significance (the rectified map is mostly zeros).
           const inner = new Float32Array((h - 2 * margin) * (w - 2 * margin));
           let k = 0;
           for (let y = margin; y < h - margin; y++) {
-            for (let x = margin; x < w - margin; x++) inner[k++] = scoreMap[y * w + x];
+            for (let x = margin; x < w - margin; x++) inner[k++] = signedMap[y * w + x];
           }
           const medianOf = (arr) => {
             const s = Float32Array.from(arr).sort();
@@ -3195,19 +3201,32 @@
           const dev = new Float32Array(inner.length);
           for (let i = 0; i < inner.length; i++) dev[i] = Math.abs(inner[i] - median);
           madSigma = Math.max(1.4826 * medianOf(dev), 1e-3);
-          for (let i = 0; i < inner.length; i++) if (inner[i] > peakRaw) peakRaw = inner[i];
-          peakZ = (peakRaw - median) / madSigma;
+          let maxDev = 0;
+          const absInner = new Float32Array(inner.length);
+          for (let i = 0; i < inner.length; i++) {
+            absInner[i] = Math.abs(inner[i]);
+            if (absInner[i] > peakRaw) peakRaw = absInner[i];
+            if (dev[i] > maxDev) maxDev = dev[i];
+          }
+          peakZ = maxDev / madSigma;
+          absInner.sort();
+          const pos = (B9_TEXTURE_PCT / 100) * (absInner.length - 1);
+          const lo = Math.floor(pos);
+          textureFloor = absInner[lo] + (absInner[Math.min(lo + 1, absInner.length - 1)] - absInner[lo]) * (pos - lo);
 
-          const work = Float32Array.from(scoreMap);
+          // Candidates are ranked by luminance contrast; colour never ranks one.
+          const work = new Float32Array(n);
+          for (let p = 0; p < n; p++) work[p] = Math.abs(signedMap[p]);
           for (let c = 0; c < 3; c++) {
             let bestP = -1, bestVal = 0;
             for (let p = 0; p < n; p++) {
               if (work[p] > bestVal) { bestVal = work[p]; bestP = p; }
             }
             if (bestP === -1) break;
-            const z = (bestVal - median) / madSigma;
-            const contrast = contrastMap[bestP];
-            if (z < B9_Z_MIN || contrast < B9_CONTRAST_MIN) break;
+            if (bestVal <= 0) break;
+            const contrast = Math.abs(signedMap[bestP]);
+            const z = Math.abs(signedMap[bestP] - median) / madSigma;
+            if (z < B9_Z_MIN || contrast < B9_CONTRAST_MIN || contrast < B9_TEXTURE_RATIO * textureFloor) break;
             const cx = bestP % w, cy = Math.floor(bestP / w);
             let srcXy = null;
             if (rectToSource) {
@@ -3256,8 +3275,9 @@
         return {
           outFrames, candidates, peakScore: Number(peakRaw.toFixed(2)), peakZ: Number(peakZ.toFixed(2)),
           scoreMedian: Number(median.toFixed(3)), scoreSigma: Number(madSigma.toFixed(3)),
+          textureFloor: Number(textureFloor.toFixed(3)),
           thresholds: {
-            z_min: B9_Z_MIN, contrast_min: B9_CONTRAST_MIN, radii_scale: Number(scale.toFixed(4)),
+            z_min: B9_Z_MIN, contrast_min: B9_CONTRAST_MIN, texture_pct: B9_TEXTURE_PCT, texture_ratio: B9_TEXTURE_RATIO, radii_scale: Number(scale.toFixed(4)),
             radii: radii, min_dist: minDist, reference_width: B9_REF_WIDTH,
           },
         };
@@ -3610,7 +3630,7 @@
               H[3] + cropOrigin[1] * H[6], H[4] + cropOrigin[1] * H[7], H[5] + cropOrigin[1] * H[8],
               H[6], H[7], H[8],
             ];
-            const { outFrames, candidates, peakScore, peakZ, thresholds, scoreMedian, scoreSigma } =
+            const { outFrames, candidates, peakScore, peakZ, thresholds, scoreMedian, scoreSigma, textureFloor } =
               runLensGlintDetector(rpcaVideoFrames, rectW, rectH, sens, rectToSource);
             b9VideoFrames = outFrames;
             outputs.push({
@@ -3630,8 +3650,9 @@
                 thresholds,
                 score_median: scoreMedian,
                 score_sigma: scoreSigma,
-                score_units: 'luminance levels (raw, not normalised by the clip maximum); z = (raw - median) / (1.4826 MAD)',
-                source_xy_mapping: 'rectification homography (rectified -> source frame pixels, reference frame)',
+                texture_floor: textureFloor,
+                score_units: 'symmetry-weighted luminance contrast in levels (x1.25 dark cavity, x0.7 glint; not normalised by the clip maximum); z = |signed contrast - median| / (1.4826 MAD) over the signed (unrectified) map; a candidate also needs contrast >= texture_ratio x the texture_pct percentile of |signed contrast|',
+                source_xy_mapping: 'rectification homography; decoded-frame pixels in the reference frame (depends on analysis_res / decode width)',
                 sensitivity_affects: 'heat-map gain only (detection thresholds are fixed)',
               },
             });

@@ -89,3 +89,80 @@ test('metrics record thresholds and the radius scale', () => {
   assert.equal(r.thresholds.radii_scale, 1);
   assert.deepEqual([...r.thresholds.radii], [6, 12, 20]);
 });
+
+// ---- false-positive controls: structured backgrounds must not produce candidates ----------------
+const clamp = (v) => Math.max(0, Math.min(255, Math.round(v)));
+function fromPlane(planes, n) { // planes: array of 3 Float32Array(W*H) per frame, offsets around 128
+  return planes.map((pl) => {
+    const d = new Uint8ClampedArray(W * H * 4);
+    for (let p = 0; p < W * H; p++) {
+      for (let c = 0; c < 3; c++) d[p * 4 + c] = clamp(128 + pl[c][p]);
+      d[p * 4 + 3] = 255;
+    }
+    return d;
+  });
+}
+function whiteClip(seed, sigma, n = 1) {
+  const g = rng(seed);
+  return fromPlane(Array.from({ length: n }, () => [0, 1, 2].map(() => Float32Array.from({ length: W * H }, () => sigma * g()))));
+}
+function blockClip(seed, sigDc, n = 1, bs = 8) {
+  const g = rng(seed);
+  const bw = Math.ceil(W / bs), bh = Math.ceil(H / bs);
+  const dc = Float32Array.from({ length: bw * bh }, () => sigDc * g());
+  return fromPlane(Array.from({ length: n }, () => [0, 1, 2].map(() => {
+    const a = new Float32Array(W * H);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) a[y * W + x] = dc[Math.floor(y / bs) * bw + Math.floor(x / bs)] + (sigDc / 2) * g();
+    return a;
+  })));
+}
+function blurPlane(src) { // separable gaussian sigma 2, gain 4 (as cv2.GaussianBlur(sigma 2) * 4 in the Python test)
+  const K = []; let s = 0;
+  for (let i = -6; i <= 6; i++) { const v = Math.exp(-(i * i) / 8); K.push(v); s += v; }
+  const tmp = new Float32Array(W * H), out = new Float32Array(W * H);
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let a = 0; for (let i = -6; i <= 6; i++) a += K[i + 6] * src[y * W + Math.min(W - 1, Math.max(0, x + i))];
+    tmp[y * W + x] = a / s;
+  }
+  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+    let a = 0; for (let i = -6; i <= 6; i++) a += K[i + 6] * tmp[Math.min(H - 1, Math.max(0, y + i)) * W + x];
+    out[y * W + x] = 4 * a / s;
+  }
+  return out;
+}
+function blurredClip(seed, sigma) {
+  const g = rng(seed);
+  return fromPlane([[0, 1, 2].map(() => blurPlane(Float32Array.from({ length: W * H }, () => sigma * g())))]);
+}
+
+for (const sigma of [2, 5, 10, 20]) {
+  test('white noise sigma ' + sigma + ' is rejected by z alone and by contrast', () => {
+    const r = run(whiteClip(1, sigma));
+    assert.equal(r.candidates.length, 0, JSON.stringify(r.candidates));
+    assert.ok(r.peakZ < 8, 'peak z ' + r.peakZ);
+  });
+}
+for (const sigDc of [5, 10, 20]) {
+  test('block DC structure sigma ' + sigDc + ' is not a candidate', () => {
+    const r = run(blockClip(1, sigDc));
+    assert.equal(r.candidates.length, 0, JSON.stringify([r.candidates, r.peakZ, r.peakScore, r.textureFloor]));
+  });
+}
+for (const sigma of [10, 20]) {
+  test('blurred noise sigma ' + sigma + ' is not a candidate', () => {
+    const r = run(blurredClip(1, sigma));
+    assert.equal(r.candidates.length, 0, JSON.stringify([r.candidates, r.peakZ, r.peakScore, r.textureFloor]));
+  });
+}
+test('the true lens is still found on moderate block texture (sigma_dc 5)', () => {
+  const r = run(addLens(blockClip(1, 5)));
+  assert.equal(r.candidates.length, 1, JSON.stringify(r.candidates));
+  const c = r.candidates[0];
+  assert.ok(Math.abs(c.x - CX) <= 4 && Math.abs(c.y - CY) <= 4);
+  assert.ok(c.score >= 3 * r.textureFloor);
+});
+test('metrics record the texture gate', () => {
+  const r = run(noiseClip());
+  assert.equal(r.thresholds.texture_ratio, 3);
+  assert.equal(r.thresholds.texture_pct, 99);
+});

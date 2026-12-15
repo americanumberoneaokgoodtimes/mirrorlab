@@ -4696,7 +4696,9 @@ def run_b8_ghost_deconv(
 # Branch B9: Multi-Scale Lens Glint & Dark-Cavity Anomaly Detector
 # ==============================================================================
 B9_Z_MIN = 8.0  # robust z of the raw score against the clip's own score map
-B9_CONTRAST_MIN = 12.0  # luminance contrast in 8-bit levels (colour alone never qualifies)
+B9_CONTRAST_MIN = 12.0  # symmetry-weighted luminance contrast in levels (colour alone never qualifies)
+B9_TEXTURE_PCT = 99.0  # percentile of |signed contrast| over the interior = the clip's own texture floor
+B9_TEXTURE_RATIO = 3.0  # a candidate's contrast must exceed this many texture floors (block/compression structure)
 B9_REF_WIDTH = 440.0  # the radii below are defined at this rectified width
 B9_RADII = (6, 12, 20)
 B9_MIN_DIST = 28
@@ -4726,18 +4728,23 @@ def run_b9_lens_glint(
     min_dist = max(4, int(round(B9_MIN_DIST * scale)))
     margin = int(round(max(radii) * 1.85))
 
-    acc = np.zeros((h, w, 3), dtype=np.float64)  # streaming mean: one frame in memory at a time
+    # Same definitions as the browser engine: mean of the per-frame luma and of the per-frame
+    # chroma (max - min), both unquantised float.
+    acc_lum = np.zeros((h, w), dtype=np.float64)  # streaming: one frame in memory at a time
+    acc_chr = np.zeros((h, w), dtype=np.float64)
     for f in source_frames:
         if cancel_check is not None:
             cancel_check()
-        acc += f
-    mean_bgr = (acc / max(1, len(source_frames))).astype(np.float32)
-    del acc
-    mean_lum = cv2.cvtColor(np.clip(mean_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
-    mean_chroma = np.max(mean_bgr, axis=2) - np.min(mean_bgr, axis=2)
+        ff = np.asarray(f, dtype=np.float64)
+        acc_lum += 0.299 * ff[:, :, 2] + 0.587 * ff[:, :, 1] + 0.114 * ff[:, :, 0]
+        acc_chr += ff.max(axis=2) - ff.min(axis=2)
+    n_fr = max(1, len(source_frames))
+    mean_lum = (acc_lum / n_fr).astype(np.float32)
+    mean_chroma = (acc_chr / n_fr).astype(np.float32)
+    del acc_lum, acc_chr
 
     score_map = np.zeros((h, w), dtype=np.float32)  # raw map: luminance contrast + local chroma excess
-    contrast_map = np.zeros((h, w), dtype=np.float32)  # luminance-only part of the winning scale
+    signed_map = np.zeros((h, w), dtype=np.float32)  # signed weighted contrast of the winning scale (+ dark cavity, - glint)
     best_rad = np.full((h, w), radii[1], dtype=np.int32)
     valid = h > 2 * margin and w > 2 * margin
 
@@ -4765,36 +4772,46 @@ def run_b9_lens_glint(
         rim_std = np.std(np.stack([l_l, l_r, l_t, l_b], axis=0), axis=0)
         sym_w = 1.0 / (1.0 + rim_std / 28.0)
 
-        lum_term = (np.maximum(0.0, avg_ring - avg_in) * 1.25 + np.maximum(0.0, avg_in - avg_ring) * 0.7) * sym_w
+        diff = avg_ring - avg_in
+        lum_signed = np.where(diff > 0, 1.25 * diff, 0.7 * diff) * sym_w
+        lum_term = np.abs(lum_signed)
         chroma_term = np.maximum(0.0, chr_in - chr_ring) * 0.35 * sym_w
         sc = lum_term + chroma_term
 
         better = sc > score_map
         score_map = np.where(better, sc, score_map)
-        contrast_map = np.where(better, lum_term, contrast_map)
+        signed_map = np.where(better, lum_signed, signed_map)
         best_rad = np.where(better, r_in, best_rad)
 
     candidates: list[dict[str, Any]] = []
     peak_raw = 0.0
     peak_z = 0.0
-    median = mad_sigma = 0.0
+    median = mad_sigma = texture_floor = 0.0
     if valid:
         score_map[:margin, :] = 0
         score_map[-margin:, :] = 0
         score_map[:, :margin] = 0
         score_map[:, -margin:] = 0
-        inner = score_map[margin:-margin, margin:-margin]
+        signed_map[:margin, :] = 0
+        signed_map[-margin:, :] = 0
+        signed_map[:, :margin] = 0
+        signed_map[:, -margin:] = 0
+        # z is taken on the UNRECTIFIED signed contrast: zero-mean noise then has median ~0 and a real
+        # spread, so z measures significance (the rectified map is mostly zeros and gives a tiny MAD).
+        inner = signed_map[margin:-margin, margin:-margin]
         median = float(np.median(inner))
         mad_sigma = max(1.4826 * float(np.median(np.abs(inner - median))), 1e-3)
-        peak_raw = float(np.max(inner))
-        peak_z = (peak_raw - median) / mad_sigma
-        work = score_map.copy()
+        texture_floor = float(np.percentile(np.abs(inner), B9_TEXTURE_PCT))
+        peak_raw = float(np.max(np.abs(inner)))
+        peak_z = float(np.max(np.abs(inner - median))) / mad_sigma
+        work = np.abs(signed_map)  # candidates are ranked by luminance contrast; colour never ranks one
         for _ in range(B9_MAX_CANDIDATES):
             py, px = np.unravel_index(np.argmax(work), work.shape)
-            raw = float(work[py, px])
-            z = (raw - median) / mad_sigma
-            contrast = float(contrast_map[py, px])
-            if z < B9_Z_MIN or contrast < B9_CONTRAST_MIN:
+            if float(work[py, px]) <= 0.0:
+                break
+            contrast = abs(float(signed_map[py, px]))
+            z = abs(float(signed_map[py, px]) - median) / mad_sigma
+            if z < B9_Z_MIN or contrast < B9_CONTRAST_MIN or contrast < B9_TEXTURE_RATIO * texture_floor:
                 break
             src_xy = None
             if rect_to_source is not None:
@@ -4852,13 +4869,23 @@ def run_b9_lens_glint(
             "candidates": candidates,
             "thresholds": {
                 "z_min": B9_Z_MIN, "contrast_min": B9_CONTRAST_MIN,
+                "texture_pct": B9_TEXTURE_PCT, "texture_ratio": B9_TEXTURE_RATIO,
                 "radii_scale": round(scale, 4), "radii": radii, "min_dist": min_dist,
                 "reference_width": int(B9_REF_WIDTH),
             },
+            "texture_floor": round(texture_floor, 3),
             "score_median": round(median, 3),
             "score_sigma": round(mad_sigma, 3),
-            "score_units": "luminance levels (raw, not normalised by the clip maximum); z = (raw - median) / (1.4826 MAD)",
-            "source_xy_mapping": "inverse B1 rectification homography" if rect_to_source is not None else "unavailable",
+            "score_units": (
+                "symmetry-weighted luminance contrast in levels (x1.25 dark cavity, x0.7 glint; not normalised by the "
+                "clip maximum); z = |signed contrast - median| / (1.4826 MAD) over the signed (unrectified) map; "
+                "a candidate also needs contrast >= texture_ratio x the texture_pct percentile of |signed contrast|"
+            ),
+            "source_xy_mapping": (
+                "inverse B1 rectification homography; decoded-frame pixels in the reference frame (depends on "
+                "analysis_res / decode width)"
+                if rect_to_source is not None else "unavailable"
+            ),
             "sensitivity_affects": "heat-map gain only (detection thresholds are fixed)",
         },
     }

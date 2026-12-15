@@ -77,3 +77,94 @@ def test_metrics_record_the_thresholds_and_radius_scale(M, tmp_path):
     assert m["thresholds"]["z_min"] == 8 and m["thresholds"]["contrast_min"] == 12
     assert m["thresholds"]["radii_scale"] == 1.0
     assert m["thresholds"]["radii"] == [6, 12, 20]
+
+
+# ---- false-positive controls: structured backgrounds must not produce candidates --------------
+
+import pytest
+
+
+def block_dc(rng, sig, bs=8):
+    return rng.normal(0, sig, (H // bs + 1, W // bs + 1)).repeat(bs, 0).repeat(bs, 1)[:H, :W]
+
+
+def block_clip(n, sig_dc, seed):
+    rng = np.random.default_rng(seed)
+    return np.clip(128 + block_dc(rng, sig_dc)[None, :, :, None] + rng.normal(0, sig_dc / 2, (n, H, W, 3)), 0, 255)
+
+
+def blurred_clip(n, sig, seed):
+    rng = np.random.default_rng(seed)
+    noise = rng.normal(0, sig, (n, H, W, 3)).astype(np.float32)
+    return np.clip(128 + np.stack([cv2.GaussianBlur(f, (0, 0), 2.0) * 4 for f in noise]), 0, 255)
+
+
+@pytest.mark.parametrize("n", [1, 4])
+@pytest.mark.parametrize("sigma", [2, 5, 10, 20])
+def test_white_noise_is_rejected_by_z_alone_and_by_contrast(M, tmp_path, n, sigma):
+    for seed in (1, 2):
+        m = run(M, tmp_path / f"s{seed}", np.clip(128 + np.random.default_rng(seed).normal(0, sigma, (n, H, W, 3)), 0, 255))
+        assert m["candidate_count"] == 0, m["candidates"]
+        assert m["peak_z"] < 8, m["peak_z"]  # z alone rejects it (measured max 6.0 at sigma 20, N=1)
+
+
+@pytest.mark.parametrize("n", [1, 4])
+@pytest.mark.parametrize("sigma_dc", [5, 10, 20])
+def test_block_dc_structure_is_not_a_candidate(M, tmp_path, n, sigma_dc):
+    for seed in (1, 2):
+        m = run(M, tmp_path / f"s{seed}", block_clip(n, sigma_dc, seed))
+        assert m["candidate_count"] == 0, (m["candidates"], m["peak_z"], m["peak_score"], m["texture_floor"])
+
+
+@pytest.mark.parametrize("sigma", [10, 20])
+def test_blurred_noise_is_not_a_candidate(M, tmp_path, sigma):
+    for n in (1, 4):
+        m = run(M, tmp_path / f"n{n}", blurred_clip(n, sigma, 1))
+        assert m["candidate_count"] == 0, (m["candidates"], m["peak_z"], m["peak_score"], m["texture_floor"])
+
+
+@pytest.mark.parametrize("n", [1, 4])
+def test_true_lens_is_still_found_on_moderate_block_texture(M, tmp_path, n):
+    m = run(M, tmp_path, add_lens(block_clip(n, 5, 1)))
+    assert m["candidate_count"] == 1, m["candidates"]
+    c = m["candidates"][0]
+    assert abs(c["x"] - CX) <= 4 and abs(c["y"] - CY) <= 4
+    assert c["score"] >= 3 * m["texture_floor"]
+
+
+def test_thresholds_document_the_texture_gate_and_units(M, tmp_path):
+    m = run(M, tmp_path, noise_clip())
+    assert m["thresholds"]["texture_ratio"] == 3 and m["thresholds"]["texture_pct"] == 99
+    assert "symmetry-weighted" in m["score_units"]
+    assert "decoded-frame" in m["source_xy_mapping"] or m["source_xy_mapping"] == "unavailable"
+
+
+def parity_clip():
+    """Deterministic noiseless clip; helpers/b9_dump.mjs builds the same one from the same formula."""
+    yy, xx = np.mgrid[0:H, 0:W]
+    v = np.round(100 + 0.05 * xx + 0.03 * yy)
+    d = np.hypot(xx - 220, yy - 165)
+    v[(d >= 5) & (d <= 11)] = 40
+    v[164:167, 219:222] = 255
+    return np.repeat(np.repeat(v[None, :, :, None], 3, 3), 2, 0)
+
+
+def test_python_and_browser_engines_agree_on_the_same_clip(M, tmp_path):
+    import json
+    import shutil
+    import subprocess
+    from pathlib import Path
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    helper = Path(__file__).parent / "helpers" / "b9_dump.mjs"
+    out = subprocess.run([node, str(helper)], capture_output=True, text=True, timeout=600, check=True).stdout
+    js = json.loads(out)
+    py = run(M, tmp_path, parity_clip())
+    assert py["candidate_count"] == len(js["candidates"]) == 1
+    a, b = py["candidates"][0], js["candidates"][0]
+    assert abs(a["x"] - b["x"]) <= 1 and abs(a["y"] - b["y"]) <= 1
+    assert a["score"] == pytest.approx(b["score"], rel=0.05)
+    assert a["z"] == pytest.approx(b["z"], rel=0.05)
+    assert py["thresholds"]["radii"] == js["thresholds"]["radii"]
