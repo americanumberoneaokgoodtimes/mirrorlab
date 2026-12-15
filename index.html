@@ -78,7 +78,7 @@
           <button id="btn-delete-remote-run" type="button" class="hidden px-2 py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-[11px] font-mono text-rose-300 border border-rose-500/30 transition" title="Delete current remote workspace on Linux backend to reclaim disk space">Delete Run</button>
         </div>
 
-        <label class="cursor-pointer px-3 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-lab-950 font-semibold text-xs transition shadow-md shadow-cyan-950/50 flex items-center gap-1.5">
+        <label id="lbl-file-upload" class="cursor-pointer px-3 py-1.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-lab-950 font-semibold text-xs transition shadow-md shadow-cyan-950/50 flex items-center gap-1.5">
           <svg class="w-4 h-4" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
             <path stroke-linecap="round" stroke-linejoin="round" d="M3 16.5v2.25A2.25 2.25 0 005.25 21h13.5A2.25 2.25 0 0021 18.75V16.5m-13.5-9L12 3m0 0l4.5 4.5M12 3v13.5" />
           </svg>
@@ -1438,8 +1438,8 @@
       $('progress-bar').style.width = `${Math.min(100, Math.max(0, pct))}%`;
     }
 
-    function clearArtifactsAndRevokeUrls() {
-      for (const a of state.artifacts) {
+    function revokeArtifactUrls(artifacts) {
+      for (const a of artifacts) {
         if (a.isObjectUrl && a.dataUrl) {
           try { URL.revokeObjectURL(a.dataUrl); } catch (_) {}
         }
@@ -1447,8 +1447,51 @@
           try { URL.revokeObjectURL(a.videoUrl); } catch (_) {}
         }
       }
+    }
+
+    function clearArtifactsAndRevokeUrls() {
+      revokeArtifactUrls(state.artifacts);
       state.artifacts = [];
       _imgCache.clear();
+    }
+
+    // Swaps in a finished run's results. Until then the previous ones stay, with their manifest.
+    function publishRunResults(artifacts, manifest, fps) {
+      clearArtifactsAndRevokeUrls();
+      state.artifacts = artifacts;
+      state.manifest = manifest;
+      state.processedFps = fps;
+      $('manifest-preview').textContent = JSON.stringify(manifest, null, 2);
+      populateResultsTab();
+      switchTab('results');
+    }
+
+    // The source a run's results are attributed to, fixed at the moment the run starts.
+    function snapshotSource() {
+      const { source_fps, source_fps_origin } = sourceFpsProvenance();
+      return Object.freeze({
+        sha256: state.uploadedSha,
+        fileName: state.uploadedFile ? state.uploadedFile.name : 'synthetic_two_way_mirror.sim',
+        fps: source_fps,
+        fpsOrigin: source_fps_origin,
+        sourceMode: state.sourceMode,
+        generation: state.uploadGeneration,
+      });
+    }
+
+    function assertSameSource(generation) {
+      if (generation !== state.uploadGeneration) throw new Error('The source changed during the run.');
+    }
+
+    // While a run is active, the controls that would load or re-slice a source are off.
+    function setRunActive(active) {
+      state.runActive = active;
+      for (const id of ['btn-run-pipeline', 'file-upload-input', 'btn-load-demo', 'btn-recover-demo',
+        'btn-reimport-range', 'sim-preset', 'sim-trans', 'sim-ghost', 'sim-parallax', 'sim-noise']) {
+        $(id).disabled = active;
+      }
+      $('lbl-file-upload').style.opacity = active ? '0.5' : '';
+      $('btn-load-demo').style.opacity = active ? '0.5' : '';
     }
 
     function terminateActiveWorker(reason = 'Cancelled by user.') {
@@ -1514,7 +1557,7 @@
       const pngBytes = await pngBlob.arrayBuffer();
       const sha256 = await computeSha256Hex(pngBytes);
       const objectUrl = URL.createObjectURL(pngBlob);
-      state.artifacts.push({
+      return {
         id,
         branch,
         tier,
@@ -1528,7 +1571,7 @@
         sha256,
         pngSizeBytes: pngBytes.byteLength,
         metrics,
-      });
+      };
     }
 
     // -------------------------------------------------------------------------
@@ -3816,11 +3859,6 @@
         frames.push(out);
       }
 
-      state.frames = frames;
-      state.frameTimes = Array.from({ length: numFrames }, (_, idx) => idx / state.fps);
-      state.roiQuad = [[48, 28], [432, 28], [432, 292], [48, 292]];
-      state.currentFrameIdx = 0;
-
       const frameLen = frames[0].data.byteLength;
       const fullClipBytes = new Uint8Array(frameLen * frames.length);
       for (let f = 0; f < frames.length; f++) {
@@ -3828,7 +3866,12 @@
       }
       const sha = await computeSha256Hex(fullClipBytes);
       if (gen !== state.uploadGeneration) return;
+      // Frames appear only together with their hash, so a run can never start on an unhashed clip.
       state.uploadedSha = sha;
+      state.frames = frames;
+      state.frameTimes = Array.from({ length: numFrames }, (_, idx) => idx / state.fps);
+      state.roiQuad = [[48, 28], [432, 28], [432, 292], [48, 292]];
+      state.currentFrameIdx = 0;
 
       syncTrimControlsToFrames(true);
       $('frame-scrubber').max = String(frames.length - 1);
@@ -5407,13 +5450,15 @@
       const rectifyMode = $('export-window-mode').value === 'rectified';
       const orderedQuad = orderQuadClockwise(state.roiQuad);
       const { frameStep, maxFrames, allFrames, samplingMode, adjustFps } = getSamplingSettings();
+      const generation = state.uploadGeneration;
 
       if (state.engineMode === 'python') {
         if (!state.pythonRunId && state.uploadedFile) {
           const ok = await uploadAndAnalyzeOnPythonBackend(state.uploadedFile, state.lastImportOpts);
-          if (!ok) return;
+          if (!ok || generation !== state.uploadGeneration) return;
         }
         if (state.pythonRunId) {
+          const runId = state.pythonRunId;
           try {
             const apiUrl = getApiUrl();
             showToast('Exporting full-resolution window MP4 on Linux backend...', 'info');
@@ -5424,7 +5469,7 @@
               method: 'POST',
               headers: getApiHeaders({ 'Content-Type': 'application/json' }),
               body: JSON.stringify({
-                run_id: state.pythonRunId,
+                run_id: runId,
                 roi_quad: nativeQuad,
                 start_sec: Number(startSec.toFixed(3)),
                 end_sec: Number(endSec.toFixed(3)),
@@ -5441,9 +5486,14 @@
             const data = await resp.json();
             const rawDlUrl = `${apiUrl}${data.url}`;
             const asset = await fetchProtectedAssetBlobUrl(rawDlUrl);
+            if (generation !== state.uploadGeneration) {
+              if (asset.isObjectUrl) URL.revokeObjectURL(asset.url);
+              addLog(`Window export of run ${runId} discarded: the source changed while it was running.`, 'WARN');
+              return;
+            }
             const a = document.createElement('a');
             a.href = asset.url;
-            a.download = `mirrorlab_window_${state.pythonRunId}.mp4`;
+            a.download = `mirrorlab_window_${runId}.mp4`;
             a.click();
             if (asset.isObjectUrl) setTimeout(() => URL.revokeObjectURL(asset.url), 2500);
             addLog(`Exported ROI window MP4 (${data.width}×${data.height}, ${data.frames_exported}f @ ${data.fps}fps, step=${frameStep}, rectify=${rectifyMode}, SHA256=${data.sha256.slice(0, 12)}…).`, 'SUCCESS');
@@ -5566,9 +5616,10 @@
         return;
       }
 
-      $('btn-run-pipeline').disabled = true;
+      const source = snapshotSource();
+      const runArtifacts = []; // published only if the whole run succeeds
+      setRunActive(true);
       state.browserCancelRequested = false;
-      clearArtifactsAndRevokeUrls();
 
       try {
         if (state.engineMode === 'python') {
@@ -5576,8 +5627,9 @@
             const ok = await uploadAndAnalyzeOnPythonBackend(state.uploadedFile, state.lastImportOpts);
             if (!ok) return;
           }
+          assertSameSource(source.generation);
           if (state.pythonRunId) {
-            await runPipelineOnPythonBackend(branches, params, maskOutside);
+            await runPipelineOnPythonBackend(branches, params, maskOutside, source.generation);
             return;
           }
           showToast('Upload a media file to process on Linux Python API (running Browser Engine on synthetic demo).', 'warn');
@@ -5588,12 +5640,19 @@
         const startIdx = Math.max(0, Math.min(state.frames.length - 1, state.trimStartIdx));
         const endIdx = Math.max(startIdx, Math.min(state.frames.length - 1, state.trimEndIdx));
         const trimmedFrames = state.frames.slice(startIdx, endIdx + 1);
+        // A re-import can replace the frames mid-run, so the range and framerate are read now.
+        const startSec = state.frameTimes[startIdx] ?? 0;
+        const endSec = state.frameTimes[endIdx] ?? 0;
+        const clipFps = state.fps || 15.0;
 
         {
           const f0 = trimmedFrames[0];
           const budget = getRamBudget();
           const n = trimmedFrames.length;
-          const loaded = state.frames.length * f0.width * f0.height * 4;
+          // The previous results stay in memory until this run succeeds.
+          const held = state.artifacts.reduce((sum, a) => sum + [a.imageData, ...(a.videoFrames || [])]
+            .reduce((n, f) => n + (f ? f.data.length : 0), 0), 0);
+          const loaded = state.frames.length * f0.width * f0.height * 4 + held;
           const nPick = pickWorkerFrameIndices(n, params).indices.length;
           const cropPx = maskOutside ? (() => { const b = roiCropBox(q, f0.width, f0.height); return b.w * b.h; })() : f0.width * f0.height;
           const runBytes = nPick * cropPx * 4 + nPick * rectW * rectH * (3 * 4 * 4 + 4 * branches.length);
@@ -5602,7 +5661,7 @@
           if (runBytes > free) {
             const fit = Math.max(0, Math.floor(free / perFrame));
             const msg = `Refused: processing ${n} frames with ${branches.length} branch(es) needs ~${fmtBytes(runBytes)} more RAM, ` +
-              `but only ~${fmtBytes(Math.max(0, free))} remains of the ~${fmtBytes(budget.bytes)} budget (${budget.detail}; ${fmtBytes(loaded)} already holds the imported frames). ` +
+              `but only ~${fmtBytes(Math.max(0, free))} remains of the ~${fmtBytes(budget.bytes)} budget (${budget.detail}; ${fmtBytes(loaded)} already holds the imported frames and previous results). ` +
               `Try: trim to ≤ ${fit} frames, select fewer branches, re-import at a smaller Decode Width (e.g. 360px Low-RAM), or use the Linux Python API.`;
             addLog(msg, 'ERROR');
             $('stage-error-text').textContent = msg;
@@ -5618,7 +5677,7 @@
         $('btn-cancel-job').classList.remove('hidden');
         setProgress('Starting Browser Float32 Worker...', 5);
         const fullMask = maskOutside ? buildQuadMaskUint8(state.width, state.height, q, 4) : null;
-        const rangeLabel = `${formatSec(state.frameTimes[startIdx])}–${formatSec(state.frameTimes[endIdx])}`;
+        const rangeLabel = `${formatSec(startSec)}–${formatSec(endSec)}`;
 
         // Send only what the worker reads: the sampled frames, cropped to the ROI when the
         // translation search is masked to it (unmasked search uses the whole frame, so no crop).
@@ -5646,11 +5705,16 @@
           rangeLabel,
           prePicked: { effectiveStep: picked.effectiveStep },
         });
+        assertSameSource(source.generation);
 
         const effStep = Math.max(1.0, Number(workerRes.effectiveStep || params.frame_step || 1));
-        state.processedFps = params.adjust_fps
-          ? Math.max(1.0, (state.fps || 15.0) / effStep)
-          : (state.fps || 15.0);
+        const outputFps = params.adjust_fps ? Math.max(1.0, clipFps / effStep) : clipFps;
+        const keep = async (...args) => {
+          const art = await registerArtifact(...args);
+          runArtifacts.push(art);
+          assertSameSource(source.generation);
+          return art;
+        };
 
         setProgress('Encoding PNG Artifacts & Computing SWGDE SHA-256 Hashes...', 93);
         const artifactById = new Map();
@@ -5662,21 +5726,22 @@
             ? out.videoFrames.map(vf => new ImageData(new Uint8ClampedArray(vf), out.w, out.h))
             : null;
 
+          let art;
           if (out.needsExploratoryBanner) {
             const stampedFrames = vidFrames ? vidFrames.map(vf => stampExploratoryBannerCanvas(vf).stampedImg) : null;
             const stampedStillObj = stampExploratoryBannerCanvas(stillImg);
-            await registerArtifact(out.id, out.branch, out.tier, out.title, stampedStillObj.stampedImg, out.metrics, stampedFrames, stampedStillObj.bannerH);
+            art = await keep(out.id, out.branch, out.tier, out.title, stampedStillObj.stampedImg, out.metrics, stampedFrames, stampedStillObj.bannerH);
           } else {
-            await registerArtifact(out.id, out.branch, out.tier, out.title, stillImg, out.metrics, vidFrames, 0);
+            art = await keep(out.id, out.branch, out.tier, out.title, stillImg, out.metrics, vidFrames, 0);
           }
-          artifactById.set(out.id, state.artifacts[state.artifacts.length - 1]);
+          artifactById.set(out.id, art);
         }
 
         if (branches.includes('OUT_CONTACT_SHEET')) {
           setProgress('Rendering Annotated Forensic Contact Sheet...', 96);
-          const sheetImg = buildContactSheetImageData(state.artifacts);
+          const sheetImg = buildContactSheetImageData(runArtifacts);
           if (sheetImg) {
-            await registerArtifact('out_contact_sheet', 'OUT_CONTACT_SHEET', 'REPORT', 'Report · Annotated Forensic Contact Sheet (PNG)', sheetImg);
+            await keep('out_contact_sheet', 'OUT_CONTACT_SHEET', 'REPORT', 'Report · Annotated Forensic Contact Sheet (PNG)', sheetImg);
           }
         }
 
@@ -5686,11 +5751,11 @@
           if (leftArt?.videoFrames?.length > 1 && rightArt?.videoFrames?.length > 1) {
             setProgress('Compositing Synchronized Side-by-Side Video...', 98);
             const compFrames = buildSideBySideVideoFrames(leftArt.videoFrames, rightArt.videoFrames);
-            await registerArtifact('out_composite_vid', 'OUT_COMPOSITE_VID', 'REPORT', 'Report · Synchronized Side-by-Side Video', compFrames[Math.floor(compFrames.length / 2)], {}, compFrames);
+            await keep('out_composite_vid', 'OUT_COMPOSITE_VID', 'REPORT', 'Report · Synchronized Side-by-Side Video', compFrames[Math.floor(compFrames.length / 2)], {}, compFrames);
           }
         }
 
-        state.manifest = {
+        const manifest = {
           run_id: `browser_${Date.now()}`,
           created_utc: new Date().toISOString(),
           version: APP_VERSION,
@@ -5704,23 +5769,24 @@
             crypto_subtle_available: Boolean(window.crypto && window.crypto.subtle),
             sha256_scope: 'exported_png_file_bytes',
           },
-          source_mode: state.sourceMode,
-          source_file: state.uploadedFile ? state.uploadedFile.name : 'synthetic_two_way_mirror.sim',
-          source_sha256: state.uploadedSha,
-          ...sourceFpsProvenance(),
+          source_mode: source.sourceMode,
+          source_file: source.fileName,
+          source_sha256: source.sha256,
+          source_fps: source.fps,
+          source_fps_origin: source.fpsOrigin,
           engine_notes: [
             'B4 and B8 use the same method in the browser and Python engines (parity-tested within 3/255).',
             'B1, B2, B3 and B5 use different algorithms per engine; compare outputs only within one engine.',
           ],
           time_range_sec: {
-            start: Number((state.frameTimes[startIdx] ?? 0).toFixed(3)),
-            end: Number((state.frameTimes[endIdx] ?? 0).toFixed(3)),
+            start: Number(startSec.toFixed(3)),
+            end: Number(endSec.toFixed(3)),
             frame_count: workerRes.T_n,
             frame_step: params.frame_step,
             sampling_mode: params.sampling_mode,
-            output_fps: Number(state.processedFps.toFixed(2)),
+            output_fps: Number(outputFps.toFixed(2)),
           },
-          output_fps: Number(state.processedFps.toFixed(2)),
+          output_fps: Number(outputFps.toFixed(2)),
           roi_quad: q,
           mask_outside_roi: maskOutside,
           selected_branches: branches,
@@ -5729,7 +5795,7 @@
             unverified_edge_fraction: workerRes.unverifiedFraction,
             per_frame_unverified_edge_fraction: workerRes.perFrameRatios,
           },
-          artifacts: state.artifacts.map(a => ({
+          artifacts: runArtifacts.map(a => ({
             id: a.id,
             branch: a.branch,
             tier: a.tier,
@@ -5740,24 +5806,30 @@
             metrics: a.metrics,
           })),
         };
-        $('manifest-preview').textContent = JSON.stringify(state.manifest, null, 2);
 
         setProgress('Pipeline Complete!', 100);
-        populateResultsTab();
-        switchTab('results');
+        publishRunResults(runArtifacts, manifest, outputFps);
         showToast(`Generated ${state.artifacts.length} forensic artifacts & playable videos!`, 'success');
       } catch (err) {
-        const isCancel = err.message && err.message.includes('Cancelled');
-        addLog(`Pipeline stopped: ${err.message}`, isCancel ? 'WARN' : 'ERROR');
-        showToast(err.message, isCancel ? 'warn' : 'error');
+        if (source.generation !== state.uploadGeneration) {
+          addLog(`Run discarded: the source changed while it was running (${source.fileName}).`, 'WARN');
+          setProgress('Run discarded: source changed.', 0);
+          showToast('Run discarded: the source changed while it was running.', 'warn');
+        } else {
+          const isCancel = err.message && err.message.includes('Cancelled');
+          addLog(`Pipeline stopped: ${err.message}`, isCancel ? 'WARN' : 'ERROR');
+          showToast(err.message, isCancel ? 'warn' : 'error');
+        }
       } finally {
-        $('btn-run-pipeline').disabled = false;
+        if (state.artifacts !== runArtifacts) revokeArtifactUrls(runArtifacts);
+        setRunActive(false);
         $('btn-cancel-job').classList.add('hidden');
       }
     }
 
-    async function runPipelineOnPythonBackend(branches, params, maskOutside) {
+    async function runPipelineOnPythonBackend(branches, params, maskOutside, generation) {
       const apiUrl = getApiUrl();
+      const runId = state.pythonRunId;
       setProgress('Submitting masked ROI & time range to Linux Python Backend...', 10);
       const orderedQuad = orderQuadClockwise(state.roiQuad);
       const nativeQuad = scaleQuad(orderedQuad, state.width, state.height, state.nativeWidth, state.nativeHeight);
@@ -5780,7 +5852,7 @@
         method: 'POST',
         headers: getApiHeaders({ 'Content-Type': 'application/json' }),
         body: JSON.stringify({
-          run_id: state.pythonRunId,
+          run_id: runId,
           roi_quad: nativeQuad,
           branches,
           params,
@@ -5791,10 +5863,12 @@
       });
       if (!resp.ok) throw new Error(`Backend HTTP ${resp.status}: ${await resp.text()}`);
       const { job_id } = await resp.json();
+      assertSameSource(generation);
       state.activeJobId = job_id;
       $('btn-cancel-job').classList.remove('hidden');
       addLog(`Remote job started: job_id=${job_id} (${formatSec(startSec)}–${formatSec(endSec)}, b1_frames=${params.b1_frames || 'ALL'}, step=${params.frame_step}, mask=${maskOutside})`);
 
+      const runArtifacts = [];
       try {
         let done = false;
         let consecutiveErrors = 0;
@@ -5810,7 +5884,7 @@
             const poll = await fetch(`${apiUrl}/api/jobs/${job_id}`, { headers: getApiHeaders() });
             if (!poll.ok) {
               if (poll.status === 404) {
-                throw Object.assign(new Error(`Job ${job_id} not found on backend. Jobs are kept in memory only, so the server was probably restarted; any files already written remain under runs/${state.pythonRunId}/02_jobs/${job_id}/. Re-run the branches.`), { fatal: true });
+                throw Object.assign(new Error(`Job ${job_id} not found on backend. Jobs are kept in memory only, so the server was probably restarted; any files already written remain under runs/${runId}/02_jobs/${job_id}/. Re-run the branches.`), { fatal: true });
               }
               if (poll.status >= 500 && consecutiveErrors < maxRetries) {
                 throw new Error(`HTTP ${poll.status}`);
@@ -5827,6 +5901,7 @@
             addLog(`Transient poll error (${pollErr.message}); retry ${consecutiveErrors}/${maxRetries}...`, 'WARN');
             continue;
           }
+          assertSameSource(generation);
 
           const latestLog = job.status === 'queued'
             ? 'Queued (waiting for worker slot)...'
@@ -5837,9 +5912,7 @@
           if (job.status === 'error') throw new Error(job.error || 'Unknown backend error');
           if (job.status === 'completed') {
             done = true;
-            state.manifest = job.manifest;
-            state.processedFps = Number(job.manifest.output_fps || state.fps || 15.0);
-            clearArtifactsAndRevokeUrls();
+            const outputFps = Number(job.manifest.output_fps || state.fps || 15.0);
             const decodeLimit = params.b1_frames > 0
               ? Math.max(24, params.b1_frames)
               : Math.min(2000, Math.max(120, state.frames.length || 300));
@@ -5879,7 +5952,7 @@
                   }
                 } catch (_) {}
               }
-              state.artifacts.push({
+              runArtifacts.push({
                 id: a.id,
                 branch: a.branch,
                 tier: a.tier,
@@ -5894,10 +5967,9 @@
                 sha256: a.sha256,
                 metrics: a.metrics || {},
               });
+              assertSameSource(generation);
             }
-            $('manifest-preview').textContent = JSON.stringify(state.manifest, null, 2);
-            populateResultsTab();
-            switchTab('results');
+            publishRunResults(runArtifacts, job.manifest, outputFps);
             const branchErrors = job.manifest.branch_errors || [];
             if (branchErrors.length) {
               for (const e of branchErrors) addLog(`${e.branch} failed and was skipped: ${e.error}`, 'ERROR');
@@ -5908,6 +5980,7 @@
           }
         }
       } finally {
+        if (state.artifacts !== runArtifacts) revokeArtifactUrls(runArtifacts);
         state.activeJobId = null;
         $('btn-cancel-job').classList.add('hidden');
       }
@@ -6856,7 +6929,8 @@
         dragDepth = 0;
         dropOverlay.classList.add('hidden');
         const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
-        if (f) handleFileUpload(f);
+        if (f && state.runActive) showToast('A run is in progress. Cancel it or wait before loading another file.', 'warn');
+        else if (f) handleFileUpload(f);
       });
 
       $('btn-load-demo').addEventListener('click', generateSyntheticMirrorClip);

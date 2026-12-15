@@ -10,7 +10,7 @@ const fakeEl = () => ({
 
 // Page context with the named declarations, a permissive DOM and no-op UI helpers.
 function page(...names) {
-  const ctx = loadPage('resetUploadState', 'clearArtifactsAndRevokeUrls', ...names);
+  const ctx = loadPage('resetUploadState', 'clearArtifactsAndRevokeUrls', 'revokeArtifactUrls', ...names);
   const els = {};
   Object.assign(ctx, {
     $: (id) => (els[id] ??= fakeEl()),

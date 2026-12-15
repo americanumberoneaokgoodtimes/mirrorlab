@@ -1,0 +1,287 @@
+// A run's results and manifest belong to the source that was loaded when it started.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { loadPage } from './harness.mjs';
+
+const SHA_A = 'a'.repeat(64);
+const SHA_B = 'b'.repeat(64);
+
+const fakeEl = () => ({
+  textContent: '', value: '', disabled: false, checked: false, style: {}, width: 4, height: 4, href: '', download: '',
+  classList: { add() {}, remove() {}, toggle() {} },
+  getContext: () => ({ clearRect() {} }),
+  click() {},
+});
+
+const deferred = () => {
+  let resolve, reject;
+  const promise = new Promise((res, rej) => { resolve = res; reject = rej; });
+  return { promise, resolve, reject };
+};
+const flush = () => new Promise((r) => setImmediate(r));
+
+const frame = () => ({ width: 4, height: 4, data: new Uint8ClampedArray(64) });
+const oldArtifact = () => ({ id: 'old', dataUrl: 'blob:old', isObjectUrl: true, videoFrames: null });
+
+// Page context holding the run code, with stubbed CV/DOM helpers. A source is loaded and has old results.
+function page(...names) {
+  const ctx = loadPage('resetUploadState', 'clearArtifactsAndRevokeUrls', 'revokeArtifactUrls',
+    'snapshotSource', 'sourceFpsProvenance', 'isImageSource', 'assertSameSource', 'setRunActive',
+    'publishRunResults', ...names);
+  const els = {};
+  const revoked = [];
+  const shown = [];
+  Object.assign(ctx, {
+    URL: { revokeObjectURL: (u) => revoked.push(u), createObjectURL: () => 'blob:new' },
+    $: (id) => (els[id] ??= fakeEl()),
+    _imgCache: new Map(),
+    stageCanvas: { width: 4, height: 4 },
+    stageCtx: { clearRect() {} },
+    closeImportRangeModal() {}, syncRemoteRunButtons() {}, syncReimportButton() {},
+    syncTrimControlsToFrames() {}, populateResultsTab() {}, switchTab() {}, addLog() {}, setProgress() {},
+    showToast: (msg) => shown.push(msg),
+    formatSec: (s) => `${s}s`,
+    els, revoked, shown,
+    state: {
+      uploadGeneration: 0, engineMode: 'browser', sourceMode: 'upload',
+      uploadedFile: { name: 'a.avi', type: 'video/avi' }, uploadedSha: SHA_A,
+      uploadedProbe: { detectedFps: 25, fpsSource: 'container' },
+      frames: [frame(), frame()], frameTimes: [0, 0.04], fps: 25, width: 4, height: 4,
+      nativeWidth: 4, nativeHeight: 4, trimStartIdx: 0, trimEndIdx: 1, totalDurationSec: 0.04,
+      roiQuad: [[0, 0], [3, 0], [3, 3], [0, 3]], pythonRunId: null,
+      artifacts: [oldArtifact()], manifest: { run_id: 'previous' },
+    },
+  });
+  return ctx;
+}
+
+// runSelectedBranches on the browser engine; `worker` is the pending CV worker reply.
+function browserRun() {
+  const ctx = page('runSelectedBranches');
+  const worker = deferred();
+  Object.assign(ctx, {
+    isQuadConvexAndValid: () => true,
+    collectSelectedBranchesAndParams: () => ({ branches: ['B7_SPECTRAL_CHROMA'], params: { frame_step: 1 }, maskOutside: false }),
+    orderQuadClockwise: (q) => q,
+    computeRectifiedDimensions: () => [4, 4],
+    getRamBudget: () => ({ bytes: 1e9, detail: '' }),
+    pickWorkerFrameIndices: () => ({ indices: [0, 1], effectiveStep: 1 }),
+    roiCropBox: () => ({ x: 0, y: 0, w: 4, h: 4 }),
+    fmtBytes: (n) => `${n}B`,
+    RAM_WARN_FRACTION: 0.7,
+    APP_VERSION: 'test',
+    navigator: {},
+    window: {},
+    ImageData: class { constructor(data, w, h) { Object.assign(this, { data, width: w, height: h }); } },
+    runCvPipelineInWorker: () => worker.promise,
+    registerArtifact: async (id) => ({ id, dataUrl: `blob:${id}`, isObjectUrl: true, videoFrames: null }),
+  });
+  const reply = () => worker.resolve({
+    T_n: 2, effectiveStep: 1,
+    outputs: [{ id: 'b7', still: new ArrayBuffer(64), w: 4, h: 4, videoFrames: null }],
+  });
+  return { ctx, worker, reply, run: ctx.runSelectedBranches() };
+}
+
+test('a source snapshot does not follow later changes to the state', () => {
+  const ctx = page();
+  const snap = ctx.snapshotSource();
+  Object.assign(ctx.state, {
+    uploadedSha: SHA_B, uploadedFile: { name: 'b.avi' }, uploadedProbe: { detectedFps: 60 },
+    sourceMode: 'synthetic', uploadGeneration: 9,
+  });
+
+  assert.deepEqual({ ...snap }, {
+    sha256: SHA_A, fileName: 'a.avi', fps: 25, fpsOrigin: 'container', sourceMode: 'upload', generation: 0,
+  });
+});
+
+test('the manifest describes the source and range the run started with', async () => {
+  const { ctx, reply, run } = browserRun();
+  await flush();
+  Object.assign(ctx.state, {
+    uploadedSha: SHA_B, uploadedFile: { name: 'b.avi' }, uploadedProbe: { detectedFps: 60, fpsSource: 'client_user' },
+    fps: 60, frameTimes: [5, 6],
+  });
+  reply();
+  await run;
+
+  const m = ctx.state.manifest;
+  assert.equal(m.source_sha256, SHA_A);
+  assert.equal(m.source_file, 'a.avi');
+  assert.equal(m.source_fps, 25);
+  assert.equal(m.source_fps_origin, 'container');
+  assert.equal(m.output_fps, 25);
+  assert.equal(m.time_range_sec.end, 0.04);
+  assert.equal(ctx.state.artifacts.map((a) => a.id).join(), 'b7');
+  assert.deepEqual(ctx.revoked, ['blob:old']);
+});
+
+test('a run overtaken by a new source publishes nothing', async () => {
+  const { ctx, reply, run } = browserRun();
+  await flush();
+  ctx.resetUploadState();
+  reply();
+  await run;
+
+  assert.equal(ctx.state.manifest, null);
+  assert.equal(ctx.state.artifacts.length, 0);
+  assert.match(ctx.shown.join(), /discarded/);
+});
+
+test('a source change while artifacts are being registered discards them', async () => {
+  const { ctx, reply, run } = browserRun();
+  await flush();
+  const register = ctx.registerArtifact;
+  ctx.registerArtifact = async (id) => { ctx.resetUploadState(); return register(id); };
+  reply();
+  await run;
+
+  assert.equal(ctx.state.manifest, null);
+  assert.equal(ctx.state.artifacts.length, 0);
+  assert.ok(ctx.revoked.includes('blob:b7'));
+});
+
+test('a failed run keeps the previous results and manifest', async () => {
+  const { ctx, worker, run } = browserRun();
+  await flush();
+  worker.reject(new Error('boom'));
+  await run;
+
+  assert.equal(ctx.state.manifest.run_id, 'previous');
+  assert.equal(ctx.state.artifacts.map((a) => a.id).join(), 'old');
+  assert.deepEqual(ctx.revoked, []);
+});
+
+test('controls that load another source are disabled while a run is active', async () => {
+  const { ctx, reply, run } = browserRun();
+  await flush();
+  const ids = ['btn-run-pipeline', 'file-upload-input', 'btn-load-demo', 'btn-recover-demo',
+    'btn-reimport-range', 'sim-preset', 'sim-trans', 'sim-ghost', 'sim-parallax', 'sim-noise'];
+  for (const id of ids) assert.equal(ctx.els[id]?.disabled, true, id);
+  assert.equal(ctx.state.runActive, true);
+
+  reply();
+  await run;
+
+  for (const id of ids) assert.equal(ctx.els[id].disabled, false, id);
+  assert.equal(ctx.state.runActive, false);
+});
+
+for (const when of ['polling', 'asset download']) {
+  test(`a Python-engine run overtaken during ${when} publishes nothing`, async () => {
+    const ctx = page('runSelectedBranches', 'runPipelineOnPythonBackend');
+    const gate = deferred();
+    const job = {
+      status: 'completed', logs: [], manifest: {
+        output_fps: 25, artifacts: [{ id: 'b7', url: '/x.png' }],
+      },
+    };
+    Object.assign(ctx, {
+      isQuadConvexAndValid: () => true,
+      collectSelectedBranchesAndParams: () => ({ branches: ['B7_SPECTRAL_CHROMA'], params: { frame_step: 1 }, maskOutside: false }),
+      orderQuadClockwise: (q) => q,
+      scaleQuad: (q) => q,
+      getApiUrl: () => '',
+      getApiHeaders: () => ({}),
+      sleepAbortable: async () => {},
+      fetch: async (url) => {
+        if (url.endsWith('/api/run')) return { ok: true, json: async () => ({ job_id: 'j1' }) };
+        if (when === 'polling') await gate.promise;
+        return { ok: true, json: async () => job };
+      },
+      fetchProtectedAssetBlobUrl: async () => {
+        if (when === 'asset download') await gate.promise;
+        return { url: 'blob:b7', isObjectUrl: true };
+      },
+    });
+    Object.assign(ctx.state, { engineMode: 'python', pythonRunId: 'run-a' });
+
+    const run = ctx.runSelectedBranches();
+    await flush();
+    ctx.resetUploadState();
+    gate.resolve();
+    await run;
+
+    assert.equal(ctx.state.manifest, null);
+    assert.equal(ctx.state.artifacts.length, 0);
+    assert.match(ctx.shown.join(), /discarded/);
+    if (when === 'asset download') assert.ok(ctx.revoked.includes('blob:b7'));
+  });
+}
+
+// exportSelectedWindowVideoClip on the Python engine, held at its export request.
+function windowExport() {
+  const ctx = page('exportSelectedWindowVideoClip');
+  const reply = deferred();
+  const link = fakeEl();
+  let downloads = 0;
+  link.click = () => { downloads++; };
+  Object.assign(ctx, {
+    isQuadConvexAndValid: () => true,
+    orderQuadClockwise: (q) => q,
+    scaleQuad: (q) => q,
+    getSamplingSettings: () => ({ frameStep: 1, maxFrames: 0, allFrames: true, samplingMode: 'step', adjustFps: true }),
+    getApiUrl: () => '',
+    getApiHeaders: () => ({}),
+    sourceFpsHint: () => ({}),
+    fetch: () => reply.promise,
+    fetchProtectedAssetBlobUrl: async (url) => ({ url, isObjectUrl: false }),
+    document: { createElement: () => link },
+  });
+  Object.assign(ctx.state, { engineMode: 'python', pythonRunId: 'run-a' });
+  const run = ctx.exportSelectedWindowVideoClip();
+  const answer = () => reply.resolve({
+    ok: true,
+    json: async () => ({ url: '/x.mp4', width: 4, height: 4, frames_exported: 2, fps: 25, sha256: SHA_A }),
+  });
+  return { ctx, link, run, answer, downloads: () => downloads };
+}
+
+test('a window export is named after the run it was requested for', async () => {
+  const x = windowExport();
+  await flush();
+  x.ctx.state.pythonRunId = 'run-b';
+  x.answer();
+  await x.run;
+
+  assert.equal(x.link.download, 'mirrorlab_window_run-a.mp4');
+});
+
+test('a window export overtaken by a new source is not downloaded', async () => {
+  const x = windowExport();
+  await flush();
+  x.ctx.resetUploadState();
+  x.answer();
+  await x.run;
+
+  assert.equal(x.downloads(), 0);
+});
+
+test('the synthetic clip has no frames to run on until its hash is known', async () => {
+  const ctx = page('generateSyntheticMirrorClip');
+  const hash = deferred();
+  const context2d = new Proxy({}, {
+    get: (_, key) => (key === 'getImageData'
+      ? (x, y, w, h) => ({ data: new Uint8ClampedArray(w * h * 4) })
+      : () => ({ addColorStop() {} })),
+    set: () => true,
+  });
+  Object.assign(ctx, {
+    document: { createElement: () => ({ getContext: () => context2d }) },
+    ImageData: class { constructor(w, h) { Object.assign(this, { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }); } },
+    computeSha256Hex: () => hash.promise,
+    runBrowserPreAnalysis() {},
+    renderStageFrame() {},
+  });
+  ctx.state.simParams = { transmission: 14, ghostPx: 8, parallaxPx: 10, noiseSigma: 4 };
+
+  const run = ctx.generateSyntheticMirrorClip();
+  await flush();
+  assert.equal(ctx.state.frames.length, 0);
+
+  hash.resolve(SHA_B);
+  await run;
+  assert.equal(ctx.state.frames.length, 28);
+  assert.equal(ctx.state.uploadedSha, SHA_B);
+});
