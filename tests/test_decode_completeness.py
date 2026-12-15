@@ -176,3 +176,68 @@ def test_ffmpeg_path_flags_short_output(M, tmp_path, monkeypatch):
     assert meta["missing_indices"] == []  # ffmpeg does not say which frames
     assert "estimate" in meta["decode_warning"]
     monkeypatch.setattr(M.cv2, "VideoCapture", real_cls)
+
+
+def overstate_frame_count(M, monkeypatch, extra):
+    """The container claims `extra` more frames than it holds (OpenCV counts are approximate)."""
+    real_cls = M.cv2.VideoCapture
+
+    class Overstating:
+        def __init__(self, *a, **k):
+            self._real = real_cls(*a, **k)
+
+        def get(self, prop):
+            value = self._real.get(prop)
+            return value + extra if prop == M.cv2.CAP_PROP_FRAME_COUNT else value
+
+        def __getattr__(self, name):
+            return getattr(self._real, name)
+
+    monkeypatch.setattr(M.cv2, "VideoCapture", Overstating)
+
+
+MODES = [
+    {"frame_step": 1},
+    {"max_frames": 10, "sampling_mode": "autofit"},
+    {"frame_step": 3},
+]
+
+
+@pytest.mark.parametrize("extra", [1, 2])
+@pytest.mark.parametrize("mode", MODES, ids=["step1", "autofit10", "step3"])
+def test_overstated_container_count_is_not_loss(M, tmp_path, monkeypatch, extra, mode):
+    video = write_video(M, tmp_path / "ok.avi", N, 30)
+    overstate_frame_count(M, monkeypatch, extra)
+    frames, meta = M.decode_media_frames(video, **{"max_frames": 300, **mode})
+    assert meta["decode_complete"] is True
+    assert meta["missing_indices"] == [] and meta["missing_count"] == 0
+    if meta["container_count_mismatch"] is not None:  # the overshoot is only noticed if a planned frame reaches it
+        assert meta["container_count_mismatch"] == {"claimed": N + extra, "delivered": N}
+        assert any(f"claims {N + extra} frames but the decoder delivered {N}" in n for n in meta["decode_notes"])
+    elif mode == {"frame_step": 1}:
+        raise AssertionError("step 1 plans every frame, so the mismatch must be recorded")
+
+
+@pytest.mark.parametrize("extra", [1, 2])
+def test_overstated_count_is_recorded_in_analyze_and_manifest(client, M, tmp_path, monkeypatch, extra):
+    overstate_frame_count(M, monkeypatch, extra)
+    manifest = run_job(client, write_video(M, tmp_path / "ok.avi", 30, 30), ["B1_HOMOGRAPHY_RPCA"])
+    sd = manifest["source_decode"]
+    assert sd["decode_complete"] is True
+    assert sd["container_count_mismatch"] == {"claimed": 30 + extra, "delivered": 30}
+
+
+def test_three_missing_trailing_frames_stay_incomplete(M, tmp_path, monkeypatch):
+    video = write_video(M, tmp_path / "ok.avi", N, 30)
+    overstate_frame_count(M, monkeypatch, 3)
+    _, meta = M.decode_media_frames(video, max_frames=300)
+    assert meta["decode_complete"] is False
+    assert meta["missing_indices"] == [N, N + 1, N + 2]
+    assert meta["container_count_mismatch"] is None
+
+
+def test_truncation_near_the_end_with_overstatement_stays_incomplete(M, tmp_path, monkeypatch):
+    video = cut(write_video(M, tmp_path / "full.avi", N, 30))
+    overstate_frame_count(M, monkeypatch, 1)
+    _, meta = M.decode_media_frames(video, max_frames=300)
+    assert meta["decode_complete"] is False and meta["container_count_mismatch"] is None

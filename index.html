@@ -1080,9 +1080,6 @@
       $('btn-delete-run-manifest').textContent = 'Delete Remote Workspace';
     }
 
-    // Drops everything tied to the current source, so none of it can be shown or hashed under
-    // the next one. Upload/import code keeps the generation it started with and stops after any
-    // await if state.uploadGeneration has moved on.
     // Persistent banner while the backend reports that decoding lost frames (decode_complete false).
     function renderDecodeWarning(media) {
       const banner = $('decode-warning-banner');
@@ -1096,6 +1093,9 @@
         `${missing} of ${planned} planned frames missing. ${media.decode_warning || ''}`.trim();
     }
 
+    // Drops everything tied to the current source, so none of it can be shown or hashed under
+    // the next one. Upload/import code keeps the generation it started with and stops after any
+    // await if state.uploadGeneration has moved on.
     function resetUploadState() {
       state.uploadGeneration += 1;
       renderDecodeWarning(null);

@@ -1945,6 +1945,7 @@ MAX_MJPEG_SLICES = 50000  # frames indexed from one MJPEG buffer; more are repor
 MAX_MISSING_INDICES_LISTED = 10000  # missing_indices is capped here; missing_count is always exact
 DECODE_COMPLETENESS_KEYS = (
     "planned_count", "missing_indices", "missing_count", "decode_complete", "decode_warning", "decode_notes",
+    "container_count_mismatch",
 )
 
 
@@ -1956,14 +1957,19 @@ def _decode_completeness(
     container_frames: int | None = None,
     unidentified_missing: int = 0,
     unidentified_reason: str = "",
+    tolerated: set[int] | None = None,
+    info_notes: list[str] | None = None,
+    count_mismatch: dict[str, int] | None = None,
 ) -> dict[str, Any]:
     """Compare the frames a decoder planned with the ones it delivered. A shortfall is never silent:
     the result says how many frames are missing, which ones (capped list, exact count), why, and
     sets decode_complete False. `notes` are completeness problems that are not frame indices
     (index cap reached, truncated tail); `unidentified_missing` counts frames known to be absent
-    whose indices a decoder cannot name (FFmpeg)."""
+    whose indices a decoder cannot name (FFmpeg). `tolerated` indices are not counted as missing
+    (a container that claims a few more frames than it holds); `info_notes` and `count_mismatch`
+    record that without affecting decode_complete."""
     done = set(decoded)
-    missing = sorted({int(i) for i in planned} - done)
+    missing = sorted({int(i) for i in planned} - done - set(tolerated or ()))
     missing_count = len(missing) + max(0, int(unidentified_missing))
     notes = list(notes or [])
     reasons = reasons or {}
@@ -1998,7 +2004,8 @@ def _decode_completeness(
         "missing_count": missing_count,
         "decode_complete": complete,
         "decode_warning": warning,
-        "decode_notes": notes,
+        "decode_notes": notes + list(info_notes or []),
+        "container_count_mismatch": count_mismatch,
     }
 
 
@@ -2539,6 +2546,20 @@ def decode_media_frames(
             eff_end = round(last_f / max(fps, 1.0), 3)
             span_sec = max(0.0, eff_end - eff_start)
             out_fps = round(max(1.0, fps / max(1.0, eff_step)), 2) if adjust_fps else round(fps, 2)
+            # A clean end of stream within 2 frames of the container's claimed count, after every
+            # earlier planned frame was delivered, is an overstated container count (OpenCV's counts
+            # are approximate for MP4/MOV/VFR), not lost frames. Anything else stays missing.
+            tolerated: set[int] = set()
+            info_notes: list[str] = []
+            mismatch: dict[str, int] | None = None
+            if stopped_at is not None and 0 < actual_total - stopped_at <= 2 and not seek_fallback:
+                tail = {i for i in planned_indices if i >= stopped_at}
+                if tail and all(i in set(decoded_indices) for i in planned_indices if i < stopped_at):
+                    tolerated = tail
+                    mismatch = {"claimed": int(actual_total), "delivered": int(stopped_at)}
+                    info_notes.append(
+                        f"the container claims {actual_total} frames but the decoder delivered {stopped_at}"
+                    )
             cv_reasons = {
                 i: (f"not reached (decoder stopped at frame {stopped_at})"
                     if stopped_at is not None and i >= stopped_at else "could not be retrieved")
@@ -2567,7 +2588,8 @@ def decode_media_frames(
                 "seek_fallback": seek_fallback,
                 "fps_source": fps_source,
                 **_decode_completeness(
-                    planned_indices, decoded_indices, cv_reasons, completeness_notes, container_frames=actual_total
+                    planned_indices, decoded_indices, cv_reasons, completeness_notes, container_frames=actual_total,
+                    tolerated=tolerated, info_notes=info_notes, count_mismatch=mismatch,
                 ),
             }
 
@@ -2735,6 +2757,7 @@ def _completeness_view(meta: dict[str, Any]) -> dict[str, Any]:
     view.setdefault("decode_complete", True)
     view.setdefault("decode_warning", "")
     view.setdefault("decode_notes", [])
+    view.setdefault("container_count_mismatch", None)
     return view
 
 
