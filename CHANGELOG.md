@@ -1,0 +1,186 @@
+# MirrorLab changelog
+
+All changes are in place in `server092.py` / `index.html` (version stays 0.9.2; `server091.py` is the
+previous release). Measurements were taken on the development phone (Snapdragon SM8850, Adreno 840,
+~4–6 GB free RAM, Termux/proot, `OPENBLAS_CORETYPE=ARMV8`).
+
+## Release review fixes
+
+### Evidence integrity and provenance
+- **Source changed during a job:** the job now ends in `error`. The run-root `manifest.json` (what `bundle.zip` packages) is left as it was. The job's own manifest records the MISMATCH, and `source_sha256` is always the hash from the start of the job.
+- **B3 partial fallback:** if Retinexformer fails on some frames, the title and `metrics` (`retinex_backend`, `msrcr_fallback_frames`) say which frames used MSRCR.
+- **FFmpeg fallback framerate:** `fps_source` is `container` only when ffprobe actually returned a rate. Otherwise the client hint or assumed default is used and reported. `output_fps`, the frame indices and the frame range now account for autofit subsampling.
+
+### Behaviour
+- **Autofit sampling:** Python now rounds like the browser, so both engines pick the same frames (11 frames, 4 picks: `[0,3,7,10]`; previously Python gave `[0,3,6,10]`). Server-side autofit results can differ from earlier runs.
+- **B4 sharpening 0** really disables sharpening in the browser. It used to become 0.55.
+- **B5 failure** no longer discards the job: it is recorded in the manifest's `branch_errors`, shown in the UI, and the other branches are sealed. B5, the contact sheet and the comparison video now have memory stages.
+- **`MIRRORLAB_CORS_ORIGINS`** now applies to `python server092.py` (`--cors-origins` still wins).
+- **Invalid numeric `params`** are rejected by `/api/run` with 422 before any work starts.
+
+### Server robustness
+- **Upload cap:** an oversize `/api/analyze` body is refused (413) before it is spooled to disk. Copying and hashing run off the event loop.
+- **Disk quota** only prunes run workspaces (folders with `00_source/`), skips runs in use by a job or request, and reports what it deleted (`pruned_runs`).
+- **Delete** cannot race a new job, and is refused while a request is working in the run.
+- A non-ASCII token header returns 401, not 500. B9 and B10 mean passes can be cancelled.
+
+## Streaming pipeline rework (memory bounded by frame size, not clip length)
+
+**Problem:** the backend decoded every frame into Python lists and stacked whole clips as float32
+arrays (RPCA held several `T × H × W × 3` float matrices). 250 frames of 1080p were refused with
+"needs ~10.3 GB RAM" even at the 960 px cap, and native resolution would have needed tens of GB.
+
+**Result:** 250 frames of 1080p (1460×850 rectified ROI, native resolution) now run end to end.
+B1 peaks at about 1.1 GB private RAM with large stores memmapped to disk, against a refusal at
+10.3 GB before. B1 time is about 92 s; the old code needed 66–72 s for just 40 frames at 960×720.
+Full-run numbers are in "Verification" below.
+
+### Loading
+- **Sink-based streaming decoder:** `decode_media_frames`, the ffmpeg path and the MJPEG slicers push each frame to a consumer as it is decoded. Callers that pass no sink still get a list, so existing callers keep working.
+- **`PrefetchSink`:** a bounded queue (depth 4) plus a worker thread, so decoding (which releases the GIL) overlaps with analysis.
+- **Streams without a reported frame count** are decoded in two passes: count with `grab()`, then decode only the selected frames. The whole stream is never buffered.
+- **Seek verification:** after `cap.set(POS_FRAMES)` the position is read back. On a mismatch the decoder reopens the file and reads sequentially, instead of silently returning the wrong frames.
+- **Analysis on the fly (`AnalysisCollector`):** keeps only the preview JPEGs, at most 48 grayscale frames for the motion/ROI profile, and the middle frame.
+- **Window export streams through the H.264 writer** at the native capture size.
+- **The import RAM estimate (`estimate_decode_bytes`, and the frontend's `estimatePythonBytes`) now models the streaming working set:** frames in flight, 48 grayscale frames and the preview JPEGs.
+
+### Storage
+- **`FrameStore` / `FrameStoreWriter`:** a uint8 frame container that lives either in RAM or as a memmapped scratch file under `02_jobs/<job>/_scratch/`. It supports `slab()` and `band()` row-band reads for temporal statistics. The scratch directory is always removed when the job ends.
+- **`MemoryPlanner`:**
+  - Keeps small stores in RAM: at most 256 MB in total and at most 10% of `MemAvailable`. Everything else is memmapped.
+  - The page cache makes a memmap as fast as RAM for these sequential passes. Measured: 92 s with disk stores vs 95 s with RAM stores.
+  - Each decision is logged with its reason. `MIRRORLAB_FRAME_STORE=auto|ram|disk` forces a choice.
+- **`H264Writer` / `StreamedOutput`:** every branch video is piped frame by frame into libx264 (with the OpenCV `mp4v` fallback). Videos are never assembled in memory.
+- **Banded temporal median:** works in row bands of ≤48 MB, in parallel. Never more than one band is materialised.
+
+### B1: sketch-and-lift RPCA (new method)
+A full-resolution RPCA on a 1460×850×250 clip is a 3.7 M × 250 float matrix per channel, decomposed
+iteratively. B1 instead:
+1. Runs IALM-RPCA on a **low-resolution sketch** of at most 160 anchor frames (≤65 k pixels, rank ≤6 per channel).
+2. Fits robust temporal coefficients for every frame and orthonormalises them into a basis `Q` (QR).
+3. **Lifts** the low-rank model to full resolution with batched BLAS: `A = Σ F_t Q_tᵀ`.
+4. Makes one robust refit pass with soft-threshold shrinkage, which removes the sparse foreground from `A`.
+
+The low-rank frame `L_t = A·Q_t` is rendered on demand and never stored, so memory is O(pixels × rank).
+The transmission estimate (per-pixel mean of the darkest 45%) uses 64 evenly spaced frames from the model.
+
+### B1 alignment quality
+- ORB detection at ≤1920 px. It was previously downscaled; full-resolution ORB measured +0.2 dB consistency.
+- **ECC sub-pixel refinement** in rectified space, at ≤512 px with a pre-blur. A correction is accepted only if the correlation improves and the largest corner displacement is ≤3%. The frame is re-warped from the source, so there is still a single interpolation. Measured +2.8 dB inter-frame consistency (27.9 → 30.8 dB at 40 frames).
+- Alignment metrics (ORB-registered frames, ECC-refined frames, mean correction in px) and per-phase timings go into `metrics`.
+- New params: `b1_subpixel` (default on) and `analysis_res`. The `analysis_res` cap is `native` = 1920×1080 (the default; it was hard-capped at 960×720 before), `1280` = 1280×960, or `960` = 960×720. The frontend has a matching "Analysis Resolution" select under B1.
+
+### Parallelism (cv2/numpy/BLAS release the GIL)
+- **`OrderedPool` / `parallel_frames`:** per-frame work runs on 4 threads with at most `workers+2` frames in flight, and results are handed back in order, so the encoders and stores see the original sequence.
+  - **Parallel:** B1 alignment (thread-local ORB/BFMatcher), the B1 output render, B2 Farneback pairs, B3 MSRCR, B4 restore (CPU path), B6, B7, B8 and the B9 render.
+  - **Sequential by design:** RAFT and the Retinexformer model (one GPU model each), and the Vulkan B4 helper (one pipe).
+- **`numeric_pool`:** band- and channel-parallel numeric kernels (median bands, RPCA lift, refit and transmission).
+- **Measured B1 speed-up** (250 × 1460×850): 164 s → 92–95 s.
+  - decode+align+encode: 53 → 34 s
+  - median+RPCA: 77 → 35 s
+  - outputs: 31 → 24 s
+
+### Other speed fixes
+- **MSRCR (the B3 fallback):** large-σ Gaussians (σ 60/180) are computed on an area-downsampled pyramid level. At σ=180 the direct 1081-tap kernel took 1.93 s per frame; the pyramid takes 0.011 s, with a mean log-domain difference of about 1e-4. Before this, B3 alone took more than 8 minutes on 250 frames at 1080p.
+- **`_shrink`:** in place, `x − clip(x, −τ, τ)`.
+- **Refit histogram:** computed on 1 in 4 batches. It only sets the display scale of the sparse video.
+
+### Quality vs the old pipeline (synthetic 1080p clip with known ground truth, 40 frames, 960 cap)
+| | old | new |
+|---|---|---|
+| Stabilised PSNR vs GT | 21.18 dB | 21.48 dB |
+| RPCA transmission PSNR | 18.13 dB | 18.45 dB |
+| Temporal median PSNR | 21.91 dB | 22.19 dB |
+| Inter-frame alignment consistency | 29.7 dB | 30.8 dB |
+| Time / peak RAM | 66–72 s / 2.5 GB | 19.8 s / 605 MB |
+
+At 250 frames, native resolution: stabilised 22.0 dB, median 22.5 dB, consistency 32.9 dB.
+
+### Reporting (user-level)
+- **Job log:**
+  - One memory line at the start: free RAM and the store policy.
+  - Per store: where it lives (RAM or memmapped disk), its size and why.
+  - Per branch: duration and process-wide peak private RAM.
+  - B1: an alignment line (ORB/ECC counts) and a timing line.
+- **Manifest:** a new `resource_usage` section (`peak_private_mb`, per-stage peak and duration, frame-store decisions).
+- **Frontend:**
+  - Python mode logs the server GPU compute status (device, self-test verdict, transport).
+  - The RAM line explains that frames are streamed.
+
+### B4 output cap
+- The output cap was raised from 1440×1080 to **2560×1440** in both engines (the Python, JS and WebGPU paths), keeping parity.
+
+### Follow-up: hybrid GPU+CPU B4 and leaner browser worker input (2026-12-14)
+- **B4 schedules frames across GPU and CPU together:**
+  - Every frame goes through the 4-thread CPU pool. A worker that finds the Vulkan helper idle hands its post-filter to it; otherwise it runs the OpenCV path. Nobody waits on the GPU.
+  - Measured on 250 frames at 1460×850:
+
+    | Mode | Time |
+    |---|---|
+    | Sequential GPU (before) | 84.8 s |
+    | CPU only, 4 threads | 67.1 s |
+    | **Hybrid** | **24.6 s** (159 frames on GPU, 91 on CPU) |
+
+  - The GPU and CPU paths are parity-tested within 3/255. `metrics.compute` and the job log record the split, e.g. "GPU 159 / CPU 91 frames".
+- **Browser engine: the worker receives only what it reads.**
+  - Before, the page structured-cloned **every** imported full-resolution RGBA frame into the worker.
+  - Now it applies the frame sampling first (`pickWorkerFrameIndices`, which mirrors the worker) and transfers only those frames.
+  - When "mask outside ROI" is on, each frame is cropped to the ROI box plus 16 px. The box origin is aligned to 4 px, so the stride-4 translation search visits the same pixels.
+  - The worker drops each source frame as soon as it is warped.
+  - A log line states the frames, the crop and the bytes sent vs before. The run RAM gate uses the new sizes.
+  - Verified bit-identical to the old path for every branch (step and auto-fit sampling). Without the mask, frames are not cropped, because the unmasked translation search uses the whole frame.
+
+### Follow-up: source integrity, step consistency, CSS, full re-verification (2026-12-14)
+- **Source integrity check:**
+  - The SHA-256 computed while the upload streams in is now saved to `runs/<id>/source_integrity.json`.
+  - Every job re-hashes the stored source at start and again at the end, logs the result, and writes `source_integrity` (status, hashes, times) into the manifest.
+  - On a mismatch the job is refused with both hashes in the error.
+  - Runs created before this change have no record. They run normally and are reported as "unverified", with the current hash recorded.
+  - Tested: untouched → `verified`; one flipped bit in `00_source` → job refused with `MISMATCH`; record deleted → `unverified`.
+- **Same frames in both engines (Python mode):** the server samples the original file, while the run's frame step refers to imported frames, which were already stepped. The job now sends import step × run step, capped at the server's maximum of 30 with a warning. A log line states the combined step. Auto-fit sampling is unchanged, since it spreads N frames over the time range in both engines.
+- **Tailwind rebuilt:** `px-1`, used by the new Analysis Resolution select, was missing from the inlined CSS.
+- **`CLAUDE.md` intro corrected:** line counts, the inlined CSS rather than a CDN, the side builds, and the check commands.
+- **Full end-to-end rerun** (250 × 1080p, native, every branch, through the API, with the hybrid B4, heap trim and integrity check):
+  - Job **156 s**; peak private RAM **1.43 GB**; integrity `verified`; all videos complete; no scratch files left; idle RSS after the job 481 MB (it was 1030 MB before the trim).
+  - B4 took 19.3 s, with GPU 149 / CPU 101 frames.
+  - The device was in a faster state than in the earlier 366 s run: 7.2 GB vs 4.4 GB free, and B1, whose code is unchanged, took 32 s vs 80 s. So most of the overall speed-up is device state, not code.
+  - Peak RAM was about 300 MB higher than the earlier 1.13 GB, mostly from B4 onward, where the hybrid B4 has more output frames in flight. It is still under 1.5 GB.
+
+### Heap release
+- After each job the server runs `gc.collect()` + glibc `malloc_trim(0)` (`release_heap_to_os`). Before this, an idle server kept the job's peak RSS. After four back-to-back jobs, idle RSS levels off at about 690 MB rather than growing; that is consistent with per-thread OpenBLAS/OpenCV buffers, not a leak.
+
+### Verification (end to end, through the HTTP API)
+- **Full run:** 250 frames of synthetic 1080p MJPEG, native resolution, every branch (B1–B4, B6–B10, contact sheet, comparison video).
+  - Upload+analyze took 9.9 s; window export 13.9 s; the job **366 s**; peak private RAM **1.13 GB** (sampled externally: 1127 MB).
+  - Per branch: B1 79.5 s, B2 47.9 s, B3 41.5 s, B4 84.8 s (Vulkan), B7 17.8 s, B8 33.7 s, B9 5.9 s, B10 27.3 s, B6 7.2 s.
+  - All 13 videos are H.264 with all 250 frames. B4 is 2474×1440; the comparison video is 2920×850. No scratch files are left.
+- **Cancellation:** stops 0.5 s after the request, removes the scratch dir and trims the heap (453 → 196 MB). The next job runs normally. The only remaining child process is the persistent Vulkan helper, which is by design.
+- **Other endpoints:** `reimport_range` (100 frames) and `reanalyze_roi` work.
+- **Small-file regression suite:** passes. AVI 29.97 fps is reported as `container`; raw MJPEG as `assumed_default` or `client_user`; all branches run on a 140×104 ROI; the mmap MJPEG path works.
+- **Browser worker:** all branches run under Node. WebGPU B4 is bit-exact with JS B4.
+- `python -m py_compile server092.py`; `node --check` on the page script.
+
+### Not verified
+- The UI was not clicked through in a real browser.
+- WebGPU was not tested in the phone's Chrome.
+- The browser engine still keeps the imported RGBA frames in the page, which the UI needs for scrubbing. The worker now receives only the sampled, ROI-cropped frames (see the follow-up above). The import-modal estimate stays conservative because the ROI is not known at import time.
+
+## GPU work
+- **Vulkan helper (`gpu/mirrorlab_gpu.c`, `gpu/b4post.comp`, built by `gpu/build.sh`):**
+  - The B4 post-filter (resize, 5×5 bilateral, separable Gaussian unsharp) runs as 3 shared-tile compute passes.
+  - Memory types are tuned: host-visible input, device-local work buffers, host-cached output.
+  - A shared-memory transport (ops 3/4) avoids pipe copies.
+  - Result: 4.2 ms per 960×720 frame vs 5.3 ms on CPU. The startup self-test enables it only if it is ≥10% faster. Parity: max diff ≤3/255.
+  - `MIRRORLAB_GPU=auto|on|off`; `MLG_TIMING=1` prints timings.
+- **WebGPU for browser B4:** the WGSL kernels are self-tested against JS before use, and the path falls back to JS. `metrics.compute` records which path ran. Verified as bit-exact against JS on Dawn/llvmpipe, but not yet tested in the phone's browser.
+
+## Earlier fixes in this release cycle
+- **Framerate provenance:**
+  - The browser reads AVI `strh`/`avih` and MOV/MP4 `mdhd`+`stts` headers.
+  - Raw MJPEG asks the user for a framerate, since the format has no framerate field.
+  - The backend reports `fps_source` (`container` / `client_user` / `assumed_default`).
+- **RAM gate:** both engines refuse imports and runs that would not fit, with the reason and concrete suggestions. The backend reads `/proc/meminfo`, and the Import Modal refreshes the server's free RAM itself.
+- **Inline Tailwind build:** works offline, uses system fonts, and passes a small-screen/accessibility check.
+- **Engine parity:** B4/B8 use the same method in both engines (parity-tested within 3/255). Every artifact carries `metrics.engine`/`metrics.method`, and manifests carry `engine_notes`.
+- **ARM:** `OPENBLAS_CORETYPE=ARMV8` is set automatically on ARM Linux before numpy is imported. Without it, the pip OpenBLAS hits SIGILL on some Android CPUs.
+- A review pass fixed 9 issues (see the session notes in `GPU_PLAN.md` / `CLAUDE.md`).

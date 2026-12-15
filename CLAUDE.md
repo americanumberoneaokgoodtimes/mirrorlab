@@ -1,0 +1,76 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+## What this is
+
+MirrorLab Forensic Optical Workbench: a tool for examining two-way mirrors and reflections in video. It has two main parts, each a single large file, and there is no package manifest, test suite, linter config or git repo. Small side builds: the inlined CSS (`tailwind/rebuild.sh`) and the optional Vulkan helper (`gpu/build.sh`).
+
+- `index.html` (~7.1k lines): the whole frontend (inlined Tailwind build, vanilla JS in one IIFE). It also contains a complete **in-browser CV engine**.
+- `server092.py` (~5.6k lines): an optional FastAPI backend (`APP_VERSION = "0.9.2"`). In-app docs and the module docstring call it `mirrorlab_linux_forensic_backend.py`, and that file does not exist here.
+
+Versioning convention: each release is a new copy of the file (`server091.py` → `server092.py`), not an in-place edit. `server091.py` is the previous release; it is not kept in this directory (and there is no `old/` directory here). Make edits in `server092.py` and `index.html` unless told otherwise, and keep `APP_VERSION` in the backend and frontend (`'0.9.2-browser'`, plus the `<title>`) in sync when bumping.
+
+## Running
+
+```bash
+# CPU baseline
+uv run --with fastapi --with uvicorn --with python-multipart --with opencv-python-headless \
+  --with numpy --with scipy --with pillow --with pydantic python server092.py --host 127.0.0.1 --port 8000
+# GPU extras (RAFT flow, Retinexformer): add --with torch --with torchvision --with einops --with huggingface-hub
+```
+
+`GET /` serves `index.html` from the script's directory, so open http://127.0.0.1:8000. You can also open `index.html` directly as a file (origin `null` is in the default CORS list).
+
+CLI flags: `--runs-dir` (default `./runs`, relative to the CWD and not to the script), `--api-token`, `--max-concurrent-jobs`, `--max-runs-gb`, `--cors-origins`. Matching env vars: `MIRRORLAB_API_TOKEN`, `MIRRORLAB_MAX_RUNS_GB`, `MIRRORLAB_CORS_ORIGINS`. External model code is found through `MIRRORLAB_RETINEXFORMER_DIR` / `MIRRORLAB_WINDOWSEAT_DIR`, or through `Retinexformer/` and `windowseat-reflection-removal/` next to the script. ffmpeg/ffprobe are optional; the code falls back to OpenCV and a pure-Python MJPEG slicer.
+
+There are no tests in the repo. To check changes, run `python -m py_compile server092.py` and `node --check` on the page's script, start the server and use the UI, or curl `/api/health`.
+
+## Architecture
+
+**Two engines, one pipeline.** `state.engineMode` in the frontend is `'browser'` or `'python'`. Each analysis branch exists **twice**: as JS inside the `CV_WORKER_SOURCE` template string (it runs in a Blob Web Worker; see `runCvPipelineInWorker`) and as Python `run_bN_*` functions in the backend. If you change a branch's algorithm or params, decide whether the other engine needs the same change. Branch IDs (`KNOWN_BRANCHES`): B1 homography+RPCA, B2 optical flow, B3 Retinexformer, B4 multi-frame SR, B5 WindowSeat (exploratory, VRAM-gated, banner-stamped), B6 uncertainty, B7 spectral chroma, B8 ghost deconv, B9 lens glint, B10 temporal amp, plus `OUT_CONTACT_SHEET` / `OUT_COMPOSITE_VID`.
+
+**Backend flow:**
+1. `POST /api/analyze` (multipart upload) streams the upload to `runs/<UTC ts>_<8hex>/00_source/`, hashing SHA-256 along the way and recording it in `runs/<id>/source_integrity.json`. Every job re-hashes the source at start and end (`check_source_integrity`), refuses to run on a MISMATCH, and records the result in the manifest's `source_integrity`. It decodes the preview frames (`decode_media_frames`, capped by `MAX_ANALYSIS_FRAMES`), auto-detects the mirror ROI quad and returns previews. `reimport_range` and `reanalyze_roi` re-slice the stored source without re-uploading. `export_window_video` writes to `01_exports/`.
+2. `POST /api/run` queues `execute_job` as a BackgroundTask. Jobs live in the in-memory `JOBS` dict behind `JOBS_LOCK`, and `JOB_SEMAPHORE` limits concurrency. They are lost on restart. B1 always runs first, because other branches consume its stabilized/RPCA output (`need_rpca`). Cancellation is cooperative: `_check_cancelled` raises `JobCancelledError` and has to be called inside long loops.
+3. Output goes to `runs/<run_id>/02_jobs/<job_id>/{branches,composites}/`. A provenance `manifest.json` (SWGDE-style, with SHA-256 per artifact and environment versions) is written to both the job dir and the run root. `GET /api/runs/{id}/bundle.zip` packages it.
+4. The frontend polls `GET /api/jobs/{id}` and fetches artifacts through `GET /api/runs/{run_id}/{path}`.
+
+**Security invariants to preserve:** `safe_run_dir` validates run IDs against `RUN_ID_RE`. Artifact paths are resolved and confined to the run root. The optional token is checked with `hmac.compare_digest`, from either the `X-MirrorLab-Token` or the `Authorization: Bearer` header. Uploads are capped at `MAX_UPLOAD_BYTES`. When a token is set, the frontend must fetch protected assets via `fetchProtectedAssetBlobUrl` and send `getApiHeaders()`.
+
+**Frontend:** the single global `state` object holds everything. Settings persist to localStorage under `mirrorlab_v092_settings` (rename the key when bumping versions). Browser-mode imports decode with HTML5 `<video>` seeking or an in-browser MJPEG slicer. The import-range modal's sampling (`selectFrameIndices`, `sampling_mode` `'step'` vs `'autofit'`) mirrors the backend's `_select_frame_indices`.
+
+## Gotchas
+
+- There is no `/api/probe`. In Python mode the Import Modal probes metadata in the browser (`probeHtml5VideoMetadata`) and falls back to placeholder values when the codec isn't browser-decodable.
+- `source_sha256` must cover the whole file. Large uploads in browser mode go through the incremental `createSha256Stream` / `computeSha256OfFileStreaming` (`crypto.subtle` can't stream). Never hash a prefix.
+- B4 and B8 use the same method in both engines (`runB4MultiFrameSRVideoPy` / `deconvolveGhostWienerPy` in the worker mirror `run_b4_multiframe_sr` / `_deconvolve_ghost_wiener`; parity-tested within 3/255). Change both together. B1, B2, B3 and B5 differ per engine; every artifact carries `metrics.engine` and `metrics.method` (`BRANCH_METHODS_PYTHON` / `BRANCH_METHODS_BROWSER`), and manifests carry `engine_notes`.
+- Framerate provenance is reported to the user, never silently assumed. The browser reads it from AVI (`strh`/`avih`) or MOV/MP4 (`mdhd`+`stts`) headers (`detectContainerFps`). Raw `.mjpg` has no framerate field, so the Import Modal says "No framerate constant in file" and lets the user choose (default 15). The choice is sent as `source_fps`/`source_fps_origin` to the backend, which uses it only when the container has none (`_resolve_client_fps`) and returns `fps_source` (`container`, `client_user`, `assumed_default`, ...). OpenCV's 25 fps for raw MJPEG is a demuxer default, not file metadata.
+- RAM limits: browser mode budgets from `performance.memory`/`navigator.deviceMemory` (browsers cannot read free RAM) and refuses imports/runs that would not fit, with the reason and smaller-width/frame suggestions (`evaluateRamGate`, run gate in `runSelectedBranches`). The backend reads `/proc/meminfo` (`read_system_memory_gb`, exposed in `/api/health`) and `ram_gate` refuses `/api/analyze` with HTTP 413, or fails B1, above 80% of free RAM.
+- Jobs are in memory only. A server restart loses them, and the frontend reports a 404 on poll as "job not found".
+- Styling is a Tailwind v3 build inlined between the `TW-BEGIN`/`TW-END` comments in `index.html` (works offline; system font stacks, no webfonts). After adding or changing utility classes, run `sh tailwind/rebuild.sh` (needs npx); classes must appear as literal strings in the page to be included.
+- On some Android/aarch64 CPUs the pip OpenBLAS crashes with "Illegal instruction" on mixed-dtype matmul (B1). `server092.py` sets `OPENBLAS_CORETYPE=ARMV8` itself on ARM Linux before importing numpy/cv2 (unless already set); keep that block above those imports.
+- In Python mode the Import Modal calls `/api/health` itself (`refreshServerRamForImport`, on open and on Import) so the RAM check uses the server's current free memory; `pingPythonApi({auto:true})` skips the toast and auto-upload.
+- **Streaming pipeline (backend):** never collect whole clips into lists or float stacks. Use the existing pieces:
+  - **Decoders:** pass a `sink` to the decoders and they push frames one at a time. `PrefetchSink` overlaps decoding with the consumer.
+  - **Stores:** intermediate clips are `FrameStore`s (uint8, in RAM or as memmapped scratch under `02_jobs/<job>/_scratch`). Create them via `MemoryPlanner.new_store`, which keeps ≤256 MB / ≤10% of free RAM in RAM. `MIRRORLAB_FRAME_STORE=auto|ram|disk` forces a mode.
+  - **Encoding:** branch videos go through `StreamedOutput` / `H264Writer`, which pipe frames into libx264 (OpenCV mp4v is the fallback).
+  - **Per-frame work:** use `parallel_frames`/`OrderedPool` (ordered, bounded in-flight). Use `numeric_pool` for band/channel-parallel numerics.
+  - **Temporal stats:** use `_temporal_median_banded` / `FrameStore.band`.
+  - **Every stage:** wrap it in `with stage(...)` in `execute_job`. Peaks go to the manifest's `resource_usage`.
+- **B1 data flow:** B1 returns `(artifacts, kf_dir, rpca_store, out_fps, stab_store)`; B2/B4/B6/B8/B10 consume those stores. Don't reintroduce re-decoding `stabilized_mirror.mp4` (it adds a generation of H.264 loss).
+- **B1 RPCA is sketch-and-lift:**
+  - IALM runs on a ≤65k-pixel sketch of ≤160 anchor frames.
+  - A temporal basis `Q` is lifted to full resolution as `A = Σ F_t Q_tᵀ`, followed by a robust refit.
+  - `L_t = A·Q_t` is rendered on demand.
+- **B1 alignment:** ORB at ≤1920 px, then ECC sub-pixel refinement (`b1_subpixel`).
+- **Analysis resolution:** `analysis_res` param (`native` 1920×1080 default, `1280`, `960`).
+- **B4 output cap:** 2560×1440 in both engines.
+- **Benchmarking:** synthetic clips with ground truth come from a generator script (see the CHANGELOG measurements). Always run numpy tests with `OPENBLAS_CORETYPE=ARMV8` exported, or the import crashes with SIGILL.
+- **GPU/NPU work:** see `GPU_PLAN.md`.
+  - **Vulkan B4 post-filter helper:** `gpu/` (build with `gpu/build.sh`; native Termux only). `MIRRORLAB_GPU=auto|on|off`; a startup self-test enables it only if it is faster than the CPU.
+  - **Browser B4:** WebGPU with a self-test and JS fallback.
+  - **Python B4 is hybrid:** the CPU thread pool hands frames to the GPU whenever it is idle, so the GPU only ever adds throughput.
+- **Browser worker input:** the page sends only the frames chosen by `pickWorkerFrameIndices`, which must mirror the worker's own sampling. With the ROI mask on, each frame is cropped by `roiCropBox`, whose origin is aligned to 4 px for the stride-4 translation search; changing either breaks bit-parity with the full-frame path.
+- Changes are recorded in `CHANGELOG.md`; keep it updated.
+- `runs/` holds real evidence (uploaded source media). Don't delete or rewrite it casually.

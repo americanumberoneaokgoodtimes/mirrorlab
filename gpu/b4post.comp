@@ -1,0 +1,108 @@
+// MirrorLab B4 post-chain on the GPU, one pass per PASS value (compiled with -DPASS=n):
+//   0: bilinear resize (half-pixel centres, clamped), rounded          in -> u
+//   1: 5x5 circular bilateral, sigmaColor = sigmaSpace = 24, L1 colour distance,
+//      reflect-101 borders, rounded (shared-memory tile)                 u  -> d
+//   2: separable Gaussian (radius pc.gr <= 6, sigma pc.sigma), rounded, then unsharp mask
+//      out = round((1+amt)*d - amt*blur)  (shared-memory tile)          d  -> out
+// Mirrors _b4_post_cpu in server092.py (float resize, cv2.bilateralFilter, cv2.GaussianBlur,
+// cv2.addWeighted) and runB4MultiFrameSRVideoPy in index.html. Every buffer holds packed
+// 8-bit pixels (B,G,R,255) as one uint; intermediates are integer-valued so nothing is lost.
+#version 450
+layout(local_size_x = 16, local_size_y = 16) in;
+layout(std430, binding = 0) readonly buffer In { uint inp[]; };
+layout(std430, binding = 1) buffer U { uint u[]; };
+layout(std430, binding = 2) buffer D { uint d[]; };
+layout(std430, binding = 3) buffer T { uint t[]; }; // unused (kept for a stable layout)
+layout(std430, binding = 4) writeonly buffer Out { uint outp[]; };
+layout(push_constant) uniform P { uint w; uint h; uint w2; uint h2; float amt; int gr; float sigma; uint pad; } pc;
+
+#define MAXR 6
+
+int r101(int i, int n) {
+    if (n == 1) return 0;
+    for (int k = 0; k < 4 && (i < 0 || i >= n); k++) {
+        if (i < 0) i = -i;
+        if (i >= n) i = 2 * n - 2 - i;
+    }
+    return clamp(i, 0, n - 1);
+}
+vec3 unpackPx(uint v) { return vec3(float(v & 255u), float((v >> 8) & 255u), float((v >> 16) & 255u)); }
+uint packPx(vec3 c) {
+    uvec3 q = uvec3(clamp(floor(c + 0.5), 0.0, 255.0));
+    return q.x | (q.y << 8) | (q.z << 16) | (255u << 24);
+}
+
+#if PASS == 1
+shared vec3 tile[20 * 20];
+#elif PASS == 2
+shared vec3 tileG[(16 + 2 * MAXR) * (16 + 2 * MAXR)];
+shared vec3 rowsG[(16 + 2 * MAXR) * 16];
+#endif
+
+void main() {
+    int W2 = int(pc.w2), H2 = int(pc.h2);
+    ivec2 gid = ivec2(gl_GlobalInvocationID.xy);
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+    ivec2 base = ivec2(gl_WorkGroupID.xy) * 16;
+    uint li = gl_LocalInvocationIndex;
+#if PASS == 0
+    if (gid.x >= W2 || gid.y >= H2) return;
+    float fx = clamp((float(gid.x) + 0.5) * float(pc.w) / float(pc.w2) - 0.5, 0.0, float(pc.w - 1u));
+    float fy = clamp((float(gid.y) + 0.5) * float(pc.h) / float(pc.h2) - 0.5, 0.0, float(pc.h - 1u));
+    uint x0 = uint(fx), y0 = uint(fy);
+    uint x1 = min(pc.w - 1u, x0 + 1u), y1 = min(pc.h - 1u, y0 + 1u);
+    float tx = fx - float(x0), ty = fy - float(y0);
+    vec3 a = unpackPx(inp[y0 * pc.w + x0]), b = unpackPx(inp[y0 * pc.w + x1]);
+    vec3 c = unpackPx(inp[y1 * pc.w + x0]), e = unpackPx(inp[y1 * pc.w + x1]);
+    u[gid.y * W2 + gid.x] = packPx(mix(mix(a, b, tx), mix(c, e, tx), ty));
+#elif PASS == 1
+    for (uint k = li; k < 400u; k += 256u) {
+        int ty = int(k / 20u), tx = int(k % 20u);
+        int sy = r101(base.y + ty - 2, H2), sx = r101(base.x + tx - 2, W2);
+        tile[k] = unpackPx(u[sy * W2 + sx]);
+    }
+    barrier();
+    if (gid.x >= W2 || gid.y >= H2) return;
+    vec3 p = tile[(lid.y + 2) * 20 + lid.x + 2];
+    vec3 acc = vec3(0.0);
+    float ws = 0.0;
+    for (int j = -2; j <= 2; j++) {
+        for (int i = -2; i <= 2; i++) {
+            int r2 = i * i + j * j;
+            if (r2 > 4) continue;
+            vec3 q = tile[(lid.y + 2 + j) * 20 + lid.x + 2 + i];
+            vec3 dq = abs(q - p);
+            float dd = dq.r + dq.g + dq.b;
+            float wgt = exp(-(float(r2) + dd * dd) / 1152.0); // 2*24*24 for both sigmas
+            acc += q * wgt;
+            ws += wgt;
+        }
+    }
+    d[gid.y * W2 + gid.x] = packPx(acc / ws);
+#else
+    int R = clamp(pc.gr, 0, MAXR);
+    int TW = 16 + 2 * R;
+    for (uint k = li; k < uint(TW * TW); k += 256u) {
+        int ty = int(k) / TW, tx = int(k) % TW;
+        int sy = r101(base.y + ty - R, H2), sx = r101(base.x + tx - R, W2);
+        tileG[k] = unpackPx(d[sy * W2 + sx]);
+    }
+    barrier();
+    float s2 = 2.0 * pc.sigma * pc.sigma;
+    float ks = 0.0;
+    for (int i = -R; i <= R; i++) ks += exp(-float(i * i) / s2);
+    // horizontal pass over all TW tile rows, for this thread's column
+    for (int ty = lid.y; ty < TW; ty += 16) {
+        vec3 acc = vec3(0.0);
+        for (int i = -R; i <= R; i++) acc += exp(-float(i * i) / s2) * tileG[ty * TW + lid.x + R + i];
+        rowsG[ty * 16 + lid.x] = acc / ks;
+    }
+    barrier();
+    if (gid.x >= W2 || gid.y >= H2) return;
+    vec3 acc = vec3(0.0);
+    for (int i = -R; i <= R; i++) acc += exp(-float(i * i) / s2) * rowsG[(lid.y + R + i) * 16 + lid.x];
+    vec3 blur = floor(acc / ks + 0.5);
+    vec3 den = tileG[(lid.y + R) * TW + lid.x + R];
+    outp[gid.y * W2 + gid.x] = packPx((1.0 + pc.amt) * den - pc.amt * blur);
+#endif
+}

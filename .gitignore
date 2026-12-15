@@ -1,0 +1,21 @@
+# Evidence and run output: never commit
+runs/
+.env
+*.log
+
+# Python
+__pycache__/
+*.pyc
+
+# Built by gpu/build.sh, plus helper scratch
+gpu/mirrorlab-gpu
+gpu/*.spv
+gpu/.shm_*
+
+# tailwind/rebuild.sh temporaries
+tailwind/.scan.html
+tailwind/out.css
+
+# External model checkouts
+Retinexformer/
+windowseat-reflection-removal/
