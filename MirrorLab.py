@@ -51,7 +51,7 @@ import time
 import uuid
 import zipfile
 from datetime import datetime, timezone
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Any, Callable
 
 # Some 64-bit ARM Linux CPUs (e.g. Android phones under Termux/proot) crash the pip OpenBLAS
@@ -4779,6 +4779,50 @@ def _check_cancelled(job_id: str) -> None:
             raise JobCancelledError("Job cancelled by user.")
 
 
+def _artifact_manifest_entries(item: dict[str, Any], run_dir: Path, run_id: str) -> list[dict[str, Any]]:
+    """Manifest entries for one branch artifact: the artifact itself, plus B5's unstamped internal
+    image as its own EXPLORATORY entry so its hash is on record."""
+    p = Path(item["path"])
+    rel = p.relative_to(run_dir).as_posix()
+    branch = item["branch"]
+    metrics_extra = {
+        "engine": "python",
+        "method": BRANCH_METHODS_PYTHON.get(branch, "python implementation"),
+    }
+    entry: dict[str, Any] = {
+        "id": item["id"],
+        "branch": branch,
+        "tier": item["tier"],
+        "title": item["title"],
+        "rel_path": rel,
+        "url": f"/api/runs/{run_id}/{rel}",
+        "sha256": sha256_file(p),
+        "metrics": {**item.get("metrics", {}), **metrics_extra},
+    }
+    if item.get("video_path") and Path(item["video_path"]).exists():
+        vp = Path(item["video_path"])
+        vrel = vp.relative_to(run_dir).as_posix()
+        entry["video_rel_path"] = vrel
+        entry["video_url"] = f"/api/runs/{run_id}/{vrel}"
+        entry["video_sha256"] = sha256_file(vp)
+    out = [entry]
+    cp = item.get("clean_path")
+    if cp and Path(cp).exists():
+        crel = Path(cp).relative_to(run_dir).as_posix()
+        out.append({
+            "id": f"{item['id']}_clean_internal",
+            "branch": branch,
+            "tier": "EXPLORATORY",
+            "title": f"{item['title']} (internal, unstamped; not for presentation)",
+            "internal": True,
+            "rel_path": crel,
+            "url": f"/api/runs/{run_id}/{crel}",
+            "sha256": sha256_file(Path(cp)),
+            "metrics": {**item.get("metrics", {}), **metrics_extra, "unstamped": True},
+        })
+    return out
+
+
 def execute_job(job_id: str, req: RunRequest) -> None:
     acquired = False
     cancel_cb = lambda: _check_cancelled(job_id)
@@ -5108,28 +5152,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
 
         manifest_artifacts = []
         for item in artifacts:
-            p = Path(item["path"])
-            rel = str(p.relative_to(run_dir))
-            art_entry: dict[str, Any] = {
-                "id": item["id"],
-                "branch": item["branch"],
-                "tier": item["tier"],
-                "title": item["title"],
-                "rel_path": rel,
-                "url": f"/api/runs/{req.run_id}/{rel}",
-                "sha256": sha256_file(p),
-                "metrics": {
-                    **item.get("metrics", {}),
-                    "engine": "python",
-                    "method": BRANCH_METHODS_PYTHON.get(item["branch"], "python implementation"),
-                },
-            }
-            if item.get("video_path") and Path(item["video_path"]).exists():
-                vp = Path(item["video_path"])
-                vrel = str(vp.relative_to(run_dir))
-                art_entry["video_url"] = f"/api/runs/{req.run_id}/{vrel}"
-                art_entry["video_sha256"] = sha256_file(vp)
-            manifest_artifacts.append(art_entry)
+            manifest_artifacts.extend(_artifact_manifest_entries(item, run_dir, req.run_id))
 
         _final_source_sha = sha256_file(video_path)
         source_changed = _final_source_sha != integrity.get("sha256_at_job_start")
@@ -5184,6 +5207,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 "stages": monitor.stages,
                 "frame_stores": planner.decisions,
             },
+            "bundle_layout": BUNDLE_LAYOUT,
             "artifacts": manifest_artifacts,
         }
         write_json_atomic(job_root / "manifest.json", manifest)
@@ -5746,62 +5770,174 @@ def api_job_status(job_id: str) -> dict[str, Any]:
         }
 
 
-def _build_evidence_bundle_zip(run_root: Path, run_id: str) -> Path:
-    manifest_path = run_root / "manifest.json"
-    if not manifest_path.is_file():
-        raise FileNotFoundError("No sealed manifest.json found in this run workspace.")
+BUNDLE_LAYOUT = (
+    "Every archive path equals the run-root-relative path of the file (a manifest's rel_path / "
+    "video_rel_path), e.g. 02_jobs/<job>/branches/x.png. manifest.json is the run manifest (latest "
+    "job); every job's own manifest is at 02_jobs/<job>/manifest.json. source_integrity.json carries "
+    "the upload hash; 00_source/ is included only with ?include_source=1. CHECKSUMS.sha256 lists the "
+    "manifest-recorded hashes after each file was verified against them; manifest.sha256 is the hash "
+    "of manifest.json as stored in the bundle."
+)
 
-    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+class BundleIntegrityError(Exception):
+    """A manifest-listed file is missing, altered, or outside the run root; nothing is bundled."""
+
+    def __init__(self, problems: list[dict[str, Any]]) -> None:
+        super().__init__(f"{len(problems)} evidence file(s) failed verification")
+        self.problems = problems
+
+
+def _bundle_rel(rel: Any) -> str | None:
+    """A manifest rel_path as a clean run-root-relative POSIX path, or None if it could escape."""
+    if not isinstance(rel, str) or not rel or "\\" in rel or "\x00" in rel:
+        return None
+    pp = PurePosixPath(rel)
+    if pp.is_absolute() or any(part in ("..", "") for part in pp.parts):
+        return None
+    return pp.as_posix()
+
+
+def _manifest_file_entries(manifest: dict[str, Any], run_id: str, origin: str,
+                           problems: list[dict[str, Any]]) -> list[tuple[str, str | None]]:
+    """(rel_path, expected_sha256) for every file a manifest vouches for."""
+    out: list[tuple[str, str | None]] = []
+    prefix = f"/api/runs/{run_id}/"
+
+    def add(rel: Any, sha: Any) -> None:
+        clean = _bundle_rel(rel)
+        if clean is None:
+            problems.append({"path": str(rel), "status": "escapes_run_root", "listed_in": origin})
+            return
+        out.append((clean, sha if isinstance(sha, str) and sha else None))
+
+    for art in manifest.get("artifacts", []):
+        if art.get("rel_path"):
+            add(art["rel_path"], art.get("sha256"))
+        vrel = art.get("video_rel_path")
+        if not vrel:
+            vurl = art.get("video_url") or ""
+            vrel = vurl[len(prefix):] if vurl.startswith(prefix) else None
+        if vrel:
+            add(vrel, art.get("video_sha256"))
+    return out
+
+
+def _build_evidence_bundle_zip(run_root: Path, run_id: str, include_source: bool = False) -> Path:
+    if not (run_root / "manifest.json").is_file():
+        raise FileNotFoundError("No sealed manifest.json found in this run workspace.")
     bundle_dir = run_root / "01_exports"
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    zip_path = bundle_dir / f"mirrorlab_evidence_{run_id}.zip"
+    suffix = "_with_source" if include_source else ""
+    zip_path = bundle_dir / f"mirrorlab_evidence_{run_id}{suffix}.zip"
     # Built under a unique name and renamed into place, so a second request cannot truncate or
     # interleave with a bundle that is still being written or downloaded.
     tmp_path = bundle_dir / f".{zip_path.name}.{uuid.uuid4().hex[:8]}.part"
     try:
-        _write_bundle(tmp_path, manifest_path, manifest, run_root, run_id)
+        _write_bundle(tmp_path, run_root, run_id, include_source)
         os.replace(tmp_path, zip_path)
     finally:
         tmp_path.unlink(missing_ok=True)
     return zip_path
 
 
-def _write_bundle(zip_path: Path, manifest_path: Path, manifest: dict[str, Any], run_root: Path,
-                  run_id: str) -> None:
+def _write_bundle(zip_path: Path, run_root: Path, run_id: str, include_source: bool = False) -> None:
     def method(p: Path) -> int:  # PNG and MP4 are already compressed; deflating them only costs time
         return zipfile.ZIP_STORED if p.suffix.lower() in {".png", ".mp4"} else zipfile.ZIP_DEFLATED
 
-    checksum_lines: list[str] = []
+    problems: list[dict[str, Any]] = []
+    checks: list[tuple[str, str]] = []  # (archive path, verified sha256)
+
+    def confined(rel: str) -> Path | None:
+        p = (run_root / rel).resolve()
+        return p if p.is_relative_to(run_root) else None
+
+    # Manifests: the run manifest plus every job's own, each read once and bundled from those bytes.
+    manifest_blobs: list[tuple[str, bytes, dict[str, Any]]] = []
+    candidates = ["manifest.json"] + [
+        f"02_jobs/{d.name}/manifest.json" for d in sorted((run_root / "02_jobs").glob("*")) if d.is_dir()
+    ]
+    for rel in candidates:
+        p = confined(rel)
+        if p is None:
+            problems.append({"path": rel, "status": "escapes_run_root"})
+            continue
+        if not p.is_file():
+            if rel == "manifest.json":
+                raise FileNotFoundError("No sealed manifest.json found in this run workspace.")
+            continue
+        raw = p.read_bytes()
+        try:
+            manifest_blobs.append((rel, raw, json.loads(raw.decode("utf-8"))))
+        except (ValueError, UnicodeDecodeError):
+            problems.append({"path": rel, "status": "unreadable_manifest"})
+
+    # What the manifests vouch for; the same file listed twice must carry the same hash.
+    expected: dict[str, str | None] = {}
+    for origin, _raw, manifest in manifest_blobs:
+        for rel, sha in _manifest_file_entries(manifest, run_id, origin, problems):
+            if rel in expected and expected[rel] != sha:
+                problems.append({"path": rel, "status": "conflicting_hashes", "listed_in": origin})
+            expected.setdefault(rel, sha)
+
+    integrity: dict[str, Any] = {}
+    integrity_raw: bytes | None = None
+    ip = run_root / SOURCE_INTEGRITY_FILE
+    if ip.is_file():
+        integrity_raw = ip.read_bytes()
+        try:
+            integrity = json.loads(integrity_raw.decode("utf-8"))
+        except (ValueError, UnicodeDecodeError):
+            problems.append({"path": SOURCE_INTEGRITY_FILE, "status": "unreadable_manifest"})
+    source_arcs: list[str] = []
+    if include_source:
+        src_dir = run_root / "00_source"
+        for sp in sorted(src_dir.glob("*")) if src_dir.is_dir() else []:
+            if sp.is_file():
+                arc = f"00_source/{sp.name}"
+                source_arcs.append(arc)
+                rec = integrity.get("sha256") if integrity.get("file") == sp.name else None
+                expected[arc] = rec if isinstance(rec, str) and rec else None
+
+    plan: list[tuple[str, Path, str]] = []
+    for rel, sha in sorted(expected.items()):
+        p = confined(rel)
+        if p is None:
+            problems.append({"path": rel, "status": "escapes_run_root"})
+        elif not p.is_file():
+            problems.append({"path": rel, "status": "missing", "expected": (sha or "")[:12]})
+        elif sha is None:
+            problems.append({"path": rel, "status": "no_recorded_hash"})
+        else:
+            plan.append((rel, p, sha))
+
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
-        zf.write(manifest_path, arcname="manifest.json")
-        checksum_lines.append(f"{sha256_file(manifest_path)}  manifest.json")
+        for rel, p, sha in plan:
+            # Hash while copying, so the bytes that were verified are the bytes that are bundled.
+            h = hashlib.sha256()
+            zi = zipfile.ZipInfo.from_file(p, rel)
+            zi.compress_type = method(p)
+            with open(p, "rb") as src, zf.open(zi, "w", force_zip64=True) as dst:
+                for chunk in iter(lambda: src.read(1 << 20), b""):
+                    h.update(chunk)
+                    dst.write(chunk)
+            actual = h.hexdigest()
+            if actual != sha:
+                problems.append({"path": rel, "status": "mismatch", "expected": sha[:12], "actual": actual[:12]})
+            else:
+                checks.append((rel, sha))
+        if problems:
+            raise BundleIntegrityError(problems)
 
-        seen_arcs: set[str] = {"manifest.json"}
-        for art in manifest.get("artifacts", []):
-            rel = art.get("rel_path")
-            if rel:
-                p = (run_root / rel).resolve()
-                if p.is_relative_to(run_root) and p.is_file():
-                    arc = f"artifacts/{Path(rel).name}"
-                    if arc in seen_arcs:
-                        arc = f"artifacts/{art.get('id', 'art')}_{Path(rel).name}"
-                    seen_arcs.add(arc)
-                    zf.write(p, arcname=arc, compress_type=method(p))
-                    checksum_lines.append(f"{sha256_file(p)}  {arc}")
-            vurl = art.get("video_url", "")
-            prefix = f"/api/runs/{run_id}/"
-            if vurl.startswith(prefix):
-                vrel = vurl[len(prefix) :]
-                vp = (run_root / vrel).resolve()
-                if vp.is_relative_to(run_root) and vp.is_file():
-                    varc = f"videos/{Path(vrel).name}"
-                    if varc in seen_arcs:
-                        varc = f"videos/{art.get('id', 'vid')}_{Path(vrel).name}"
-                    seen_arcs.add(varc)
-                    zf.write(vp, arcname=varc, compress_type=method(vp))
-                    checksum_lines.append(f"{sha256_file(vp)}  {varc}")
-
-        zf.writestr("CHECKSUMS.sha256", "\n".join(checksum_lines) + "\n")
+        for rel, raw, _m in manifest_blobs:
+            zf.writestr(rel, raw)
+            checks.append((rel, hashlib.sha256(raw).hexdigest()))
+        if integrity_raw is not None:
+            zf.writestr(SOURCE_INTEGRITY_FILE, integrity_raw)
+            checks.append((SOURCE_INTEGRITY_FILE, hashlib.sha256(integrity_raw).hexdigest()))
+        root_raw = manifest_blobs[0][1]
+        zf.writestr("manifest.sha256", f"{hashlib.sha256(root_raw).hexdigest()}  manifest.json\n")
+        zf.writestr("CHECKSUMS.sha256", "".join(f"{sha}  {arc}\n" for arc, sha in sorted(checks)))
 
 
 @app.get("/api/runs")
@@ -5837,15 +5973,20 @@ def api_list_runs() -> dict[str, Any]:
 
 
 @app.get("/api/runs/{run_id}/bundle.zip")
-def api_download_evidence_bundle(run_id: str) -> FileResponse:
+def api_download_evidence_bundle(run_id: str, include_source: int = 0) -> FileResponse:
     run_root = safe_run_dir(run_id)
     if not run_root.exists():
         raise HTTPException(status_code=404, detail=f"Run workspace '{run_id}' not found.")
     try:
         with run_in_use(run_id):
-            zip_path = _build_evidence_bundle_zip(run_root, run_id)
+            zip_path = _build_evidence_bundle_zip(run_root, run_id, bool(include_source))
     except FileNotFoundError as exc:
         raise HTTPException(status_code=404, detail=str(exc)) from exc
+    except BundleIntegrityError as exc:
+        raise HTTPException(
+            status_code=409,
+            detail={"message": "Evidence integrity check failed; no bundle was produced.", "problems": exc.problems},
+        ) from exc
     except Exception as exc:
         raise HTTPException(status_code=500, detail=f"Failed to build evidence bundle: {exc}") from exc
     return FileResponse(

@@ -5920,6 +5920,7 @@
               : Math.min(2000, Math.max(120, state.frames.length || 300));
 
             for (const a of job.manifest.artifacts) {
+              if (a.internal) continue; // unstamped internal files are evidence only, never displayed
               const rawImgUrl = `${apiUrl}${a.url}`;
               const rawVidUrl = a.video_url ? `${apiUrl}${a.video_url}` : null;
               let displayImgUrl = rawImgUrl;
