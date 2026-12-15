@@ -63,7 +63,7 @@ test('a dark ring with a bright 3 px centre is found exactly once', () => {
   const c = r.candidates[0];
   assert.ok(Math.abs(c.x - CX) <= 4 && Math.abs(c.y - CY) <= 4);
   assert.ok(c.z >= 8 && c.score >= 12);
-  assert.deepEqual([...Object.keys(c)].sort(), ['radius', 'score', 'source_xy', 'x', 'y', 'z']);
+  assert.deepEqual([...Object.keys(c)].sort(), ['radius', 'score', 'source_xy', 'texture_ratio', 'x', 'y', 'z']);
 });
 
 test('source_xy maps back through the inverse homography', () => {
@@ -165,4 +165,65 @@ test('metrics record the texture gate', () => {
   const r = run(noiseClip());
   assert.equal(r.thresholds.texture_ratio, 3);
   assert.equal(r.thresholds.texture_pct, 99);
+});
+
+// ---- several lenses, larger lenses, small clips, disclosure --------------------------------------
+function sizedNoise(w, h, n, seed, sigma = 8) {
+  const g = rng(seed);
+  return Array.from({ length: n }, () => {
+    const d = new Uint8ClampedArray(w * h * 4);
+    for (let p = 0; p < w * h; p++) {
+      for (let c = 0; c < 3; c++) d[p * 4 + c] = clamp(128 + sigma * g());
+      d[p * 4 + 3] = 255;
+    }
+    return d;
+  });
+}
+function drawLens(frames, w, h, cx, cy, opts = {}) {
+  const ring = opts.ring || [5, 11];
+  for (const d of frames) {
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const r = Math.hypot(x - cx, y - cy);
+      const dark = opts.disc !== undefined ? r <= opts.disc : (r >= ring[0] && r <= ring[1]);
+      const centre = Math.abs(x - cx) <= 1 && Math.abs(y - cy) <= 1;
+      if (dark || centre) { const v = centre ? 255 : 40; const i = (y * w + x) * 4; d[i] = v; d[i + 1] = v; d[i + 2] = v; }
+    }
+  }
+  return frames;
+}
+const runSized = (frames, w, h) => worker.runLensGlintDetector(frames, w, h, 1.3, null);
+const SITES = [[70, 60], [370, 70], [220, 165], [80, 270], [360, 265]];
+
+for (const count of [2, 3, 4, 5]) {
+  test(count + ' lenses on one clip are all found', () => {
+    const f = sizedNoise(W, H, 4, 3);
+    for (const [cx, cy] of SITES.slice(0, count)) drawLens(f, W, H, cx, cy);
+    const r = runSized(f, W, H);
+    assert.equal(r.candidates.length, count, JSON.stringify([r.candidates, r.textureRejected, r.textureFloor]));
+    for (const [cx, cy] of SITES.slice(0, count)) {
+      assert.ok(r.candidates.some(c => Math.abs(c.x - cx) <= 4 && Math.abs(c.y - cy) <= 4), cx + ',' + cy);
+    }
+  });
+}
+test('a large solid disc (R30) is found', () => {
+  const r = runSized(drawLens(sizedNoise(W, H, 4, 3), W, H, CX, CY, { disc: 30 }), W, H);
+  assert.equal(r.candidates.length, 1, JSON.stringify([r.candidates, r.textureRejected, r.textureFloor]));
+  assert.ok(Math.abs(r.candidates[0].x - CX) <= 4 && Math.abs(r.candidates[0].y - CY) <= 4);
+});
+test('KNOWN LIMIT: a hollow ring R24 is reported on its arcs, not texture-rejected', () => {
+  const r = runSized(drawLens(sizedNoise(W, H, 4, 3), W, H, CX, CY, { ring: [18, 24] }), W, H);
+  assert.ok(r.candidates.length >= 1 && r.textureRejected.length === 0);
+  for (const c of r.candidates) assert.ok(Math.hypot(c.x - CX, c.y - CY) >= 12 && Math.hypot(c.x - CX, c.y - CY) <= 30);
+});
+test('a 120x90 clip finds a standard lens (radii scale with width / 440)', () => {
+  const r = runSized(drawLens(sizedNoise(120, 90, 4, 3), 120, 90, 60, 45), 120, 90);
+  assert.equal(r.candidates.length, 1, JSON.stringify([r.candidates, r.textureRejected, r.textureFloor, r.thresholds]));
+  assert.ok(Math.abs(r.candidates[0].x - 60) <= 4 && Math.abs(r.candidates[0].y - 45) <= 4);
+});
+test('texture/z suppression is disclosed in the metrics', () => {
+  const r = run(addLens(blockClip(4, 10, 1)));
+  assert.equal(r.candidates.length, 0);
+  assert.ok(r.textureRejected.length > 0 && r.textureRejected[0].reason);
+  assert.match(r.limits, /does not prove/);
+  assert.match(r.limits, /suppressed/);
 });

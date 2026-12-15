@@ -51,7 +51,7 @@ def test_ring_with_bright_centre_is_found_once(M, tmp_path):
     c = m["candidates"][0]
     assert abs(c["x"] - CX) <= 4 and abs(c["y"] - CY) <= 4
     assert c["z"] >= 8 and c["score"] >= 12
-    assert set(c) == {"x", "y", "radius", "score", "z", "source_xy"}
+    assert set(c) == {"x", "y", "radius", "score", "z", "source_xy", "texture_ratio"}
 
 
 def test_source_xy_maps_back_through_the_inverse_homography(M, tmp_path):
@@ -140,13 +140,20 @@ def test_thresholds_document_the_texture_gate_and_units(M, tmp_path):
 
 
 def parity_clip():
-    """Deterministic noiseless clip; helpers/b9_dump.mjs builds the same one from the same formula."""
+    """Deterministic coloured, textured clip from an integer formula (no RNG, no rounding);
+    helpers/b9_dump.mjs builds the same pixels from the same formula."""
     yy, xx = np.mgrid[0:H, 0:W]
-    v = np.round(100 + 0.05 * xx + 0.03 * yy)
     d = np.hypot(xx - 220, yy - 165)
-    v[(d >= 5) & (d <= 11)] = 40
-    v[164:167, 219:222] = 255
-    return np.repeat(np.repeat(v[None, :, :, None], 3, 3), 2, 0)
+    frames = []
+    for t in range(2):
+        r = 90 + ((xx * 3 + yy * 5 + 7 * t) % 23) * 2
+        g = 120 + ((xx * 4 + yy * 7 + 3 * t) % 19) * 2
+        b = 60 + ((xx * 5 + yy * 3 + 5 * t) % 29) * 2
+        f = np.stack([b, g, r], axis=-1).astype(np.float64)  # BGR
+        f[(d >= 5) & (d <= 11)] = 40
+        f[164:167, 219:222] = 255
+        frames.append(f)
+    return np.stack(frames)
 
 
 def test_python_and_browser_engines_agree_on_the_same_clip(M, tmp_path):
@@ -168,3 +175,68 @@ def test_python_and_browser_engines_agree_on_the_same_clip(M, tmp_path):
     assert a["score"] == pytest.approx(b["score"], rel=0.05)
     assert a["z"] == pytest.approx(b["z"], rel=0.05)
     assert py["thresholds"]["radii"] == js["thresholds"]["radii"]
+    assert py["texture_rejected_count"] == len(js["textureRejected"])
+    assert a["texture_ratio"] == pytest.approx(b["texture_ratio"], rel=0.05)
+
+
+# ---- several lenses, larger lenses, small clips: the texture floor must not reject real lenses --
+
+def draw_lens(clip, cx, cy, ring=(5, 11), disc=None):
+    h, w = clip.shape[1:3]
+    yy, xx = np.mgrid[0:h, 0:w]
+    d = np.hypot(xx - cx, yy - cy)
+    sel = (d <= disc) if disc is not None else ((d >= ring[0]) & (d <= ring[1]))
+    clip[:, sel, :] = 40.0
+    clip[:, cy - 1:cy + 2, cx - 1:cx + 2, :] = 255.0
+    return clip
+
+
+LENS_SITES = [(70, 60), (370, 70), (220, 165), (80, 270), (360, 265)]
+
+
+@pytest.mark.parametrize("count", [2, 3, 4, 5])
+def test_several_lenses_on_one_clip_are_all_found(M, tmp_path, count):
+    clip = np.clip(128 + np.random.default_rng(3).normal(0, 8, (4, H, W, 3)), 0, 255)
+    for cx, cy in LENS_SITES[:count]:
+        draw_lens(clip, cx, cy)
+    m = run(M, tmp_path, clip)
+    assert m["candidate_count"] == count, (m["candidates"], m["texture_rejected"], m["texture_floor"])
+    for cx, cy in LENS_SITES[:count]:
+        assert any(abs(c["x"] - cx) <= 4 and abs(c["y"] - cy) <= 4 for c in m["candidates"]), (cx, cy)
+
+
+def test_large_solid_disc_is_found(M, tmp_path):
+    clip = np.clip(128 + np.random.default_rng(3).normal(0, 8, (4, H, W, 3)), 0, 255)
+    draw_lens(clip, CX, CY, disc=30)
+    m = run(M, tmp_path, clip)
+    assert m["candidate_count"] == 1, (m["candidates"], m["texture_rejected"], m["texture_floor"])
+    assert abs(m["candidates"][0]["x"] - CX) <= 4 and abs(m["candidates"][0]["y"] - CY) <= 4
+
+
+def test_large_hollow_ring_is_reported_on_its_arcs(M, tmp_path):
+    """KNOWN LIMIT: a hollow ring (R24) is wider than the largest search scale, so its dark arcs register
+    as small cavities instead of one lens at the centre. Detected and not texture-rejected, but not one hit."""
+    clip = np.clip(128 + np.random.default_rng(3).normal(0, 8, (4, H, W, 3)), 0, 255)
+    draw_lens(clip, CX, CY, ring=(18, 24))
+    m = run(M, tmp_path, clip)
+    assert m["candidate_count"] >= 1 and m["texture_rejected_count"] == 0
+    for c in m["candidates"]:
+        assert 12 <= np.hypot(c["x"] - CX, c["y"] - CY) <= 30, c
+
+
+def test_small_clip_finds_a_standard_lens(M, tmp_path):
+    """120x90: the search radii scale with width/440, so a lens of the usual pixel size is a large target."""
+    rng = np.random.default_rng(3)
+    clip = np.clip(128 + rng.normal(0, 8, (4, 90, 120, 3)), 0, 255)
+    draw_lens(clip, 60, 45)
+    m = run(M, tmp_path, clip)
+    assert m["candidate_count"] == 1, (m["candidates"], m["texture_rejected"], m["texture_floor"], m["thresholds"])
+    assert abs(m["candidates"][0]["x"] - 60) <= 4 and abs(m["candidates"][0]["y"] - 45) <= 4
+
+
+def test_texture_rejection_is_disclosed_in_the_metrics(M, tmp_path):
+    m = run(M, tmp_path, add_lens(block_clip(4, 10, 1)))
+    assert m["candidate_count"] == 0
+    assert m["texture_rejected_count"] > 0 and len(m["texture_rejected"]) == m["texture_rejected_count"]
+    assert m["texture_rejected"][0]["texture_ratio"] < 6 and m["texture_rejected"][0]["reason"]
+    assert "does not prove" in m["limits"] and "suppressed" in m["limits"]

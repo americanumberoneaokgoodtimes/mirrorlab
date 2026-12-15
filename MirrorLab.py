@@ -4702,7 +4702,13 @@ B9_TEXTURE_RATIO = 3.0  # a candidate's contrast must exceed this many texture f
 B9_REF_WIDTH = 440.0  # the radii below are defined at this rectified width
 B9_RADII = (6, 12, 20)
 B9_MIN_DIST = 28
-B9_MAX_CANDIDATES = 3
+B9_MAX_CANDIDATES = 8  # also the cap on footprints excluded from the texture floor
+B9_FOOTPRINT = 2.0  # a candidate's footprint is a square of half-size B9_FOOTPRINT x its outer ring radius
+B9_LIMITS = (
+    "Candidates on strongly blocky or textured footage are suppressed by the z and texture gates "
+    "(texture_rejected lists peaks with contrast >= the contrast floor that they removed), so zero candidates does "
+    "not prove there is no lens. Thresholds are tuned on synthetic clips only."
+)
 
 
 def run_b9_lens_glint(
@@ -4784,6 +4790,7 @@ def run_b9_lens_glint(
         best_rad = np.where(better, r_in, best_rad)
 
     candidates: list[dict[str, Any]] = []
+    texture_rejected: list[dict[str, Any]] = []
     peak_raw = 0.0
     peak_z = 0.0
     median = mad_sigma = texture_floor = 0.0
@@ -4801,18 +4808,54 @@ def run_b9_lens_glint(
         inner = signed_map[margin:-margin, margin:-margin]
         median = float(np.median(inner))
         mad_sigma = max(1.4826 * float(np.median(np.abs(inner - median))), 1e-3)
-        texture_floor = float(np.percentile(np.abs(inner), B9_TEXTURE_PCT))
         peak_raw = float(np.max(np.abs(inner)))
         peak_z = float(np.max(np.abs(inner - median))) / mad_sigma
-        work = np.abs(signed_map)  # candidates are ranked by luminance contrast; colour never ranks one
+        # Pass 1: strongest significant peaks (z and contrast gates), each masking its footprint.
+        work = np.abs(signed_map)  # ranked by luminance contrast; colour never ranks one
+        keep = np.ones((h, w), dtype=bool)  # False inside a significant peak's footprint
+        pre: list[tuple[int, int, float, float]] = []
         for _ in range(B9_MAX_CANDIDATES):
             py, px = np.unravel_index(np.argmax(work), work.shape)
             if float(work[py, px]) <= 0.0:
                 break
             contrast = abs(float(signed_map[py, px]))
             z = abs(float(signed_map[py, px]) - median) / mad_sigma
-            if z < B9_Z_MIN or contrast < B9_CONTRAST_MIN or contrast < B9_TEXTURE_RATIO * texture_floor:
+            if z < B9_Z_MIN or contrast < B9_CONTRAST_MIN:
                 break
+            pre.append((int(px), int(py), contrast, z))
+            half = max(min_dist, int(round(B9_FOOTPRINT * round(int(best_rad[py, px]) * 1.85))))
+            y0, y1 = max(0, py - half), min(h, py + half)
+            x0, x1 = max(0, px - half), min(w, px + half)
+            keep[y0:y1, x0:x1] = False
+            work[y0:y1, x0:x1] = 0.0
+        # Disclosure: further peaks with contrast >= the floor that the z gate suppresses (they do not
+        # shape the texture floor).
+        suppressed: list[tuple[int, int, float, float]] = []
+        for _ in range(B9_MAX_CANDIDATES - len(pre)):
+            py, px = np.unravel_index(np.argmax(work), work.shape)
+            contrast = abs(float(signed_map[py, px]))
+            if contrast < B9_CONTRAST_MIN:
+                break
+            suppressed.append((int(px), int(py), contrast, abs(float(signed_map[py, px]) - median) / mad_sigma))
+            half = max(min_dist, int(round(B9_FOOTPRINT * round(int(best_rad[py, px]) * 1.85))))
+            work[max(0, py - half):min(h, py + half), max(0, px - half):min(w, px + half)] = 0.0
+        # Pass 2: the texture floor is the clip's own background, measured with those footprints
+        # excluded so lenses cannot inflate it (and reject themselves).
+        bg = np.abs(signed_map[margin:-margin, margin:-margin])[keep[margin:-margin, margin:-margin]]
+        if bg.size < 100:
+            bg = np.abs(inner).ravel()
+        texture_floor = float(np.percentile(bg, B9_TEXTURE_PCT))
+        for px, py, contrast, z in suppressed:
+            texture_rejected.append({"x": px, "y": py, "score": round(contrast, 2), "z": round(z, 2),
+                                     "texture_ratio": round(contrast / max(texture_floor, 1e-6), 2),
+                                     "reason": "z below threshold"})
+        for px, py, contrast, z in pre:
+            ratio = contrast / max(texture_floor, 1e-6)
+            if contrast < B9_TEXTURE_RATIO * texture_floor:
+                texture_rejected.append({"x": px, "y": py, "score": round(contrast, 2), "z": round(z, 2),
+                                         "texture_ratio": round(ratio, 2),
+                                         "reason": "texture ratio below threshold"})
+                continue
             src_xy = None
             if rect_to_source is not None:
                 v = np.asarray(rect_to_source, dtype=np.float64) @ np.array([float(px), float(py), 1.0])
@@ -4820,13 +4863,11 @@ def run_b9_lens_glint(
                     src_xy = [round(float(v[0] / v[2]), 2), round(float(v[1] / v[2]), 2)]
             candidates.append(
                 {
-                    "x": int(px), "y": int(py), "radius": int(best_rad[py, px]),
+                    "x": px, "y": py, "radius": int(best_rad[py, px]),
                     "score": round(contrast, 2), "z": round(float(z), 2), "source_xy": src_xy,
+                    "texture_ratio": round(ratio, 2),
                 }
             )
-            y0, y1 = max(0, py - min_dist), min(h, py + min_dist)
-            x0, x1 = max(0, px - min_dist), min(w, px + min_dist)
-            work[y0:y1, x0:x1] = 0.0
 
     # Heat map on a fixed scale (4x the contrast floor), not on the clip maximum.
     norm_map = np.clip(score_map / (4.0 * B9_CONTRAST_MIN), 0.0, 1.0)
@@ -4860,16 +4901,21 @@ def run_b9_lens_glint(
         "id": "b9_lens_glint",
         "branch": "B9_LENS_GLINT",
         "tier": "FORENSIC",
-        "title": f"B9 · Lens Glint & Cavity Detector ({len(candidates)} hits)",
+        "title": f"B9 · Lens Glint & Cavity Detector ({len(candidates)} hits"
+        + (f", {len(texture_rejected)} suppressed by texture gate)" if texture_rejected else ")"),
         "path": out_path,
         "metrics": {
             "candidate_count": len(candidates),
             "peak_score": round(peak_raw, 2),
             "peak_z": round(float(peak_z), 2),
             "candidates": candidates,
+            "texture_rejected": texture_rejected,
+            "texture_rejected_count": len(texture_rejected),
+            "limits": B9_LIMITS,
             "thresholds": {
                 "z_min": B9_Z_MIN, "contrast_min": B9_CONTRAST_MIN,
                 "texture_pct": B9_TEXTURE_PCT, "texture_ratio": B9_TEXTURE_RATIO,
+                "max_candidates": B9_MAX_CANDIDATES, "footprint": B9_FOOTPRINT,
                 "radii_scale": round(scale, 4), "radii": radii, "min_dist": min_dist,
                 "reference_width": int(B9_REF_WIDTH),
             },
