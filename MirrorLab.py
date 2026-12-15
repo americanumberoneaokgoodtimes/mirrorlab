@@ -113,7 +113,6 @@ ALLOWED_RETINEX_CKPTS = {
 }
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB safety cap
 MAX_ANALYSIS_FRAMES = 2000
-SEQUENTIAL_DECODE_SPAN_LIMIT = 2500
 MAX_UNREPORTED_STREAM_FRAMES = 10000
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -2279,6 +2278,7 @@ def decode_media_frames(
     decoded_indices: list[int] = []
     frame_cap_reached = False
     truncated_by_max = False
+    seek_fallback = False
     eff_step = float(frame_step)
     cap = cv2.VideoCapture(str(path))
     if cap.isOpened():
@@ -2319,41 +2319,36 @@ def decode_media_frames(
             last_idx = unique_indices[-1] if unique_indices else start_f
             emit.begin(len(unique_indices), fps=fps, eff_step=eff_step)
 
-            # Sequential grab/retrieve from 0 (or start_f) avoids B-frame / open-GOP seek drift
-            if last_idx <= SEQUENTIAL_DECODE_SPAN_LIMIT:
-                target_set = set(unique_indices)
-                for cur_f in range(0, last_idx + 1):
-                    if not cap.grab():
-                        break
-                    if cur_f in target_set:
-                        ok, frame = cap.retrieve()
-                        if ok and frame is not None:
-                            emit(frame)
-                            decoded_indices.append(cur_f)
-            elif (last_idx - start_f) <= SEQUENTIAL_DECODE_SPAN_LIMIT:
-                begin_at = start_f
-                if start_f > 0:
-                    cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
-                    pos = cap.get(cv2.CAP_PROP_POS_FRAMES)
-                    # Verify the seek: some containers/codecs land on a nearby keyframe instead.
-                    if pos is None or not math.isfinite(pos) or int(round(pos)) != start_f:
-                        logger.info(
-                            "Seek to frame %d landed at %s; decoding sequentially from frame 0.", start_f, pos
-                        )
-                        cap.release()
-                        cap = cv2.VideoCapture(str(path))
-                        begin_at = 0
-                target_set = set(unique_indices)
-                for cur_f in range(begin_at, last_idx + 1):
-                    if not cap.grab():
-                        break
-                    if cur_f in target_set:
-                        ok, frame = cap.retrieve()
-                        if ok and frame is not None:
-                            emit(frame)
-                            decoded_indices.append(cur_f)
+            # One sequential grab/retrieve loop for every span: it avoids B-frame / open-GOP seek
+            # drift. A seek is used only to skip to start_f, and only when it is verified.
+            begin_at = 0
+            if start_f > 0:
+                cap.set(cv2.CAP_PROP_POS_FRAMES, start_f)
+                pos = cap.get(cv2.CAP_PROP_POS_FRAMES)
+                # Verify the seek: some containers/codecs land on a nearby keyframe instead.
+                if pos is not None and math.isfinite(pos) and int(round(pos)) == start_f:
+                    begin_at = start_f
+                else:
+                    logger.info(
+                        "Seek to frame %d landed at %s; decoding sequentially from frame 0.", start_f, pos
+                    )
+                    cap.release()
+                    cap = cv2.VideoCapture(str(path))
+            target_set = set(unique_indices)
+            for cur_f in range(begin_at, last_idx + 1):
+                if not cap.grab():
+                    break
+                if cur_f in target_set:
+                    ok, frame = cap.retrieve()
+                    if ok and frame is not None:
+                        emit(frame)
+                        decoded_indices.append(cur_f)
 
+            # Last resort, only after the sequential pass produced nothing: per-index seek, which
+            # may drift on B-frame streams. It is recorded in the decode metadata.
             if emit.count == 0:
+                seek_fallback = True
+                logger.warning("Sequential decode of %s produced no frames; seeking per index.", path.name)
                 for idx in unique_indices:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
                     ok, frame = cap.read()
@@ -2440,6 +2435,7 @@ def decode_media_frames(
                 "frame_cap_reached": frame_cap_reached,
                 "truncated_by_max_frames": truncated_by_max,
                 "decoder": "opencv_videocapture",
+                "seek_fallback": seek_fallback,
                 "fps_source": fps_source,
             }
 
@@ -2615,6 +2611,7 @@ def probe_media(
         "pix_fmt": pix_fmt,
         "bit_rate": bit_rate,
         "decoder": decoded_meta["decoder"],
+        "seek_fallback": bool(decoded_meta.get("seek_fallback", False)),
         "fps_source": decoded_meta.get("fps_source", "assumed_default"),
     }
 

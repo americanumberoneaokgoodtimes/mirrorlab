@@ -47,8 +47,19 @@ def client(M, tmp_path, monkeypatch):
         yield test_client
 
 
-def write_video(M, path, n, fps, w=160, h=120) -> Path:
-    """Write n deterministic frames (textured wall, dark framed window, one glint) to .avi or .mp4."""
+FRAME_CODE_BITS = 12
+
+
+def read_frame_code(frame) -> int:
+    """The frame number drawn by write_video(code_frames=True)."""
+    return sum(1 << b for b in range(FRAME_CODE_BITS) if frame[0:8, b * 8:b * 8 + 8].mean() > 127)
+
+
+def write_video(M, path, n, fps, w=160, h=120, code_frames=False) -> Path:
+    """Write n deterministic frames (textured wall, dark framed window, one glint) to .avi or .mp4.
+
+    With code_frames the frame number is drawn along the top edge as 12 black/white 8x8 blocks
+    (see read_frame_code), so a test can tell which source frame a decoder returned."""
     path = Path(path)
     cv2, np = M.cv2, M.np
     codecs = {".avi": "MJPG", ".mp4": "mp4v"}
@@ -65,6 +76,9 @@ def write_video(M, path, n, fps, w=160, h=120) -> Path:
             frame[top_left[1]:bottom_right[1], top_left[0]:bottom_right[0]] //= 4
             cv2.rectangle(frame, top_left, bottom_right, (230, 230, 230), 2)
             cv2.circle(frame, (w // 3 + i % (w // 3), h // 2), max(2, h // 30), (255, 255, 255), -1)
+            if code_frames:
+                for bit in range(FRAME_CODE_BITS):
+                    frame[0:8, bit * 8:bit * 8 + 8] = 255 if (i >> bit) & 1 else 0
             writer.write(frame)
     finally:
         writer.release()
