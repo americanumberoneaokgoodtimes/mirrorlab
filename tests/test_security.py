@@ -59,3 +59,25 @@ def test_401_carries_cors_headers_for_allowed_origin(M, client, monkeypatch):
     assert res.headers["access-control-allow-origin"] == "http://localhost:8000"
     ok = client.get("/api/runs", headers={"X-MirrorLab-Token": "secret"})
     assert ok.status_code == 200
+
+
+REBIND = {"Host": "attacker.example:8000", "Origin": "http://attacker.example:8000"}
+
+
+def test_dns_rebinding_with_matching_origin_is_stopped_by_host_guard(client):
+    assert client.delete("/api/runs/20240101T000000Z_deadbeef", headers=REBIND).status_code == 400
+    res = client.post("/api/analyze", files={"file": ("a.avi", b"x", "application/octet-stream")}, headers=REBIND)
+    assert res.status_code == 400
+    assert client.get("/api/runs", headers=REBIND).status_code == 400
+
+
+def test_foreign_origin_head_artifact_and_health_post(client):
+    h = {"Origin": "https://evil.example"}
+    assert client.head("/api/runs", headers=h).status_code == 403
+    assert client.get("/api/runs/20240101T000000Z_deadbeef/00_source/a.avi", headers=h).status_code == 403
+    assert client.post("/api/health", headers=h).status_code == 403
+
+
+def test_host_header_forms(client):
+    assert client.get("/api/health", headers={"Host": "localhost."}).status_code == 400
+    assert client.get("/api/health", headers={"Host": "[::1]:8000"}).status_code == 200
