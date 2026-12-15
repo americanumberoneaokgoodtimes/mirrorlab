@@ -56,8 +56,9 @@ function page(...names) {
 }
 
 // runSelectedBranches on the browser engine; `worker` is the pending CV worker reply.
-function browserRun() {
+function browserRun(stateExtra = {}) {
   const ctx = page('runSelectedBranches');
+  Object.assign(ctx.state, stateExtra);
   const worker = deferred();
   Object.assign(ctx, {
     isQuadConvexAndValid: () => true,
@@ -92,7 +93,7 @@ test('a source snapshot does not follow later changes to the state', () => {
   });
 
   assert.deepEqual({ ...snap }, {
-    sha256: SHA_A, fileName: 'a.avi', fps: 25, fpsOrigin: 'container', sourceMode: 'upload', generation: 0,
+    sha256: SHA_A, fileName: 'a.avi', fps: 25, fpsOrigin: 'container', decode: null, sourceMode: 'upload', generation: 0,
   });
 });
 
@@ -115,6 +116,18 @@ test('the manifest describes the source and range the run started with', async (
   assert.equal(m.time_range_sec.end, 0.04);
   assert.equal(ctx.state.artifacts.map((a) => a.id).join(), 'b7');
   assert.deepEqual(ctx.revoked, ['blob:old']);
+});
+
+test('the manifest carries the import shortfall of the source the run started with', async () => {
+  const { ctx, reply, run } = browserRun({
+    sourceDecode: { planned_count: 10, missing_indices: [4], missing_count: 1, decode_complete: false, decode_warning: 'w' },
+  });
+  await flush();
+  ctx.state.sourceDecode = null;
+  reply();
+  await run;
+  assert.equal(ctx.state.manifest.source_decode.missing_count, 1);
+  assert.deepEqual([...ctx.state.manifest.source_decode.missing_indices], [4]);
 });
 
 test('a run overtaken by a new source publishes nothing', async () => {
