@@ -3104,8 +3104,9 @@
       const B9_RADII = [6, 12, 20];
       const B9_MIN_DIST = 28;
       const B9_MAX_CANDIDATES = 8;
+      const B9_MAX_PEAKS = 64;
       const B9_FOOTPRINT = 2.0;
-      const B9_LIMITS = 'Candidates on strongly blocky or textured footage are suppressed by the z and texture gates (texture_rejected lists peaks with contrast >= the contrast floor that they removed), so zero candidates does not prove there is no lens. Thresholds are tuned on synthetic clips only.';
+      const B9_LIMITS = 'Candidates on strongly blocky or textured footage are suppressed by the z and texture gates (texture_rejected lists peaks with contrast >= the contrast floor that they removed), so zero candidates does not prove there is no lens. Oversize or hollow lenses can appear as several arc hits, so candidate_count is not a lens count. At most 8 candidates are reported (cap_reached / candidates_omitted say when more passed). Thresholds are tuned on synthetic clips only.';
 
       // Raw luminance contrast (levels) with a robust z against the clip's own score map; nothing is
       // normalised by the clip maximum, and colour alone never qualifies (needs >= B9_CONTRAST_MIN of
@@ -3187,6 +3188,7 @@
 
         const candidates = [];
         const textureRejected = [];
+        let omitted = 0, peaksTotal = 0;
         let peakRaw = 0, peakZ = 0, median = 0, madSigma = 0, textureFloor = 0;
         if (valid) {
           // z is taken on the UNRECTIFIED signed contrast: zero-mean noise then has median ~0 and a
@@ -3232,7 +3234,7 @@
             }
           };
           const footprint = (bp) => Math.max(minDist, Math.round(B9_FOOTPRINT * Math.round((bestRad[bp] || radii[1]) * 1.85)));
-          for (let c = 0; c < B9_MAX_CANDIDATES; c++) {
+          for (let c = 0; c < B9_MAX_PEAKS; c++) {
             const bp = argmax();
             if (bp === -1) break;
             const contrast = Math.abs(signedMap[bp]);
@@ -3247,7 +3249,7 @@
           // Disclosure: further peaks with contrast >= the floor that the z gate suppresses (they do
           // not shape the texture floor).
           const suppressed = [];
-          for (let c = pre.length; c < B9_MAX_CANDIDATES; c++) {
+          for (let c = 0; c < B9_MAX_CANDIDATES; c++) {
             const bp = argmax();
             if (bp === -1) break;
             const contrast = Math.abs(signedMap[bp]);
@@ -3256,6 +3258,7 @@
             suppressed.push({ cx, cy, contrast, z: Math.abs(signedMap[bp] - median) / madSigma });
             maskBox(cx, cy, footprint(bp), work, 0);
           }
+          peaksTotal = pre.length;
           // Pass 2: the texture floor is the clip's own background with those footprints excluded, so
           // lenses cannot inflate it (and reject themselves).
           let bgArr = new Float32Array(inner.length), nb = 0;
@@ -3290,6 +3293,7 @@
               });
               continue;
             }
+            if (candidates.length >= B9_MAX_CANDIDATES) { omitted++; continue; }
             let srcXy = null;
             if (rectToSource) {
               const M = rectToSource;
@@ -3331,13 +3335,13 @@
         });
 
         return {
-          outFrames, candidates, textureRejected, limits: B9_LIMITS, peakScore: Number(peakRaw.toFixed(2)), peakZ: Number(peakZ.toFixed(2)),
+          outFrames, candidates, textureRejected, limits: B9_LIMITS, omitted, peaksTotal, peakScore: Number(peakRaw.toFixed(2)), peakZ: Number(peakZ.toFixed(2)),
           scoreMedian: Number(median.toFixed(3)), scoreSigma: Number(madSigma.toFixed(3)),
           textureFloor: Number(textureFloor.toFixed(3)),
           thresholds: {
             z_min: B9_Z_MIN, contrast_min: B9_CONTRAST_MIN, texture_pct: B9_TEXTURE_PCT, texture_ratio: B9_TEXTURE_RATIO, radii_scale: Number(scale.toFixed(4)),
             radii: radii, min_dist: minDist, reference_width: B9_REF_WIDTH,
-            max_candidates: B9_MAX_CANDIDATES, footprint: B9_FOOTPRINT,
+            max_candidates: B9_MAX_CANDIDATES, max_peaks: B9_MAX_PEAKS, footprint: B9_FOOTPRINT,
           },
         };
       }
@@ -3689,14 +3693,14 @@
               H[3] + cropOrigin[1] * H[6], H[4] + cropOrigin[1] * H[7], H[5] + cropOrigin[1] * H[8],
               H[6], H[7], H[8],
             ];
-            const { outFrames, candidates, textureRejected, limits, peakScore, peakZ, thresholds, scoreMedian, scoreSigma, textureFloor } =
+            const { outFrames, candidates, textureRejected, limits, omitted, peaksTotal, peakScore, peakZ, thresholds, scoreMedian, scoreSigma, textureFloor } =
               runLensGlintDetector(rpcaVideoFrames, rectW, rectH, sens, rectToSource);
             b9VideoFrames = outFrames;
             outputs.push({
               id: 'b9_lens_glint',
               branch: 'B9_LENS_GLINT',
               tier: 'FORENSIC',
-              title: 'B9 · Lens Glint & Cavity Detector (' + candidates.length + ' hits' + (textureRejected.length ? ', ' + textureRejected.length + ' suppressed by texture gate)' : ')'),
+              title: 'B9 · Lens Glint & Cavity Detector (' + candidates.length + ' hits' + (textureRejected.length ? ', ' + textureRejected.length + ' suppressed by texture/z gate)' : ')'),
               w: rectW,
               h: rectH,
               still: outFrames[Math.floor(outFrames.length / 2)],
@@ -3708,6 +3712,10 @@
                 candidates,
                 texture_rejected: textureRejected,
                 texture_rejected_count: textureRejected.length,
+                cap_reached: omitted > 0,
+                candidates_omitted: omitted,
+                significant_peaks: peaksTotal,
+                peak_bound_reached: peaksTotal >= B9_MAX_PEAKS,
                 limits,
                 thresholds,
                 score_median: scoreMedian,
@@ -6558,7 +6566,6 @@
         if (m.dx !== undefined && m.dy !== undefined) facts.push(`ghost Δ${m.dx},${m.dy}px${m.auto_detected ? ' (auto)' : ''}`);
         if (m.candidate_count !== undefined) facts.push(`${m.candidate_count} candidate(s)`);
         if (m.texture_rejected_count) facts.push(`${m.texture_rejected_count} suppressed by texture/z gate`);
-        if (m.limits) facts.push(m.limits);
         if (m.unverified_edge_fraction !== undefined) facts.push(`unverified edges ${(m.unverified_edge_fraction * 100).toFixed(1)}%`);
         if (facts.length) {
           const methodEl = document.createElement('div');
@@ -6566,6 +6573,13 @@
           methodEl.textContent = facts.join(' · ');
           methodEl.title = facts.join('\n');
           body.appendChild(methodEl);
+        }
+        if (m.limits) {
+          const limitsEl = document.createElement('div');
+          limitsEl.className = 'text-[10px] font-mono text-amber-300/80';
+          limitsEl.style.whiteSpace = 'normal'; // wrapped, not truncated
+          limitsEl.textContent = 'Limits: ' + m.limits;
+          body.appendChild(limitsEl);
         }
 
         const footer = document.createElement('div');

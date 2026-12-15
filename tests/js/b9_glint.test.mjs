@@ -227,3 +227,26 @@ test('texture/z suppression is disclosed in the metrics', () => {
   assert.match(r.limits, /does not prove/);
   assert.match(r.limits, /suppressed/);
 });
+
+test('12 lenses (more than the report cap of 8) do not poison the texture floor', () => {
+  const w = 880, h = 660;
+  const f = sizedNoise(w, h, 2, 3);
+  const sites = [];
+  for (const y of [80, 330, 580]) for (let i = 0; i < 5; i++) sites.push([80 + 160 * i, y]);
+  const use = sites.slice(0, 12);
+  for (const [cx, cy] of use) drawLens(f, w, h, cx, cy);
+  const r = runSized(f, w, h);
+  assert.equal(r.peaksTotal, 12);
+  assert.equal(r.textureRejected.length, 0, JSON.stringify(r.textureRejected));
+  assert.equal(r.candidates.length, 8);
+  assert.equal(r.omitted, 4);
+  for (const c of r.candidates) assert.ok(use.some(([cx, cy]) => Math.abs(c.x - cx) <= 8 && Math.abs(c.y - cy) <= 8));
+  assert.ok(r.textureFloor < 12);
+});
+test('limits state arc hits and the report cap', () => {
+  const r = run(noiseClip());
+  assert.match(r.limits, /several arc hits/);
+  assert.match(r.limits, /not a lens count/);
+  assert.match(r.limits, /At most 8 candidates/);
+  assert.equal(r.omitted, 0);
+});

@@ -240,3 +240,34 @@ def test_texture_rejection_is_disclosed_in_the_metrics(M, tmp_path):
     assert m["texture_rejected_count"] > 0 and len(m["texture_rejected"]) == m["texture_rejected_count"]
     assert m["texture_rejected"][0]["texture_ratio"] < 6 and m["texture_rejected"][0]["reason"]
     assert "does not prove" in m["limits"] and "suppressed" in m["limits"]
+
+
+def many_lens_clip(count):
+    rng = np.random.default_rng(3)
+    clip = np.clip(128 + rng.normal(0, 8, (4, 660, 880, 3)), 0, 255)
+    xs = [80 + 160 * i for i in range(5)]
+    ys = [80, 330, 580]
+    sites = [(x, y) for y in ys for x in xs][:count]
+    for cx, cy in sites:
+        draw_lens(clip, cx, cy)
+    return clip, sites
+
+
+@pytest.mark.parametrize("count", [9, 12])
+def test_more_lenses_than_the_report_cap_do_not_poison_the_floor(M, tmp_path, count):
+    """880x660 doubles every search radius; 9 and 12 lenses exceed the report cap of 8."""
+    clip, sites = many_lens_clip(count)
+    m = run(M, tmp_path, clip)
+    assert m["significant_peaks"] == count
+    assert m["texture_rejected_count"] == 0, m["texture_rejected"]
+    assert m["candidate_count"] == 8 and m["cap_reached"] and m["candidates_omitted"] == count - 8
+    for c in m["candidates"]:
+        assert any(abs(c["x"] - cx) <= 8 and abs(c["y"] - cy) <= 8 for cx, cy in sites)
+    assert m["texture_floor"] < 12
+
+
+def test_limits_state_arc_hits_and_the_report_cap(M, tmp_path):
+    m = run(M, tmp_path, noise_clip())
+    assert "several arc hits" in m["limits"] and "not a lens count" in m["limits"]
+    assert "At most 8 candidates" in m["limits"]
+    assert m["cap_reached"] is False and m["candidates_omitted"] == 0

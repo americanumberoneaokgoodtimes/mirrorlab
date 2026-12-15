@@ -4702,12 +4702,15 @@ B9_TEXTURE_RATIO = 3.0  # a candidate's contrast must exceed this many texture f
 B9_REF_WIDTH = 440.0  # the radii below are defined at this rectified width
 B9_RADII = (6, 12, 20)
 B9_MIN_DIST = 28
-B9_MAX_CANDIDATES = 8  # also the cap on footprints excluded from the texture floor
+B9_MAX_CANDIDATES = 8  # most candidates reported (the strongest); the rest are counted in candidates_omitted
+B9_MAX_PEAKS = 64  # safety bound on significant peaks whose footprints are excluded from the texture floor
 B9_FOOTPRINT = 2.0  # a candidate's footprint is a square of half-size B9_FOOTPRINT x its outer ring radius
 B9_LIMITS = (
     "Candidates on strongly blocky or textured footage are suppressed by the z and texture gates "
     "(texture_rejected lists peaks with contrast >= the contrast floor that they removed), so zero candidates does "
-    "not prove there is no lens. Thresholds are tuned on synthetic clips only."
+    "not prove there is no lens. Oversize or hollow lenses can appear as several arc hits, so candidate_count is "
+    "not a lens count. At most 8 candidates are reported (cap_reached / candidates_omitted say when more passed). "
+    "Thresholds are tuned on synthetic clips only."
 )
 
 
@@ -4791,6 +4794,8 @@ def run_b9_lens_glint(
 
     candidates: list[dict[str, Any]] = []
     texture_rejected: list[dict[str, Any]] = []
+    omitted = 0
+    peaks_total = 0
     peak_raw = 0.0
     peak_z = 0.0
     median = mad_sigma = texture_floor = 0.0
@@ -4814,7 +4819,7 @@ def run_b9_lens_glint(
         work = np.abs(signed_map)  # ranked by luminance contrast; colour never ranks one
         keep = np.ones((h, w), dtype=bool)  # False inside a significant peak's footprint
         pre: list[tuple[int, int, float, float]] = []
-        for _ in range(B9_MAX_CANDIDATES):
+        for _ in range(B9_MAX_PEAKS):
             py, px = np.unravel_index(np.argmax(work), work.shape)
             if float(work[py, px]) <= 0.0:
                 break
@@ -4831,7 +4836,7 @@ def run_b9_lens_glint(
         # Disclosure: further peaks with contrast >= the floor that the z gate suppresses (they do not
         # shape the texture floor).
         suppressed: list[tuple[int, int, float, float]] = []
-        for _ in range(B9_MAX_CANDIDATES - len(pre)):
+        for _ in range(B9_MAX_CANDIDATES):
             py, px = np.unravel_index(np.argmax(work), work.shape)
             contrast = abs(float(signed_map[py, px]))
             if contrast < B9_CONTRAST_MIN:
@@ -4839,6 +4844,7 @@ def run_b9_lens_glint(
             suppressed.append((int(px), int(py), contrast, abs(float(signed_map[py, px]) - median) / mad_sigma))
             half = max(min_dist, int(round(B9_FOOTPRINT * round(int(best_rad[py, px]) * 1.85))))
             work[max(0, py - half):min(h, py + half), max(0, px - half):min(w, px + half)] = 0.0
+        peaks_total = len(pre)
         # Pass 2: the texture floor is the clip's own background, measured with those footprints
         # excluded so lenses cannot inflate it (and reject themselves).
         bg = np.abs(signed_map[margin:-margin, margin:-margin])[keep[margin:-margin, margin:-margin]]
@@ -4861,6 +4867,9 @@ def run_b9_lens_glint(
                 v = np.asarray(rect_to_source, dtype=np.float64) @ np.array([float(px), float(py), 1.0])
                 if abs(v[2]) > 1e-12:
                     src_xy = [round(float(v[0] / v[2]), 2), round(float(v[1] / v[2]), 2)]
+            if len(candidates) >= B9_MAX_CANDIDATES:
+                omitted += 1
+                continue
             candidates.append(
                 {
                     "x": px, "y": py, "radius": int(best_rad[py, px]),
@@ -4902,7 +4911,7 @@ def run_b9_lens_glint(
         "branch": "B9_LENS_GLINT",
         "tier": "FORENSIC",
         "title": f"B9 · Lens Glint & Cavity Detector ({len(candidates)} hits"
-        + (f", {len(texture_rejected)} suppressed by texture gate)" if texture_rejected else ")"),
+        + (f", {len(texture_rejected)} suppressed by texture/z gate)" if texture_rejected else ")"),
         "path": out_path,
         "metrics": {
             "candidate_count": len(candidates),
@@ -4911,11 +4920,15 @@ def run_b9_lens_glint(
             "candidates": candidates,
             "texture_rejected": texture_rejected,
             "texture_rejected_count": len(texture_rejected),
+            "cap_reached": omitted > 0,
+            "candidates_omitted": omitted,
+            "significant_peaks": peaks_total,
+            "peak_bound_reached": peaks_total >= B9_MAX_PEAKS,
             "limits": B9_LIMITS,
             "thresholds": {
                 "z_min": B9_Z_MIN, "contrast_min": B9_CONTRAST_MIN,
                 "texture_pct": B9_TEXTURE_PCT, "texture_ratio": B9_TEXTURE_RATIO,
-                "max_candidates": B9_MAX_CANDIDATES, "footprint": B9_FOOTPRINT,
+                "max_candidates": B9_MAX_CANDIDATES, "max_peaks": B9_MAX_PEAKS, "footprint": B9_FOOTPRINT,
                 "radii_scale": round(scale, 4), "radii": radii, "min_dist": min_dist,
                 "reference_width": int(B9_REF_WIDTH),
             },
