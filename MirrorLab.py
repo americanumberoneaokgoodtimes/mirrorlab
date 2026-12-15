@@ -131,7 +131,7 @@ BRANCH_METHODS_PYTHON: dict[str, str] = {
     "B3_RETINEXFORMER": "Retinexformer model when installed, else float32 MSRCR",
     "B4_MULTIFRAME_SR": "shared: temporal medians, bilinear 2x, bilateral 5, unsharp sigma 1.4",
     "B5_WINDOWSEAT": "WindowSeat model subprocess (exploratory)",
-    "B8_GHOST_DECONV": "shared: gradient autocorrelation offset, Wiener deconvolution (reg 0.015)",
+    "B8_GHOST_DECONV": "shared: Laplacian-autocorrelation signed 2-D offset with sparsity sign test, Wiener deconvolution (reg 0.015)",
 }
 ENGINE_NOTES = [
     "B4 and B8 use the same method in the browser and Python engines (parity-tested within 3/255).",
@@ -2877,33 +2877,11 @@ def detect_mirror_quad(frame_bgr: np.ndarray) -> list[list[int]]:
     return clamp_quad_to_frame(order_quad_clockwise(best_quad), w, h)
 
 
-def compute_ghosting_metrics(roi_bgr: np.ndarray) -> dict[str, Any]:
-    gray = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    grad = np.hypot(gx, gy)
-    grad = grad - np.mean(grad)
-
-    fft = np.fft.rfft2(grad)
-    acorr = np.fft.irfft2(np.abs(fft) ** 2, s=grad.shape)
-    acorr = np.fft.fftshift(acorr)
-    cy, cx = grad.shape[0] // 2, grad.shape[1] // 2
-    center_val = float(max(acorr[cy, cx], 1e-6))
-    acorr_norm = acorr / center_val
-
-    yy, xx = np.ogrid[: grad.shape[0], : grad.shape[1]]
-    dist = np.hypot(xx - cx, yy - cy)
-    annulus = (dist >= 4.0) & (dist <= 24.0)
-
-    if np.any(annulus):
-        masked = np.where(annulus, acorr_norm, 0.0)
-        py, px = np.unravel_index(np.argmax(masked), masked.shape)
-        peak_ratio = float(masked[py, px])
-        peak_offset = float(np.hypot(px - cx, py - cy))
-    else:
-        peak_ratio = 0.0
-        peak_offset = 0.0
-
+def compute_ghosting_metrics(roi_bgr: np.ndarray, roi_frames: Any = None) -> dict[str, Any]:
+    """Pre-analysis ghost check: estimate_ghost over the rectified ROI frames (the mid frame alone when
+    roi_frames is empty), plus the red/blue skew of the mid frame's dark pixels."""
+    details: dict[str, Any] = {}
+    est = estimate_ghost(roi_frames if roi_frames is not None and len(roi_frames) else roi_bgr, details=details)
     lum = cv2.cvtColor(roi_bgr, cv2.COLOR_BGR2YCrCb)[:, :, 0]
     dark_mask = lum <= np.percentile(lum, 25)
     if np.any(dark_mask):
@@ -2914,9 +2892,16 @@ def compute_ghosting_metrics(roi_bgr: np.ndarray) -> dict[str, Any]:
         rb_skew = 1.0
 
     return {
-        "detected": bool(peak_ratio >= 0.14),
-        "peak_offset_px": round(peak_offset, 2),
-        "peak_ratio": round(peak_ratio, 4),
+        "detected": est is not None,
+        "dx": est["dx"] if est else None,
+        "dy": est["dy"] if est else None,
+        "confidence": est["confidence"] if est else None,
+        "direction_ambiguous": bool(est["direction_ambiguous"]) if est else False,
+        "candidates": est["candidates"] if est else [],
+        "reason": None if est else details.get("reason", "no_peak"),
+        "frames_used": est["frames_used"] if est else None,
+        "peak_offset_px": round(math.hypot(est["dx"], est["dy"]), 2) if est else 0.0,
+        "peak_ratio": est["peak"] if est else 0.0,
         "red_blue_transmission_skew": rb_skew,
     }
 
@@ -3055,7 +3040,11 @@ def finish_analysis(
     else:
         blockiness = 0.0
 
-    ghosting = compute_ghosting_metrics(roi_crop)
+    roi_frames: list[np.ndarray] = []
+    if col.orb_gray:
+        for i in _sample_indices(len(col.orb_gray), min(len(col.orb_gray), GHOST_MAX_FRAMES)):
+            roi_frames.append(cv2.warpPerspective(col.orb_gray[i], H_roi, (rect_w, rect_h), flags=cv2.INTER_LINEAR))
+    ghosting = compute_ghosting_metrics(roi_crop, roi_frames)
 
     pw, ph = col.preview_size or (fw, fh)
     n_t = len(col.preview_b64) if col.include_previews else col.count
@@ -4604,29 +4593,231 @@ def run_b7_spectral_chroma(
 # ==============================================================================
 # Branch B8: Secondary Glass Ghosting Auto-Detection & Wiener Deconvolution
 # ==============================================================================
-def _estimate_ghost_offset_2d(frame_bgr: np.ndarray) -> tuple[int, int]:
-    gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
-    gx = cv2.Sobel(gray, cv2.CV_32F, 1, 0, ksize=3)
-    gy = cv2.Sobel(gray, cv2.CV_32F, 0, 1, ksize=3)
-    grad = np.hypot(gx, gy)
-    grad = grad - np.mean(grad)
-    fft = np.fft.rfft2(grad)
-    acorr = np.fft.fftshift(np.fft.irfft2(np.abs(fft) ** 2, s=grad.shape))
-    cy, cx = grad.shape[0] // 2, grad.shape[1] // 2
-    yy, xx = np.ogrid[: grad.shape[0], : grad.shape[1]]
-    dist = np.hypot(xx - cx, yy - cy)
-    annulus = (dist >= 4.0) & (dist <= 24.0) & ((xx - cx) >= 0)
-    if not np.any(annulus):
-        return 8, 4
-    masked = np.where(annulus, acorr, -1e9)
-    py, px = np.unravel_index(np.argmax(masked), masked.shape)
-    dx, dy = int(px - cx), int(py - cy)
-    if dx == 0 and dy == 0:
-        return 8, 4
-    return dx, dy
+# One estimator serves the pre-analysis and B8 (the browser engine has the same function, estimateGhost).
+GHOST_RING = (4, 24)  # search ring in analysed pixels (the sliders cap |dx|, |dy| at 20)
+GHOST_MAX_W, GHOST_MAX_H = 640, 384  # centred crop (not a resample, so pixel offsets stay exact)
+GHOST_MAX_FRAMES = 12  # frames sampled evenly from the clip (all of them when fewer)
+GHOST_SIGN_FRAMES = 4  # frames deconvolved for the +d / -d sparsity comparison
+GHOST_PROM_MIN = 0.10  # peak minus the median at the same radius, in units of the zero-lag value
+GHOST_Z_MIN = 8.0  # prominence over the robust spread (1.4826 MAD) of all ring prominences
+GHOST_SIGN_MARGIN = 0.005  # relative mean L1/L2 difference below which the direction is ambiguous
+GHOST_AMBIGUOUS_PROM_MIN = 0.25  # an ambiguous direction needs this much prominence, else it is not reported
+GHOST_OVERLAP_MIN = 0.25  # lags overlapping less than this fraction of the mask are not scored
+GHOST_MARGIN = 12  # px ignored at the crop border when measuring gradient sparsity
 
 
-@functools.lru_cache(maxsize=1)
+def _next_pow2(v: int) -> int:
+    p = 1
+    while p < v:
+        p <<= 1
+    return p
+
+
+def _sample_indices(n: int, m: int) -> list[int]:
+    """m evenly spaced indices over 0..n-1 in integer arithmetic (the browser engine does the same)."""
+    return [0] if m <= 1 else [(k * (n - 1)) // (m - 1) for k in range(m)]
+
+
+def _ghost_luma(frame: Any) -> np.ndarray:
+    a = np.asarray(frame)
+    if a.ndim == 2:
+        return a.astype(np.float64)
+    return 0.114 * a[:, :, 0] + 0.587 * a[:, :, 1] + 0.299 * a[:, :, 2]  # BGR
+
+
+def _median_low(values: np.ndarray) -> float:
+    """sorted[n // 2]: the same median definition in both engines."""
+    s = np.sort(values)
+    return float(s[len(s) // 2])
+
+
+def _ghost_wiener_plane(plane: np.ndarray, dx: int, dy: int, alpha: float) -> np.ndarray:
+    """Wiener deconvolution of one float plane (not clipped); the same model as _deconvolve_ghost_wiener."""
+    pad = max(24, abs(dx) * 2, abs(dy) * 2)
+    padded = np.pad(plane, pad, mode="reflect")
+    ph, pw = padded.shape
+    W = _ghost_wiener_filter(ph, pw, dx, dy, alpha)
+    out = _irfft2(np.fft.rfft2(padded) * W, s=(ph, pw))
+    return out[pad : ph - pad, pad : pw - pad]
+
+
+def _gradient_sparsity(plane: np.ndarray, weight: np.ndarray | None) -> tuple[float, float]:
+    """(sum |grad|, sum grad^2) over the interior; the ratio L1/sqrt(L2) is lower for sparser gradients."""
+    m = GHOST_MARGIN
+    p = plane[m:-m, m:-m] if min(plane.shape) > 2 * m + 2 else plane
+    gx = np.diff(p, axis=1)
+    gy = np.diff(p, axis=0)
+    if weight is not None:
+        wt = weight[m:-m, m:-m] if weight.shape == plane.shape and min(plane.shape) > 2 * m + 2 else weight
+        gx = gx * (wt[:, 1:] * wt[:, :-1])
+        gy = gy * (wt[1:, :] * wt[:-1, :])
+    return float(np.abs(gx).sum() + np.abs(gy).sum()), float((gx * gx).sum() + (gy * gy).sum())
+
+
+def _ghost_note(details: dict[str, Any] | None, reason: str, **info: Any) -> None:
+    if details is not None:
+        details.clear()
+        details.update({"reason": reason, **info})
+
+
+def estimate_ghost(frames: Any, mask: np.ndarray | None = None, details: dict[str, Any] | None = None) -> dict[str, Any] | None:
+    """Secondary-glass ghost offset of a clip, or None when there is no evidence.
+
+    frames: one HxWx3 BGR (or HxW gray) frame, or a sequence of them (list, FrameStore); up to
+    GHOST_MAX_FRAMES evenly spaced frames are used. mask: optional HxW bool, the region to analyse.
+    The frames are Laplacian-whitened, the power spectra summed over frames and inverted to an
+    autocorrelation normalised by the mask overlap and the zero-lag value. A candidate must be a strict
+    local maximum inside the 4-24 px ring and exceed the median at its radius by GHOST_PROM_MIN and by
+    GHOST_Z_MIN robust sigmas. Autocorrelation is symmetric, so +d and -d are both deconvolved and the
+    one with the sparser gradient (lower L1/L2) is kept; if they differ by less than GHOST_SIGN_MARGIN
+    the result is direction_ambiguous and carries both candidates.
+    Returns {dx, dy, confidence, direction_ambiguous, alpha_est, prominence, z, peak, frames_used,
+    candidates, sparsity}; `confidence` = z / (z + GHOST_Z_MIN) is an ordinal score, not a probability.
+    The offset follows the deconvolution model out(x) = s(x) + a s(x - d). When it returns None and
+    `details` is a dict, details["reason"] says why (and the best candidate, if any)."""
+    if isinstance(frames, np.ndarray) and frames.ndim in (2, 3):
+        seq: Any = [frames]
+    else:
+        seq = frames
+    n = len(seq)
+    if n == 0:
+        _ghost_note(details, "no_frames")
+        return None
+    first = np.asarray(seq[0])
+    fh, fw = first.shape[:2]
+    ch, cw = min(fh, GHOST_MAX_H), min(fw, GHOST_MAX_W)
+    y0, x0 = (fh - ch) // 2, (fw - cw) // 2
+    if ch < 64 or cw < 64:
+        _ghost_note(details, "frame_too_small")
+        return None
+    mk = None
+    if mask is not None:
+        m0 = (np.asarray(mask) > 0).astype(np.float64)[y0 : y0 + ch, x0 : x0 + cw]
+        q = np.pad(m0, 1, mode="reflect")
+        mk = m0 * q[:-2, 1:-1] * q[2:, 1:-1] * q[1:-1, :-2] * q[1:-1, 2:]  # 4-neighbour erosion
+        if mk.sum() < 4096:
+            _ghost_note(details, "mask_too_small")
+            return None
+    m = min(n, GHOST_MAX_FRAMES)
+    picks = _sample_indices(n, m)
+    planes = [_ghost_luma(seq[i])[y0 : y0 + ch, x0 : x0 + cw] for i in picks]
+
+    ring_hi = GHOST_RING[1]
+    ph, pw = _next_pow2(ch + ring_hi + 1), _next_pow2(cw + ring_hi + 1)
+    cnt = float(mk.sum()) if mk is not None else float(ch * cw)
+    power = np.zeros((ph, pw // 2 + 1))
+    for pl in planes:
+        q = np.pad(pl, 1, mode="reflect")
+        lap = q[:-2, 1:-1] + q[2:, 1:-1] + q[1:-1, :-2] + q[1:-1, 2:] - 4.0 * pl
+        if mk is not None:
+            lap = lap * mk
+            lap = (lap - lap.sum() / cnt) * mk
+        else:
+            lap = lap - lap.mean()
+        spec = np.fft.rfft2(lap, s=(ph, pw))
+        power += spec.real * spec.real + spec.imag * spec.imag
+    R = np.fft.irfft2(power, s=(ph, pw))
+    if mk is not None:
+        mspec = np.fft.rfft2(mk, s=(ph, pw))
+        Nn = np.fft.irfft2(mspec.real * mspec.real + mspec.imag * mspec.imag, s=(ph, pw))
+    else:  # overlap count of two full rectangles: (ch - |dy|)(cw - |dx|), zero beyond the frame
+        ay = np.abs(np.fft.fftfreq(ph, 1.0 / ph))[:, None]
+        ax = np.abs(np.fft.fftfreq(pw, 1.0 / pw))[None, :]
+        Nn = np.where((ay < ch) & (ax < cw), (ch - ay) * (cw - ax), 0.0)
+    r0, n0 = float(R[0, 0]), float(Nn[0, 0])
+    if not r0 > 1e-9 or not n0 > 0:
+        _ghost_note(details, "flat_frames")
+        return None
+
+    L = ring_hi + 1
+    lags = np.arange(-L, L + 1)
+    sub = R[np.ix_(lags % ph, lags % pw)]
+    subn = Nn[np.ix_(lags % ph, lags % pw)]
+    valid = subn >= GHOST_OVERLAP_MIN * n0
+    rho = np.where(valid, sub * n0 / (r0 * np.where(valid, subn, 1.0)), -np.inf)
+
+    gy, gx = np.mgrid[-L : L + 1, -L : L + 1]
+    d2 = gx * gx + gy * gy
+    rad = np.sqrt(d2.astype(np.float64))
+    ring = (d2 >= GHOST_RING[0] ** 2) & (d2 <= ring_hi**2) & valid
+    half = ring & ((gy > 0) | ((gy == 0) & (gx > 0)))
+    rb = np.floor(rad + 0.5).astype(int)
+    med = np.zeros(2 * L + 2)
+    for b in range(GHOST_RING[0] - 1, ring_hi + 2):
+        sel = half & (rb == b)
+        if sel.any():
+            med[b] = _median_low(rho[sel])
+    prom = rho - med[rb]
+    pvals = prom[half]
+    if pvals.size == 0:
+        _ghost_note(details, "no_ring_data")
+        return None
+    pmed = _median_low(pvals)
+    sigma = 1.4826 * _median_low(np.abs(pvals - pmed))
+
+    c = rho[1:-1, 1:-1]
+    is_max = np.ones_like(c, dtype=bool)
+    for oy in (-1, 0, 1):
+        for ox in (-1, 0, 1):
+            if oy or ox:
+                is_max &= c > rho[1 + oy : rho.shape[0] - 1 + oy, 1 + ox : rho.shape[1] - 1 + ox]
+    cand = np.zeros_like(half)
+    cand[1:-1, 1:-1] = is_max
+    cand &= half
+    if not cand.any():
+        _ghost_note(details, "no_local_maximum")
+        return None
+    score = np.where(cand, prom, -np.inf)
+    by, bx = np.unravel_index(int(np.argmax(score)), score.shape)
+    best_prom = float(prom[by, bx])
+    z = best_prom / max(sigma, 1e-9)
+    if best_prom < GHOST_PROM_MIN or z < GHOST_Z_MIN:
+        _ghost_note(details, "no_peak", prominence=round(best_prom, 4), z=round(z, 2), prominence_min=GHOST_PROM_MIN, z_min=GHOST_Z_MIN)
+        return None
+    dx, dy = int(gx[by, bx]), int(gy[by, bx])
+    peak = float(rho[by, bx])
+
+    # amplitude from peak = a / (1 + a^2), for the sign test only (B8 uses its own alpha)
+    pk = min(max(peak, 0.02), 0.49)
+    alpha_est = min(0.6, max(0.08, (1.0 - math.sqrt(1.0 - 4.0 * pk * pk)) / (2.0 * pk)))
+    sign_idx = _sample_indices(m, min(m, GHOST_SIGN_FRAMES))
+    per: list[list[float]] = [[], []]
+    for k, sgn in enumerate((1, -1)):
+        for i in sign_idx:
+            a, b2 = _gradient_sparsity(_ghost_wiener_plane(planes[i], sgn * dx, sgn * dy, alpha_est), mk)
+            per[k].append(a / max(math.sqrt(b2), 1e-12))
+    r_pos, r_neg = float(np.mean(per[0])), float(np.mean(per[1]))
+    gap = abs(r_pos - r_neg) / max(r_pos, r_neg)
+    votes_pos = sum(1 for a, b in zip(per[0], per[1]) if a < b)  # frames where +d is the sparser
+    unanimous = votes_pos in (0, len(sign_idx))
+    ambiguous = bool(gap < GHOST_SIGN_MARGIN or not unanimous)
+    if ambiguous and best_prom < GHOST_AMBIGUOUS_PROM_MIN:
+        _ghost_note(details, "ambiguous_weak", dx=dx, dy=dy, prominence=round(best_prom, 4), z=round(z, 2), relative_gap=round(gap, 5))
+        return None
+    if not ambiguous and r_neg < r_pos:
+        dx, dy = -dx, -dy
+    return {
+        "dx": dx,
+        "dy": dy,
+        "confidence": round(z / (z + GHOST_Z_MIN), 4),
+        "direction_ambiguous": ambiguous,
+        "alpha_est": round(alpha_est, 3),
+        "prominence": round(best_prom, 4),
+        "z": round(z, 2),
+        "peak": round(peak, 4),
+        "frames_used": m,
+        "candidates": [{"dx": dx, "dy": dy}, {"dx": -dx, "dy": -dy}] if ambiguous else [{"dx": dx, "dy": dy}],
+        "sparsity": {
+            "positive": round(r_pos, 5),
+            "negative": round(r_neg, 5),
+            "relative_gap": round(gap, 5),
+            "frames_preferring_positive": votes_pos,
+            "frames_compared": len(sign_idx),
+        },
+    }
+
+
+@functools.lru_cache(maxsize=4)
 def _ghost_wiener_filter(ph: int, pw: int, dx: int, dy: int, alpha: float) -> np.ndarray:
     """Wiener filter for one ghost model. It is the same for every frame of a clip."""
     fy = np.fft.fftfreq(ph)[:, None]
@@ -4651,13 +4842,33 @@ def _deconvolve_ghost_wiener(frame_bgr: np.ndarray, dx: int, dy: int, alpha: flo
     return np.clip(cropped, 0, 255).astype(np.uint8)
 
 
+_GHOST_REASONS = {
+    "no_frames": "there were no frames",
+    "frame_too_small": "the frames are smaller than 64 px",
+    "mask_too_small": "the analysed region is too small",
+    "flat_frames": "the frames are flat (no structure to correlate)",
+    "no_ring_data": "no lag in the 4-24 px ring could be scored",
+    "no_local_maximum": "the autocorrelation has no local maximum in the 4-24 px ring",
+    "no_peak": "no autocorrelation peak in the 4-24 px ring reached the evidence thresholds "
+    f"(prominence >= {GHOST_PROM_MIN}, z >= {GHOST_Z_MIN:g})",
+    "ambiguous_weak": "a weak peak was found but +d and -d deconvolve equally well, so neither a direction nor a ghost is supported",
+    "direction_ambiguous": "a ghost peak was found but +d and -d deconvolve equally well, so the direction is ambiguous "
+    "(no automatic output; give the offset manually)",
+}
+
+
 def run_b8_ghost_deconv(
     source_frames: Any,
     out_dir: Path,
     params: dict[str, Any],
     fps: float = 15.0,
     cancel_check: Callable[[], None] | None = None,
+    skips: list[dict[str, Any]] | None = None,
+    log: Callable[[str], None] | None = None,
 ) -> list[dict[str, Any]]:
+    """B8. A non-zero b8_dx/b8_dy is applied as given (source "manual"). Otherwise estimate_ghost decides:
+    with no evidence, or an ambiguous direction, nothing is written; the reason is logged and appended to
+    `skips` (the manifest's branch_skips) with auto_detected false and both candidates."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if not source_frames:
         return []
@@ -4665,27 +4876,75 @@ def run_b8_ghost_deconv(
     dx = max(-20, min(20, int(params.get("b8_dx", 0))))  # same range as the UI sliders
     dy = max(-20, min(20, int(params.get("b8_dy", 0))))
     alpha = max(0.05, min(0.60, float(params.get("b8_alpha", 0.22))))
-    auto_detected = False
-    if dx == 0 and dy == 0:
-        dx, dy = _estimate_ghost_offset_2d(source_frames[len(source_frames) // 2])
-        auto_detected = True
+    est: dict[str, Any] | None = None
+    if dx != 0 or dy != 0:
+        source = "manual"
+    else:
+        source = "automatic"
+        details: dict[str, Any] = {}
+        est = estimate_ghost(source_frames, details=details)
+        reason = None
+        info: dict[str, Any] = {}
+        if est is None:
+            reason, info = str(details.get("reason", "no_peak")), {k: v for k, v in details.items() if k != "reason"}
+        elif est["direction_ambiguous"]:
+            reason, info = "direction_ambiguous", {"candidates": est["candidates"], "confidence": est["confidence"]}
+        if reason is not None:
+            text = _GHOST_REASONS.get(reason, reason)
+            msg = f"B8 produced no output: automatic ghost detection found no usable offset ({text})."
+            if info.get("candidates"):
+                msg += " Candidates: " + ", ".join(f"({c['dx']},{c['dy']})" for c in info["candidates"]) + "."
+            logger.info(msg)
+            if log is not None:
+                log(msg)
+            if skips is not None:
+                skips.append(
+                    {
+                        "branch": "B8_GHOST_DECONV",
+                        "auto_detected": False,
+                        "source": "automatic",
+                        "reason": reason,
+                        "reason_text": text,
+                        **info,
+                    }
+                )
+            return []
+        dx, dy = est["dx"], est["dy"]  # type: ignore[index]
 
+    in_sum = out_sum = 0.0
     with StreamedOutput(out_dir / "ghost_deconvolved.mp4", fps, len(source_frames)) as out:
-        for fr in parallel_frames(
-            lambda i: _deconvolve_ghost_wiener(source_frames[i], dx, dy, alpha), len(source_frames), cancel_check
+        for i, fr in enumerate(
+            parallel_frames(
+                lambda i: _deconvolve_ghost_wiener(source_frames[i], dx, dy, alpha), len(source_frames), cancel_check
+            )
         ):
             out.add(fr)
+            in_sum += float(source_frames[i].mean())
+            out_sum += float(fr.mean())
         vid_path, mid, _ = out.finish()
 
     out_path = out_dir / "ghost_deconvolved.png"
     cv2.imwrite(str(out_path), mid)
+    metrics: dict[str, Any] = {
+        "dx": dx,
+        "dy": dy,
+        "alpha": alpha,
+        "auto_detected": est is not None,
+        "source": source,
+        "confidence": est["confidence"] if est else None,
+        "direction_ambiguous": False,
+        # measured, not modelled: the filter divides the ghost's gain out, so flat levels drop by ~a / (1 + a)
+        "mean_level_change": round(out_sum / in_sum - 1.0, 4) if in_sum > 0 else None,
+    }
+    if est is not None:
+        metrics["estimate"] = {k: est[k] for k in ("alpha_est", "prominence", "z", "peak", "frames_used", "sparsity")}
     item: dict[str, Any] = {
         "id": "b8_ghost_deconv",
         "branch": "B8_GHOST_DECONV",
         "tier": "FORENSIC",
-        "title": f"B8 · Glass Ghost Deconvolution (Δ{dx},{dy}px)",
+        "title": f"B8 · Glass Ghost Deconvolution (Δ{dx},{dy}px, {source})",
         "path": out_path,
-        "metrics": {"dx": dx, "dy": dy, "alpha": alpha, "auto_detected": auto_detected},
+        "metrics": metrics,
     }
     if vid_path is not None:
         item["video_path"] = vid_path
@@ -5368,6 +5627,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 cand_label = "B4_SR"
 
         branch_errors: list[dict[str, str]] = []
+        branch_skips: list[dict[str, Any]] = []  # a branch that ran but wrote nothing, with why
         if "B5_WINDOWSEAT" in req.branches:
             log_step("Running B5 WindowSeat DiT Dereflection Video [EXPLORATORY]...", 78)
             # Exploratory and dependent on external hardware and code: a failure is recorded and the
@@ -5421,6 +5681,8 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                         req.params,
                         fps=out_fps,
                         cancel_check=cancel_cb,
+                        skips=branch_skips,
+                        log=log_note,
                     )
                 )
             log_note(st.summary())
@@ -5552,6 +5814,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             # How completely the source was decoded; decode_warning is set when frames are missing.
             "source_decode": source_decode,
             "branch_errors": branch_errors,
+            "branch_skips": branch_skips,
             "time_range_sec": {
                 "start": req.start_sec,
                 "end": req.end_sec,

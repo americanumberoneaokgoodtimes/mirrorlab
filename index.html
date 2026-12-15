@@ -347,7 +347,7 @@
                   <span class="font-semibold text-slate-100">B8 · Glass Ghosting Deconvolution</span>
                   <span class="text-[9px] font-mono px-1.5 py-0.5 rounded bg-amber-500/15 text-amber-300 border border-amber-500/30">OPTICS</span>
                 </div>
-                <p class="text-[11px] text-slate-400 mt-0.5">Auto/manual secondary pane echo cancellation removing double-glass reflection ghosts.</p>
+                <p class="text-[11px] text-slate-400 mt-0.5">Auto/manual secondary pane echo cancellation removing double-glass reflection ghosts. Auto (ΔX and ΔY at 0) writes nothing when no ghost is detected or its direction is ambiguous; set the offset to force it.</p>
               </div>
             </label>
             <div class="grid grid-cols-3 gap-2 pt-1 border-t border-lab-800/80 text-[10px]">
@@ -2394,48 +2394,30 @@
         return i;
       }
 
-      // Port of _estimate_ghost_offset_2d: Sobel gradient-magnitude autocorrelation peak
-      // in a 4–24 px annulus on the dx >= 0 half-plane.
-      function estimateGhostOffset2dPy(rgba, w, h) {
-        const gray = new Float64Array(w * h);
-        for (let i = 0, p = 0; i < w * h; i++, p += 4) {
-          gray[i] = (0.299 * rgba[p] + 0.587 * rgba[p + 1] + 0.114 * rgba[p + 2]) / 255;
-        }
-        const g = (x, y) => gray[reflect101(y, h) * w + reflect101(x, w)];
-        const pw = nextPow2(w), ph = nextPow2(h);
-        const re = new Float64Array(pw * ph), im = new Float64Array(pw * ph);
-        let mean = 0;
-        for (let y = 0; y < h; y++) {
-          for (let x = 0; x < w; x++) {
-            const gx = (g(x + 1, y - 1) + 2 * g(x + 1, y) + g(x + 1, y + 1)) - (g(x - 1, y - 1) + 2 * g(x - 1, y) + g(x - 1, y + 1));
-            const gy = (g(x - 1, y + 1) + 2 * g(x, y + 1) + g(x + 1, y + 1)) - (g(x - 1, y - 1) + 2 * g(x, y - 1) + g(x + 1, y - 1));
-            const m = Math.hypot(gx, gy);
-            re[y * pw + x] = m; mean += m;
-          }
-        }
-        mean /= w * h;
-        for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) re[y * pw + x] -= mean;
-        fft2d(re, im, pw, ph, false);
-        for (let i = 0; i < pw * ph; i++) { re[i] = re[i] * re[i] + im[i] * im[i]; im[i] = 0; }
-        fft2d(re, im, pw, ph, true);
-        let best = -Infinity, bdx = 8, bdy = 4;
-        for (let dy = -24; dy <= 24; dy++) {
-          for (let dx = 0; dx <= 24; dx++) {
-            const d = Math.hypot(dx, dy);
-            if (d < 4 || d > 24) continue;
-            const v = re[((dy + ph) % ph) * pw + ((dx + pw) % pw)];
-            if (v > best) { best = v; bdx = dx; bdy = dy; }
-          }
-        }
-        return { dx: bdx, dy: bdy };
+      // ---- B8 ghost estimator: the same method as MirrorLab.py estimate_ghost (keep both in step) ----
+      // Laplacian-whitened autocorrelation summed over up to 12 frames, normalised by the mask overlap and
+      // the zero-lag value; a candidate is a strict local maximum in the 4-24 px ring whose prominence over
+      // the median at its radius is >= 0.10 and >= 8 robust sigmas. +d and -d are both deconvolved and the
+      // one with the sparser gradient (lower L1/L2) wins; otherwise direction_ambiguous.
+      const GHOST_RING_LO = 4, GHOST_RING_HI = 24, GHOST_MAX_W = 640, GHOST_MAX_H = 384, GHOST_MAX_FRAMES = 12;
+      const GHOST_SIGN_FRAMES = 4, GHOST_PROM_MIN = 0.10, GHOST_Z_MIN = 8, GHOST_SIGN_MARGIN = 0.005;
+      const GHOST_AMBIGUOUS_PROM_MIN = 0.25, GHOST_OVERLAP_MIN = 0.25, GHOST_MARGIN = 12;
+
+      function ghostSampleIndices(n, m) {
+        const out = [];
+        if (m <= 1) return [0];
+        for (let k = 0; k < m; k++) out.push(Math.floor((k * (n - 1)) / (m - 1)));
+        return out;
       }
 
-      // Port of _deconvolve_ghost_wiener: H = 1 + a·e^{-2πi(fx·dx + fy·dy)}, W = conj(H)/(|H|²+0.015),
-      // on a REFLECT101-padded frame (padded further to a power of two for the radix-2 FFT).
-      function deconvolveGhostWienerPy(rgba, w, h, dx, dy, alpha) {
-        const pad = Math.max(24, Math.abs(dx) * 2, Math.abs(dy) * 2);
-        const pw = nextPow2(w + 2 * pad), ph = nextPow2(h + 2 * pad);
-        const offX = pad, offY = pad;
+      // sorted[n >> 1] of a copy: the same median definition as the Python engine.
+      function ghostMedianLow(vals) {
+        const s = Float64Array.from(vals).sort();
+        return s[s.length >> 1];
+      }
+
+      // Wiener filter H = 1 + a e^{-2 pi i (fx dx + fy dy)} -> W = conj(H) / (|H|^2 + 0.015) on a pw x ph grid.
+      function ghostWienerFilter(pw, ph, dx, dy, alpha) {
         const Wr = new Float64Array(pw * ph), Wi = new Float64Array(pw * ph);
         const reg = 0.015;
         for (let y = 0; y < ph; y++) {
@@ -2448,6 +2430,282 @@
             Wr[y * pw + x] = hr / den; Wi[y * pw + x] = -hi / den;
           }
         }
+        return { Wr, Wi };
+      }
+
+      // Gradient sparsity (L1 / sqrt(L2)) of the Wiener deconvolution (float planes, not clipped) of the
+      // chosen planes for +d and -d. Two planes share one complex FFT (the Wiener kernel is real), the
+      // forward FFT is shared by both signs (W(-d) = conj(W(d))). Returns [[ratios for +d], [ratios for -d]].
+      function ghostSignRatios(planes, signIdx, w, h, dx, dy, alpha, weight) {
+        const pad = Math.max(24, Math.abs(dx) * 2, Math.abs(dy) * 2);
+        const pw = nextPow2(w + 2 * pad), ph = nextPow2(h + 2 * pad);
+        const { Wr, Wi } = ghostWienerFilter(pw, ph, dx, dy, alpha);
+        const re0 = new Float64Array(pw * ph), im0 = new Float64Array(pw * ph);
+        const re = new Float64Array(pw * ph), im = new Float64Array(pw * ph);
+        const per = [new Array(signIdx.length), new Array(signIdx.length)];
+        for (let s = 0; s < signIdx.length; s += 2) {
+          const pa = planes[signIdx[s]], pb = s + 1 < signIdx.length ? planes[signIdx[s + 1]] : null;
+          for (let y = 0; y < ph; y++) {
+            const sy = reflect101(y - pad, h);
+            for (let x = 0; x < pw; x++) {
+              const si = sy * w + reflect101(x - pad, w);
+              re0[y * pw + x] = pa[si];
+              im0[y * pw + x] = pb ? pb[si] : 0;
+            }
+          }
+          fft2d(re0, im0, pw, ph, false);
+          [1, -1].forEach((sgn, k) => {
+            for (let i = 0; i < pw * ph; i++) {
+              const a = re0[i], b = im0[i], wi = sgn * Wi[i];
+              re[i] = a * Wr[i] - b * wi;
+              im[i] = a * wi + b * Wr[i];
+            }
+            fft2d(re, im, pw, ph, true);
+            const outA = new Float64Array(w * h), outB = pb ? new Float64Array(w * h) : null;
+            for (let y = 0; y < h; y++) {
+              for (let x = 0; x < w; x++) {
+                const i = (y + pad) * pw + x + pad;
+                outA[y * w + x] = re[i];
+                if (outB) outB[y * w + x] = im[i];
+              }
+            }
+            const ra = ghostGradientSparsity(outA, w, h, weight);
+            per[k][s] = ra[0] / Math.max(Math.sqrt(ra[1]), 1e-12);
+            if (outB) {
+              const rb2 = ghostGradientSparsity(outB, w, h, weight);
+              per[k][s + 1] = rb2[0] / Math.max(Math.sqrt(rb2[1]), 1e-12);
+            }
+          });
+        }
+        return per;
+      }
+
+      // [sum |grad|, sum grad^2] over the interior, forward differences, optionally mask-weighted.
+      function ghostGradientSparsity(plane, w, h, weight) {
+        const m = Math.min(w, h) > 2 * GHOST_MARGIN + 2 ? GHOST_MARGIN : 0;
+        let l1 = 0, l2 = 0;
+        for (let y = m; y < h - m; y++) {
+          for (let x = m; x < w - m; x++) {
+            const i = y * w + x;
+            if (x + 1 < w - m) {
+              let g = plane[i + 1] - plane[i];
+              if (weight) g *= weight[i + 1] * weight[i];
+              l1 += Math.abs(g); l2 += g * g;
+            }
+            if (y + 1 < h - m) {
+              let g = plane[i + w] - plane[i];
+              if (weight) g *= weight[i + w] * weight[i];
+              l1 += Math.abs(g); l2 += g * g;
+            }
+          }
+        }
+        return [l1, l2];
+      }
+
+      function ghostNote(details, reason, info) {
+        if (!details) return;
+        for (const k of Object.keys(details)) delete details[k];
+        details.reason = reason;
+        if (info) Object.assign(details, info);
+      }
+
+      // frames: one RGBA frame or an array of them (all w x h); mask: optional Uint8Array w*h (nonzero = analyse).
+      // Returns {dx, dy, confidence, direction_ambiguous, ...} or null; details.reason says why null.
+      function estimateGhost(frames, w, h, mask, details) {
+        const seq = ArrayBuffer.isView(frames) ? [frames] : frames;
+        const n = seq.length;
+        if (!n) { ghostNote(details, 'no_frames'); return null; }
+        const ch = Math.min(h, GHOST_MAX_H), cw = Math.min(w, GHOST_MAX_W);
+        const y0 = (h - ch) >> 1, x0 = (w - cw) >> 1;
+        if (ch < 64 || cw < 64) { ghostNote(details, 'frame_too_small'); return null; }
+        let mk = null, cnt = ch * cw;
+        if (mask) {
+          const m0 = new Float64Array(cw * ch);
+          for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) m0[y * cw + x] = mask[(y + y0) * w + x + x0] > 0 ? 1 : 0;
+          mk = new Float64Array(cw * ch);
+          cnt = 0;
+          for (let y = 0; y < ch; y++) {
+            for (let x = 0; x < cw; x++) {
+              const v = m0[y * cw + x] * m0[reflect101(y - 1, ch) * cw + x] * m0[reflect101(y + 1, ch) * cw + x]
+                * m0[y * cw + reflect101(x - 1, cw)] * m0[y * cw + reflect101(x + 1, cw)];
+              mk[y * cw + x] = v; cnt += v;
+            }
+          }
+          if (cnt < 4096) { ghostNote(details, 'mask_too_small'); return null; }
+        }
+        const m = Math.min(n, GHOST_MAX_FRAMES);
+        const picks = ghostSampleIndices(n, m);
+        const planes = picks.map((fi) => {
+          const d = seq[fi], p = new Float64Array(cw * ch);
+          for (let y = 0; y < ch; y++) {
+            for (let x = 0; x < cw; x++) {
+              const o = ((y + y0) * w + x + x0) * 4;
+              p[y * cw + x] = 0.299 * d[o] + 0.587 * d[o + 1] + 0.114 * d[o + 2];
+            }
+          }
+          return p;
+        });
+
+        const pw = nextPow2(cw + GHOST_RING_HI + 1), ph = nextPow2(ch + GHOST_RING_HI + 1);
+        const power = new Float64Array(pw * ph);
+        const re = new Float64Array(pw * ph), im = new Float64Array(pw * ph);
+        // Two real frames per complex FFT (A in re, B in im): |A(k)|^2 + |B(k)|^2 = (|Z(k)|^2 + |Z(-k)|^2) / 2.
+        const whiten = (pl, dst, off) => {
+          const lap = new Float64Array(cw * ch);
+          let sum = 0;
+          for (let y = 0; y < ch; y++) {
+            const ym = reflect101(y - 1, ch) * cw, yp = reflect101(y + 1, ch) * cw;
+            for (let x = 0; x < cw; x++) {
+              let v = pl[ym + x] + pl[yp + x] + pl[y * cw + reflect101(x - 1, cw)] + pl[y * cw + reflect101(x + 1, cw)] - 4 * pl[y * cw + x];
+              if (mk) v *= mk[y * cw + x];
+              lap[y * cw + x] = v; sum += v;
+            }
+          }
+          const mean = sum / cnt;
+          for (let y = 0; y < ch; y++) {
+            for (let x = 0; x < cw; x++) {
+              const i = y * cw + x;
+              dst[y * pw + x + off] = mk ? (lap[i] - mean) * mk[i] : lap[i] - mean;
+            }
+          }
+        };
+        for (let f = 0; f < planes.length; f += 2) {
+          re.fill(0); im.fill(0);
+          whiten(planes[f], re, 0);
+          if (f + 1 < planes.length) whiten(planes[f + 1], im, 0);
+          fft2d(re, im, pw, ph, false);
+          for (let y = 0; y < ph; y++) {
+            const ny = ((ph - y) % ph) * pw;
+            for (let x = 0; x < pw; x++) {
+              const i = y * pw + x, j = ny + ((pw - x) % pw);
+              power[i] += 0.5 * (re[i] * re[i] + im[i] * im[i] + re[j] * re[j] + im[j] * im[j]);
+            }
+          }
+        }
+        re.set(power); im.fill(0);
+        fft2d(re, im, pw, ph, true);
+        const R = Float64Array.from(re);
+        let Nn;
+        if (mk) {
+          re.fill(0); im.fill(0);
+          for (let y = 0; y < ch; y++) for (let x = 0; x < cw; x++) re[y * pw + x] = mk[y * cw + x];
+          fft2d(re, im, pw, ph, false);
+          for (let i = 0; i < pw * ph; i++) { re[i] = re[i] * re[i] + im[i] * im[i]; im[i] = 0; }
+          fft2d(re, im, pw, ph, true);
+          Nn = Float64Array.from(re);
+        } else {
+          // overlap count of two full rectangles: (ch - |dy|)(cw - |dx|), zero beyond the frame
+          Nn = new Float64Array(pw * ph);
+          for (let y = 0; y < ph; y++) {
+            const ay = Math.abs(y < ph / 2 ? y : y - ph);
+            for (let x = 0; x < pw; x++) {
+              const ax = Math.abs(x < pw / 2 ? x : x - pw);
+              Nn[y * pw + x] = ay < ch && ax < cw ? (ch - ay) * (cw - ax) : 0;
+            }
+          }
+        }
+        const r0 = R[0], n0 = Nn[0];
+        if (!(r0 > 1e-9) || !(n0 > 0)) { ghostNote(details, 'flat_frames'); return null; }
+
+        const L = GHOST_RING_HI + 1, S = 2 * L + 1;
+        const rho = new Float64Array(S * S).fill(-Infinity);
+        const rb = new Int32Array(S * S);
+        const inRing = new Uint8Array(S * S), inHalf = new Uint8Array(S * S);
+        for (let j = 0; j < S; j++) {
+          for (let i = 0; i < S; i++) {
+            const gy = j - L, gx = i - L;
+            const k = ((gy + ph) % ph) * pw + ((gx + pw) % pw);
+            const idx = j * S + i;
+            if (Nn[k] >= GHOST_OVERLAP_MIN * n0) rho[idx] = R[k] * n0 / (r0 * Nn[k]);
+            const d2 = gx * gx + gy * gy;
+            rb[idx] = Math.floor(Math.sqrt(d2) + 0.5);
+            if (d2 >= GHOST_RING_LO * GHOST_RING_LO && d2 <= GHOST_RING_HI * GHOST_RING_HI && rho[idx] > -Infinity) {
+              inRing[idx] = 1;
+              if (gy > 0 || (gy === 0 && gx > 0)) inHalf[idx] = 1;
+            }
+          }
+        }
+        const med = new Float64Array(2 * L + 2);
+        for (let b = GHOST_RING_LO - 1; b <= GHOST_RING_HI + 1; b++) {
+          const v = [];
+          for (let idx = 0; idx < S * S; idx++) if (inHalf[idx] && rb[idx] === b) v.push(rho[idx]);
+          if (v.length) med[b] = ghostMedianLow(v);
+        }
+        const prom = new Float64Array(S * S);
+        const pvals = [];
+        for (let idx = 0; idx < S * S; idx++) {
+          prom[idx] = rho[idx] - med[rb[idx]];
+          if (inHalf[idx]) pvals.push(prom[idx]);
+        }
+        if (!pvals.length) { ghostNote(details, 'no_ring_data'); return null; }
+        const pmed = ghostMedianLow(pvals);
+        const sigma = 1.4826 * ghostMedianLow(pvals.map((v) => Math.abs(v - pmed)));
+
+        let bestIdx = -1, bestProm = -Infinity;
+        for (let j = 1; j < S - 1; j++) {
+          for (let i = 1; i < S - 1; i++) {
+            const idx = j * S + i;
+            if (!inHalf[idx]) continue;
+            const c = rho[idx];
+            let isMax = true;
+            for (let oy = -1; oy <= 1 && isMax; oy++) {
+              for (let ox = -1; ox <= 1; ox++) {
+                if ((oy || ox) && !(c > rho[(j + oy) * S + i + ox])) { isMax = false; break; }
+              }
+            }
+            if (isMax && prom[idx] > bestProm) { bestProm = prom[idx]; bestIdx = idx; }
+          }
+        }
+        if (bestIdx < 0) { ghostNote(details, 'no_local_maximum'); return null; }
+        const z = bestProm / Math.max(sigma, 1e-9);
+        const r2 = (v, d) => Math.round(v * d) / d;
+        if (bestProm < GHOST_PROM_MIN || z < GHOST_Z_MIN) {
+          ghostNote(details, 'no_peak', { prominence: r2(bestProm, 1e4), z: r2(z, 100), prominence_min: GHOST_PROM_MIN, z_min: GHOST_Z_MIN });
+          return null;
+        }
+        let dx = (bestIdx % S) - L, dy = Math.floor(bestIdx / S) - L;
+        const peak = rho[bestIdx];
+
+        const pk = Math.min(Math.max(peak, 0.02), 0.49);
+        const alphaEst = Math.min(0.6, Math.max(0.08, (1 - Math.sqrt(1 - 4 * pk * pk)) / (2 * pk)));
+        const signIdx = ghostSampleIndices(m, Math.min(m, GHOST_SIGN_FRAMES));
+        const per = ghostSignRatios(planes, signIdx, cw, ch, dx, dy, alphaEst, mk);
+        const mean = (a) => a.reduce((s, v) => s + v, 0) / a.length;
+        const rPos = mean(per[0]), rNeg = mean(per[1]);
+        const gap = Math.abs(rPos - rNeg) / Math.max(rPos, rNeg);
+        let votesPos = 0;
+        for (let i = 0; i < signIdx.length; i++) if (per[0][i] < per[1][i]) votesPos++;
+        const unanimous = votesPos === 0 || votesPos === signIdx.length;
+        const ambiguous = gap < GHOST_SIGN_MARGIN || !unanimous;
+        if (ambiguous && bestProm < GHOST_AMBIGUOUS_PROM_MIN) {
+          ghostNote(details, 'ambiguous_weak', { dx, dy, prominence: r2(bestProm, 1e4), z: r2(z, 100), relative_gap: r2(gap, 1e5) });
+          return null;
+        }
+        if (!ambiguous && rNeg < rPos) { dx = -dx; dy = -dy; }
+        return {
+          dx, dy,
+          confidence: r2(z / (z + GHOST_Z_MIN), 1e4),
+          direction_ambiguous: ambiguous,
+          alpha_est: r2(alphaEst, 1e3),
+          prominence: r2(bestProm, 1e4),
+          z: r2(z, 100),
+          peak: r2(peak, 1e4),
+          frames_used: m,
+          candidates: ambiguous ? [{ dx, dy }, { dx: -dx, dy: -dy }] : [{ dx, dy }],
+          sparsity: {
+            positive: r2(rPos, 1e5), negative: r2(rNeg, 1e5), relative_gap: r2(gap, 1e5),
+            frames_preferring_positive: votesPos, frames_compared: signIdx.length,
+          },
+        };
+      }
+
+      // Port of _deconvolve_ghost_wiener: H = 1 + a·e^{-2πi(fx·dx + fy·dy)}, W = conj(H)/(|H|²+0.015),
+      // on a REFLECT101-padded frame (padded further to a power of two for the radix-2 FFT).
+      function deconvolveGhostWienerPy(rgba, w, h, dx, dy, alpha) {
+        const pad = Math.max(24, Math.abs(dx) * 2, Math.abs(dy) * 2);
+        const pw = nextPow2(w + 2 * pad), ph = nextPow2(h + 2 * pad);
+        const offX = pad, offY = pad;
+        const { Wr, Wi } = ghostWienerFilter(pw, ph, dx, dy, alpha);
         const out = new Uint8ClampedArray(w * h * 4);
         const re = new Float64Array(pw * ph), im = new Float64Array(pw * ph);
         for (let c = 0; c < 3; c++) {
@@ -3397,6 +3655,17 @@
       }
 
       self.onmessage = async (e) => {
+        if (e.data && e.data.type === 'ghost_estimate') {
+          // Pre-analysis ghost check: the same estimateGhost as B8, on the frames the page picked.
+          try {
+            const details = {};
+            const est = estimateGhost(e.data.frames, e.data.w, e.data.h, e.data.mask || null, details);
+            self.postMessage({ type: 'ghost_done', id: e.data.id, est, details });
+          } catch (err) {
+            self.postMessage({ type: 'ghost_error', id: e.data.id, error: err && err.message ? err.message : String(err) });
+          }
+          return;
+        }
         try {
           const { width, height, q, rectW, rectH, refInsetMask, branches, params, rangeLabel, prePicked } = e.data;
           const cropOrigin = e.data.cropOrigin || [0, 0];
@@ -3655,31 +3924,80 @@
           }
 
           let b8VideoFrames = null;
+          const branchSkips = [];
           if (branches.includes('B8_GHOST_DECONV')) {
             let gDx = Math.max(-20, Math.min(20, parseInt(params.b8_dx, 10) || 0));
             let gDy = Math.max(-20, Math.min(20, parseInt(params.b8_dy, 10) || 0));
             const gAlpha = Math.max(0.05, Math.min(0.6, Number(params.b8_alpha || 0.22)));
-            let autoDetected = false;
+            let est = null;
+            let gSource = 'manual';
+            let skip = null;
             if (gDx === 0 && gDy === 0) {
-              const est = estimateGhostOffset2dPy(rawVideoFrames[Math.floor(T_n / 2)], rectW, rectH);
-              gDx = est.dx;
-              gDy = est.dy;
-              autoDetected = true;
+              gSource = 'automatic';
+              postProgress('B8: Estimating the glass ghost offset...', 85);
+              const details = {};
+              est = estimateGhost(rawVideoFrames, rectW, rectH, null, details);
+              if (!est) {
+                const info = Object.assign({}, details); delete info.reason;
+                skip = Object.assign({ reason: details.reason || 'no_peak' }, info);
+              } else if (est.direction_ambiguous) {
+                skip = { reason: 'direction_ambiguous', candidates: est.candidates, confidence: est.confidence };
+              } else {
+                gDx = est.dx;
+                gDy = est.dy;
+              }
             }
-            postProgress('B8: Cancelling Glass Ghosting (Δ=' + gDx + ',' + gDy + 'px, α=' + gAlpha + ')...', 86);
-            b8VideoFrames = rawVideoFrames.map(vf => deconvolveGhostWienerPy(vf, rectW, rectH, gDx, gDy, gAlpha));
-            outputs.push({
-              id: 'b8_ghost_deconv',
-              branch: 'B8_GHOST_DECONV',
-              tier: 'FORENSIC',
-              title: 'B8 · Glass Ghost Deconvolution (Δ' + gDx + ',' + gDy + 'px)',
-              w: rectW,
-              h: rectH,
-              still: b8VideoFrames[Math.floor(b8VideoFrames.length / 2)],
-              videoFrames: b8VideoFrames,
-              metrics: { dx: gDx, dy: gDy, alpha: gAlpha, auto_detected: autoDetected },
-            });
-            postLog('B8 complete: Secondary ghost cancellation (dx=' + gDx + ', dy=' + gDy + ', alpha=' + gAlpha + ').', 'SUCCESS');
+            if (skip) {
+              const reasonText = {
+                no_frames: 'there were no frames',
+                frame_too_small: 'the frames are smaller than 64 px',
+                mask_too_small: 'the analysed region is too small',
+                flat_frames: 'the frames are flat (no structure to correlate)',
+                no_ring_data: 'no lag in the 4-24 px ring could be scored',
+                no_local_maximum: 'the autocorrelation has no local maximum in the 4-24 px ring',
+                no_peak: 'no autocorrelation peak in the 4-24 px ring reached the evidence thresholds (prominence >= ' + GHOST_PROM_MIN + ', z >= ' + GHOST_Z_MIN + ')',
+                ambiguous_weak: 'a weak peak was found but +d and -d deconvolve equally well, so neither a direction nor a ghost is supported',
+                direction_ambiguous: 'a ghost peak was found but +d and -d deconvolve equally well, so the direction is ambiguous (no automatic output; give the offset manually)',
+              }[skip.reason] || skip.reason;
+              let msg = 'B8 produced no output: automatic ghost detection found no usable offset (' + reasonText + ').';
+              if (skip.candidates) msg += ' Candidates: ' + skip.candidates.map(c => '(' + c.dx + ',' + c.dy + ')').join(', ') + '.';
+              postLog(msg, 'WARN');
+              branchSkips.push(Object.assign({ branch: 'B8_GHOST_DECONV', auto_detected: false, source: 'automatic', reason_text: reasonText }, skip));
+            } else {
+              postProgress('B8: Cancelling Glass Ghosting (Δ=' + gDx + ',' + gDy + 'px, α=' + gAlpha + ', ' + gSource + ')...', 86);
+              b8VideoFrames = rawVideoFrames.map(vf => deconvolveGhostWienerPy(vf, rectW, rectH, gDx, gDy, gAlpha));
+              let inSum = 0, outSum = 0;
+              for (let i = 0; i < rawVideoFrames.length; i++) {
+                const a = rawVideoFrames[i], b = b8VideoFrames[i];
+                let sa = 0, sb = 0;
+                for (let p = 0; p < a.length; p += 4) { sa += a[p] + a[p + 1] + a[p + 2]; sb += b[p] + b[p + 1] + b[p + 2]; }
+                inSum += sa / (rectW * rectH * 3); outSum += sb / (rectW * rectH * 3);
+              }
+              const metrics = {
+                dx: gDx, dy: gDy, alpha: gAlpha,
+                auto_detected: est !== null,
+                source: gSource,
+                confidence: est ? est.confidence : null,
+                direction_ambiguous: false,
+                // measured, not modelled: the filter divides the ghost's gain out, so flat levels drop by ~a / (1 + a)
+                mean_level_change: inSum > 0 ? Math.round((outSum / inSum - 1) * 1e4) / 1e4 : null,
+              };
+              if (est) {
+                metrics.estimate = { alpha_est: est.alpha_est, prominence: est.prominence, z: est.z, peak: est.peak, frames_used: est.frames_used, sparsity: est.sparsity };
+              }
+              outputs.push({
+                id: 'b8_ghost_deconv',
+                branch: 'B8_GHOST_DECONV',
+                tier: 'FORENSIC',
+                title: 'B8 · Glass Ghost Deconvolution (Δ' + gDx + ',' + gDy + 'px, ' + gSource + ')',
+                w: rectW,
+                h: rectH,
+                still: b8VideoFrames[Math.floor(b8VideoFrames.length / 2)],
+                videoFrames: b8VideoFrames,
+                metrics,
+              });
+              postLog('B8 complete: Secondary ghost cancellation (dx=' + gDx + ', dy=' + gDy + ', alpha=' + gAlpha + ', ' + gSource + ').', 'SUCCESS');
+            }
           }
 
           let b9VideoFrames = null;
@@ -3808,7 +4126,7 @@
             B3_RETINEXFORMER: 'multi-scale Retinex (MSRCR) approximation, no model',
             B4_MULTIFRAME_SR: 'shared: temporal medians, bilinear 2x, bilateral 5, unsharp sigma 1.4',
             B5_WINDOWSEAT: 'heuristic reflection suppression (exploratory, no model)',
-            B8_GHOST_DECONV: 'shared: gradient autocorrelation offset, Wiener deconvolution (reg 0.015)',
+            B8_GHOST_DECONV: 'shared: Laplacian-autocorrelation signed 2-D offset with sparsity sign test, Wiener deconvolution (reg 0.015)',
           };
           for (const o of outputs) {
             o.metrics = Object.assign({}, o.metrics, { engine: 'browser', method: BRANCH_METHODS_BROWSER[o.branch] || 'browser implementation' });
@@ -3822,6 +4140,7 @@
             unverifiedFraction,
             perFrameRatios,
             compositeRightId,
+            branchSkips,
           }, transfers);
         } catch (err) {
           self.postMessage({ type: 'error', error: err && err.message ? err.message : String(err) });
@@ -5253,9 +5572,7 @@
       $('meta-motion').textContent = `${analysis.motion_profile} (${analysis.median_parallax_px}px)`;
       const blk = analysis.blockiness_index !== undefined ? Number(analysis.blockiness_index).toFixed(1) : '--';
       $('meta-darkfloor').textContent = `P10 ${analysis.dark_floor_p10} · Blk ${blk}`;
-      $('meta-ghosting').textContent = analysis.ghosting.detected
-        ? `Ghost ${analysis.ghosting.peak_offset_px}px · R/B ${analysis.ghosting.red_blue_transmission_skew}`
-        : `Low · R/B ${analysis.ghosting.red_blue_transmission_skew}`;
+      setGhostReadout(analysis.ghosting, analysis.ghosting.red_blue_transmission_skew);
       if (analysis.hardware) {
         $('meta-compute').textContent = `${analysis.hardware.gpu_name} (${analysis.hardware.free_vram_gb}GB free)`;
       }
@@ -5583,6 +5900,70 @@
     // -------------------------------------------------------------------------
     // Browser Optical Pre-Analysis (Strictly Masked to Selected Window)
     // -------------------------------------------------------------------------
+    // Text for the Ghosting / Skew readout from a ghost result {detected, dx, dy, confidence,
+    // direction_ambiguous, reason} (the backend's `ghosting` block, or the browser's estimateGhost result
+    // mapped to the same shape). null means the check has not finished.
+    function formatGhostReadout(g, rbSkew) {
+      const skew = `R/B ${rbSkew}`;
+      if (!g) return `Checking… · ${skew}`;
+      if (!g.detected) {
+        return g.reason === 'ambiguous_weak'
+          ? `No usable ghost (weak, direction unresolved) · ${skew}`
+          : `No ghost evidence · ${skew}`;
+      }
+      const conf = g.confidence !== null && g.confidence !== undefined ? ` · conf ${Number(g.confidence).toFixed(2)}` : '';
+      if (g.direction_ambiguous) return `Ghost ±(${g.dx},${g.dy})px, direction ambiguous${conf} · ${skew}`;
+      return `Ghost Δ${g.dx},${g.dy}px${conf} · ${skew}`;
+    }
+
+    function setGhostReadout(g, rbSkew) {
+      const text = formatGhostReadout(g, rbSkew);
+      $('meta-ghosting').textContent = text;
+      $('meta-ghosting').title = g && g.detected && g.direction_ambiguous && g.candidates
+        ? 'Candidates: ' + g.candidates.map(c => `(${c.dx},${c.dy})`).join(' or ')
+        : text;
+    }
+
+    // The ghost check of the pre-analysis is the same estimateGhost as B8, run in a worker on up to 8
+    // frames of the trim window cropped to the ROI box (mask = the ROI quad). The latest call wins.
+    function runGhostPreAnalysis(rbSkew) {
+      const seq = (state.ghostPreSeq = (state.ghostPreSeq || 0) + 1);
+      if (state.ghostPreWorker) { state.ghostPreWorker.terminate(); state.ghostPreWorker = null; }
+      if (typeof Worker === 'undefined' || !state.frames.length) return;
+      const w = state.frames[0].width, h = state.frames[0].height;
+      const lo = Math.max(0, state.trimStartIdx), hi = Math.min(state.frames.length - 1, Math.max(lo, state.trimEndIdx));
+      const count = Math.min(8, hi - lo + 1);
+      const frames = [];
+      const box = roiCropBox(state.roiQuad, w, h, 0);
+      for (let k = 0; k < count; k++) {
+        const idx = count === 1 ? lo : lo + Math.floor((k * (hi - lo)) / (count - 1));
+        frames.push(cropPlane(new Uint8ClampedArray(state.frames[idx].data), w, box, 4));
+      }
+      const mask = cropPlane(buildQuadMaskUint8(w, h, state.roiQuad, 2), w, box, 1);
+      const url = URL.createObjectURL(new Blob([CV_WORKER_SOURCE], { type: 'application/javascript' }));
+      const worker = new Worker(url);
+      state.ghostPreWorker = worker;
+      const done = () => {
+        URL.revokeObjectURL(url);
+        worker.terminate();
+        if (state.ghostPreWorker === worker) state.ghostPreWorker = null;
+      };
+      worker.onmessage = (ev) => {
+        const msg = ev.data || {};
+        if (msg.type !== 'ghost_done' && msg.type !== 'ghost_error') return;
+        done();
+        if (seq !== state.ghostPreSeq) return;
+        if (msg.type === 'ghost_error') { $('meta-ghosting').textContent = `Ghost check failed · R/B ${rbSkew}`; return; }
+        const est = msg.est;
+        setGhostReadout(est
+          ? { detected: true, dx: est.dx, dy: est.dy, confidence: est.confidence, direction_ambiguous: est.direction_ambiguous, candidates: est.candidates }
+          : { detected: false, reason: msg.details && msg.details.reason }, rbSkew);
+      };
+      worker.onerror = () => { done(); if (seq === state.ghostPreSeq) $('meta-ghosting').textContent = `Ghost check failed · R/B ${rbSkew}`; };
+      worker.postMessage({ type: 'ghost_estimate', id: seq, frames, w: box.w, h: box.h, mask },
+        [...frames.map(f => f.buffer), mask.buffer]);
+    }
+
     function runBrowserPreAnalysis() {
       if (!state.frames.length || !isQuadConvexAndValid(state.roiQuad)) return;
       updateRoiHistogramHud();
@@ -5637,49 +6018,6 @@
       }
       const blockiness = blkCnt ? (blkSum / blkCnt).toFixed(1) : '0.0';
 
-      let ghostPeakLag = 0, ghostPeakRatio = 0;
-      const gradX = new Float32Array(w * h);
-      let gMean = 0, gCnt = 0;
-      for (let y = 2; y < h - 2; y += 2) {
-        for (let x = 2; x < w - 2; x++) {
-          const p = y * w + x;
-          if (mask[p]) {
-            const g = Math.abs(lumGrid[p + 1] - lumGrid[p - 1]);
-            gradX[p] = g;
-            gMean += g;
-            gCnt++;
-          }
-        }
-      }
-      if (gCnt > 64) {
-        gMean /= gCnt;
-        let zeroLag = 0;
-        for (let y = 2; y < h - 2; y += 2) {
-          for (let x = 2; x < w - 2; x++) {
-            const p = y * w + x;
-            if (mask[p]) {
-              const v = gradX[p] - gMean;
-              zeroLag += v * v;
-            }
-          }
-        }
-        if (zeroLag > 1e-4) {
-          for (let lag = 4; lag <= 20; lag++) {
-            let acc = 0;
-            for (let y = 2; y < h - 2; y += 2) {
-              for (let x = 2; x < w - 2 - lag; x++) {
-                const p = y * w + x;
-                if (mask[p] && mask[p + lag]) {
-                  acc += (gradX[p] - gMean) * (gradX[p + lag] - gMean);
-                }
-              }
-            }
-            const r = acc / zeroLag;
-            if (r > ghostPeakRatio) { ghostPeakRatio = r; ghostPeakLag = lag; }
-          }
-        }
-      }
-
       let diffSum = 0;
       if (state.trimEndIdx > state.trimStartIdx) {
         const a = state.frames[state.trimStartIdx].data;
@@ -5695,9 +6033,8 @@
       const motion = state.trimEndIdx <= state.trimStartIdx ? 'STATIC' : diffSum > 8 ? 'LATERAL_PARALLAX' : 'ROTATIONAL_PAN';
       $('meta-motion').textContent = motion;
       $('meta-darkfloor').textContent = `P10 ${p10.toFixed(1)} · Blk ${blockiness}`;
-      $('meta-ghosting').textContent = ghostPeakRatio >= 0.14
-        ? `Ghost ~${ghostPeakLag}px · R/B ${rbSkew}`
-        : `Low · R/B ${rbSkew}`;
+      setGhostReadout(null, rbSkew);
+      runGhostPreAnalysis(rbSkew);
       $('meta-compute').textContent = typeof Worker !== 'undefined' ? 'Browser Worker Float32' : 'Browser MainThread Float32';
     }
 
@@ -6126,6 +6463,7 @@
           roi_quad: q,
           mask_outside_roi: maskOutside,
           selected_branches: branches,
+          branch_skips: workerRes.branchSkips || [],
           parameters: params,
           metrics: {
             unverified_edge_fraction: workerRes.unverifiedFraction,
@@ -6310,6 +6648,7 @@
               assertSameSource(generation);
             }
             publishRunResults(runArtifacts, job.manifest, outputFps);
+            for (const sk of (job.manifest.branch_skips || [])) addLog(`${sk.branch} wrote no output: ${sk.reason_text || sk.reason} (auto_detected: false)`, 'WARN');
             const branchErrors = job.manifest.branch_errors || [];
             if (branchErrors.length) {
               for (const e of branchErrors) addLog(`${e.branch} failed and was skipped: ${e.error}`, 'ERROR');
@@ -6563,7 +6902,10 @@
         const facts = [];
         if (m.engine) facts.push(m.engine === 'python' ? 'Python' : 'Browser');
         if (m.method) facts.push(m.method);
-        if (m.dx !== undefined && m.dy !== undefined) facts.push(`ghost Δ${m.dx},${m.dy}px${m.auto_detected ? ' (auto)' : ''}`);
+        if (m.dx !== undefined && m.dy !== undefined) {
+          facts.push(`ghost Δ${m.dx},${m.dy}px (${m.source || (m.auto_detected ? 'automatic' : 'manual')}${m.confidence !== null && m.confidence !== undefined ? `, conf ${Number(m.confidence).toFixed(2)}` : ''})`);
+          if (m.mean_level_change !== null && m.mean_level_change !== undefined) facts.push(`mean level ${(m.mean_level_change * 100).toFixed(1)}%`);
+        }
         if (m.candidate_count !== undefined) facts.push(`${m.candidate_count} candidate(s)`);
         if (m.texture_rejected_count) facts.push(`${m.texture_rejected_count} suppressed by texture/z gate`);
         if (m.unverified_edge_fraction !== undefined) facts.push(`unverified edges ${(m.unverified_edge_fraction * 100).toFixed(1)}%`);
