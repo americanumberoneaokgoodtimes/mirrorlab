@@ -134,6 +134,12 @@
           </div>
         </div>
 
+        <!-- Persistent warning: the source was not fully decoded (frames missing) -->
+        <div id="decode-warning-banner" role="alert" class="hidden bg-rose-500/15 border border-rose-500/40 rounded-xl p-2.5 text-[11px] font-mono text-rose-300">
+          <div class="font-semibold">SOURCE NOT FULLY DECODED</div>
+          <div id="decode-warning-text" class="mt-0.5"></div>
+        </div>
+
         <!-- Live ROI-Scoped RGB + Luma Histogram HUD -->
         <div class="bg-lab-950/70 border border-lab-800 rounded-xl p-2 flex flex-col gap-1">
           <div class="flex items-center justify-between text-[10px] font-mono text-slate-400">
@@ -1077,8 +1083,22 @@
     // Drops everything tied to the current source, so none of it can be shown or hashed under
     // the next one. Upload/import code keeps the generation it started with and stops after any
     // await if state.uploadGeneration has moved on.
+    // Persistent banner while the backend reports that decoding lost frames (decode_complete false).
+    function renderDecodeWarning(media) {
+      const banner = $('decode-warning-banner');
+      if (!banner) return;
+      const incomplete = !!media && media.decode_complete === false;
+      banner.classList.toggle('hidden', !incomplete);
+      if (!incomplete) return;
+      const missing = Number(media.missing_count) || 0;
+      const planned = Number(media.planned_count) || 0;
+      $('decode-warning-text').textContent =
+        `${missing} of ${planned} planned frames missing. ${media.decode_warning || ''}`.trim();
+    }
+
     function resetUploadState() {
       state.uploadGeneration += 1;
+      renderDecodeWarning(null);
       clearArtifactsAndRevokeUrls();
       Object.assign(state, {
         uploadedFile: null, uploadedBuffer: null, uploadedSha: '', uploadedProbe: null,
@@ -4978,6 +4998,11 @@
         mjpegSpans: null,
       };
       addLog(`Linux backend: ${fpsReportLine(state.uploadedProbe)}`, fpsSource === 'assumed_default' ? 'WARN' : 'SUCCESS');
+      renderDecodeWarning(data.media);
+      if (data.media.decode_complete === false) {
+        addLog(`Warning: ${data.media.decode_warning || 'source decode incomplete'}`, 'WARN');
+        showToast(`Decode incomplete: ${data.media.missing_count} frame(s) missing. See the warning banner.`, 'warn');
+      }
       if (data.media.frame_cap_reached) {
         addLog(`Warning: ${labelName} had an unreported frame count and hit backend stream cap (${data.media.frame_count}f).`, 'WARN');
         showToast('Notice: Stream hit unreported-frame safety cap; trim range if needed.', 'warn');

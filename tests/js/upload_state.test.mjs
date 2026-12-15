@@ -18,6 +18,7 @@ function page(...names) {
     stageCanvas: { width: 4, height: 4 },
     stageCtx: { clearRect() {} },
     closeImportRangeModal() {},
+    renderDecodeWarning() {},
     syncRemoteRunButtons() {},
     syncReimportButton() {},
     syncTrimControlsToFrames() {},

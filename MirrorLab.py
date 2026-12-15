@@ -1941,11 +1941,80 @@ def _is_homography_sane(H: np.ndarray, width: int, height: int) -> bool:
 # ==============================================================================
 # Multi-Tier Media Decoding (Images, MP4/MOV/MKV, AVI-MJPEG, Raw .mjpg/.mjpeg)
 # ==============================================================================
-def index_mjpeg_slices(data: bytes, max_index: int = 50000) -> list[tuple[int, int]]:
-    """Fast phase-1 SOI/EOI scanner that indexes all JPEG frame byte spans without decoding pixels."""
+MAX_MJPEG_SLICES = 50000  # frames indexed from one MJPEG buffer; more are reported, never dropped silently
+MAX_MISSING_INDICES_LISTED = 10000  # missing_indices is capped here; missing_count is always exact
+DECODE_COMPLETENESS_KEYS = (
+    "planned_count", "missing_indices", "missing_count", "decode_complete", "decode_warning", "decode_notes",
+)
+
+
+def _decode_completeness(
+    planned: list[int],
+    decoded: list[int],
+    reasons: dict[int, str] | None = None,
+    notes: list[str] | None = None,
+    container_frames: int | None = None,
+    unidentified_missing: int = 0,
+    unidentified_reason: str = "",
+) -> dict[str, Any]:
+    """Compare the frames a decoder planned with the ones it delivered. A shortfall is never silent:
+    the result says how many frames are missing, which ones (capped list, exact count), why, and
+    sets decode_complete False. `notes` are completeness problems that are not frame indices
+    (index cap reached, truncated tail); `unidentified_missing` counts frames known to be absent
+    whose indices a decoder cannot name (FFmpeg)."""
+    done = set(decoded)
+    missing = sorted({int(i) for i in planned} - done)
+    missing_count = len(missing) + max(0, int(unidentified_missing))
+    notes = list(notes or [])
+    reasons = reasons or {}
+    complete = missing_count == 0 and not notes
+    warning = ""
+    if not complete:
+        parts: list[str] = []
+        if missing_count:
+            tally: dict[str, int] = {}
+            for i in missing:
+                why = reasons.get(i, "not decoded")
+                tally[why] = tally.get(why, 0) + 1
+            if unidentified_missing:
+                tally[unidentified_reason or "not delivered by the decoder"] = int(unidentified_missing)
+            detail = ", ".join(f"{n} {why}" for why, n in tally.items())
+            parts.append(
+                f"Decode incomplete: {missing_count} of {len(planned) + int(unidentified_missing)} planned "
+                f"frames were not decoded ({detail})"
+                + (f"; first missing frame index {missing[0]}" if missing else "")
+            )
+        for note in notes:
+            parts.append(note if parts else f"Decode incomplete: {note}")
+        warning = "; ".join(parts) + "."
+        if container_frames:
+            warning += (
+                f" The output covers only the decoded frames; the container still reports "
+                f"{int(container_frames)} frames."
+            )
+    return {
+        "planned_count": len(planned) + max(0, int(unidentified_missing)),
+        "missing_indices": missing[:MAX_MISSING_INDICES_LISTED],
+        "missing_count": missing_count,
+        "decode_complete": complete,
+        "decode_warning": warning,
+        "decode_notes": notes,
+    }
+
+
+def index_mjpeg_slices(
+    data: bytes, max_index: int | None = None, info: dict[str, Any] | None = None
+) -> list[tuple[int, int]]:
+    """Fast phase-1 SOI/EOI scanner that indexes all JPEG frame byte spans without decoding pixels.
+
+    `info`, when given, receives cap_hit (more frames follow the max_index-th) and partial_tail
+    (the file ends inside a JPEG whose end marker is missing)."""
+    if max_index is None:
+        max_index = MAX_MJPEG_SLICES
     n = len(data)
     spans: list[tuple[int, int]] = []
     pos = 0
+    unterminated_at = -1
 
     while pos < n - 4 and len(spans) < max_index:
         soi = data.find(b"\xff\xd8", pos)
@@ -2008,8 +2077,13 @@ def index_mjpeg_slices(data: bytes, max_index: int = 50000) -> list[tuple[int, i
             spans.append((soi, eoi))
             pos = eoi
         else:
+            if eoi == -1:
+                unterminated_at = soi
             pos = soi + 2
 
+    if info is not None:
+        info["cap_hit"] = len(spans) >= max_index and data.find(b"\xff\xd8", pos) != -1
+        info["partial_tail"] = unterminated_at != -1 and (not spans or unterminated_at >= spans[-1][1])
     return spans
 
 
@@ -2024,6 +2098,7 @@ def extract_mjpeg_frames_pure_python(
     frame_step: int = 1,
     sampling_mode: str = "step",
     sink: Callable[[np.ndarray], None] | None = None,
+    report: dict[str, Any] | None = None,
 ) -> tuple[list[np.ndarray], int, list[int], float, bool]:
     # Memory-map instead of read_bytes(): a 2 GB .mjpg no longer needs 2 GB of RAM to index.
     with open(path, "rb") as fh:
@@ -2033,7 +2108,8 @@ def extract_mjpeg_frames_pure_python(
             return [], 0, [], 1.0, False
     try:
         return _extract_mjpeg_from_buffer(
-            data, max_frames, start_frame, end_frame, start_sec, end_sec, fps, frame_step, sampling_mode, sink
+            data, max_frames, start_frame, end_frame, start_sec, end_sec, fps, frame_step, sampling_mode, sink,
+            report,
         )
     finally:
         data.close()
@@ -2050,9 +2126,23 @@ def _extract_mjpeg_from_buffer(
     frame_step: int,
     sampling_mode: str,
     sink: Callable[[np.ndarray], None] | None = None,
+    report: dict[str, Any] | None = None,
 ) -> tuple[list[np.ndarray], int, list[int], float, bool]:
-    spans = index_mjpeg_slices(data)
+    """`report`, when given, receives planned (indices), reasons (index -> why it was skipped) and
+    notes (index cap reached, truncated last frame)."""
+    index_info: dict[str, Any] = {}
+    spans = index_mjpeg_slices(data, info=index_info)
     total = len(spans)
+    notes: list[str] = []
+    if index_info.get("cap_hit"):
+        notes.append(
+            f"MJPEG index limit of {MAX_MJPEG_SLICES} frames reached: frames after the limit were not "
+            "indexed or decoded"
+        )
+    if index_info.get("partial_tail"):
+        notes.append("the last JPEG frame is incomplete (file truncated) and was not decoded")
+    if report is not None:
+        report.update(planned=[], reasons={}, notes=notes)
     if total == 0:
         return [], 0, [], 1.0, False
 
@@ -2076,13 +2166,20 @@ def _extract_mjpeg_from_buffer(
     emit = _FrameEmitter(sink, adjust_fps=None)
     emit.begin(len(indices), fps=fps, eff_step=eff_step)
     decoded_indices: list[int] = []
+    reasons: dict[int, str] = {}
     for idx in indices:
         soi, eoi = spans[idx]
         buf = np.frombuffer(data[soi:eoi], dtype=np.uint8)
         img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
-        if img is not None and img.shape[0] >= 32 and img.shape[1] >= 32:
+        if img is None:
+            reasons[idx] = "undecodable"
+        elif img.shape[0] < 32 or img.shape[1] < 32:
+            reasons[idx] = "under 32 px"
+        else:
             emit(img)
             decoded_indices.append(idx)
+    if report is not None:
+        report.update(planned=list(indices), reasons=reasons)
 
     return emit.frames, total, decoded_indices, eff_step, truncated
 
@@ -2131,9 +2228,14 @@ def extract_frames_via_ffmpeg(
     fps: float = 15.0,
     duration: float = 0.0,
     input_rate: float | None = None,
+    report: dict[str, Any] | None = None,
 ) -> tuple[list[np.ndarray], float]:
     """Returns (frames, effective_step). `fps` is the rate the caller resolved; `input_rate` forces
-    ffmpeg to read an input that stores no rate at that rate, so seek times match it."""
+    ffmpeg to read an input that stores no rate at that rate, so seek times match it.
+    `report`, when given, receives png_count, decoded_ordinals (output positions that were readable)
+    and expected (frames the container's duration implies, or None when it cannot be known)."""
+    if report is not None:
+        report.update(png_count=0, decoded_ordinals=[], expected=None)
     if not _HAS_FFMPEG:
         return [], 1.0
 
@@ -2179,10 +2281,18 @@ def extract_frames_via_ffmpeg(
             return [], eff_step
         pngs = sorted(Path(tmpdir).glob("frame_*.png"))
         emit.begin(len(pngs), fps=round(fps, 2), eff_step=eff_step)
-        for p in pngs:  # one frame in memory at a time; the PNGs wait on disk
+        ok_ordinals: list[int] = []
+        for k, p in enumerate(pngs):  # one frame in memory at a time; the PNGs wait on disk
             img = cv2.imread(str(p), cv2.IMREAD_COLOR)
             if img is not None:
                 emit(img)
+                ok_ordinals.append(k)
+        if report is not None:
+            expected: int | None = None
+            if eff_dur is not None:
+                span = eff_dur if duration <= 0 else min(eff_dur, max(0.0, duration - eff_start))
+                expected = min(int(max_frames), int(round(span * fps / max(1.0, eff_step))))
+            report.update(png_count=len(pngs), decoded_ordinals=ok_ordinals, expected=expected)
     return emit.frames, eff_step
 
 
@@ -2272,6 +2382,7 @@ def decode_media_frames(
             "truncated_by_max_frames": False,
             "decoder": "opencv_image",
             "fps_source": "not_applicable_still_image",
+            **_decode_completeness([0], [0]),
         }
 
     emit = _FrameEmitter(sink, adjust_fps=adjust_fps)
@@ -2280,6 +2391,9 @@ def decode_media_frames(
     truncated_by_max = False
     seek_fallback = False
     eff_step = float(frame_step)
+    planned_indices: list[int] = []
+    stopped_at: int | None = None  # first frame index the sequential pass could not grab
+    completeness_notes: list[str] = []
     cap = cv2.VideoCapture(str(path))
     if cap.isOpened():
         raw_count = cap.get(cv2.CAP_PROP_FRAME_COUNT)
@@ -2316,6 +2430,7 @@ def decode_media_frames(
             unique_indices, eff_step, truncated_by_max = _select_frame_indices(
                 start_f, end_f, max_frames=max_frames, frame_step=frame_step, sampling_mode=sampling_mode
             )
+            planned_indices = list(dict.fromkeys(unique_indices))
             last_idx = unique_indices[-1] if unique_indices else start_f
             emit.begin(len(unique_indices), fps=fps, eff_step=eff_step)
 
@@ -2337,6 +2452,7 @@ def decode_media_frames(
             target_set = set(unique_indices)
             for cur_f in range(begin_at, last_idx + 1):
                 if not cap.grab():
+                    stopped_at = cur_f
                     break
                 if cur_f in target_set:
                     ok, frame = cap.retrieve()
@@ -2348,6 +2464,7 @@ def decode_media_frames(
             # may drift on B-frame streams. It is recorded in the decode metadata.
             if emit.count == 0:
                 seek_fallback = True
+                stopped_at = None
                 logger.warning("Sequential decode of %s produced no frames; seeking per index.", path.name)
                 for idx in unique_indices:
                     cap.set(cv2.CAP_PROP_POS_FRAMES, idx)
@@ -2386,18 +2503,25 @@ def decode_media_frames(
                     MAX_UNREPORTED_STREAM_FRAMES,
                 )
 
+            if frame_cap_reached:
+                completeness_notes.append(
+                    f"the stream is longer than the {MAX_UNREPORTED_STREAM_FRAMES}-frame safety cap: "
+                    "frames after the cap were not decoded"
+                )
             actual_total = cur_idx
             last_in_range = cur_idx - 1
             if last_in_range >= start_f:
                 pick, eff_step, truncated_by_max = _select_frame_indices(
                     start_f, last_in_range, max_frames=max_frames, frame_step=frame_step, sampling_mode=sampling_mode
                 )
+                planned_indices = list(dict.fromkeys(pick))
                 emit.begin(len(pick), fps=fps, eff_step=eff_step)
                 target_set = set(pick)
                 cap.release()
                 cap = cv2.VideoCapture(str(path))
                 for cur_f in range(0, pick[-1] + 1):
                     if not cap.grab():
+                        stopped_at = cur_f
                         break
                     if cur_f in target_set:
                         ok, frame = cap.retrieve()
@@ -2415,6 +2539,11 @@ def decode_media_frames(
             eff_end = round(last_f / max(fps, 1.0), 3)
             span_sec = max(0.0, eff_end - eff_start)
             out_fps = round(max(1.0, fps / max(1.0, eff_step)), 2) if adjust_fps else round(fps, 2)
+            cv_reasons = {
+                i: (f"not reached (decoder stopped at frame {stopped_at})"
+                    if stopped_at is not None and i >= stopped_at else "could not be retrieved")
+                for i in planned_indices
+            }
             return emit.frames, {
                 "width": w,
                 "height": h,
@@ -2437,11 +2566,15 @@ def decode_media_frames(
                 "decoder": "opencv_videocapture",
                 "seek_fallback": seek_fallback,
                 "fps_source": fps_source,
+                **_decode_completeness(
+                    planned_indices, decoded_indices, cv_reasons, completeness_notes, container_frames=actual_total
+                ),
             }
 
     if suffix in MJPEG_EXTENSIONS or suffix in {".avi", ".mov", ".stream", ".raw"}:
         logger.info("Trying fast two-phase pure-Python MJPEG marker parser on %s", path.name)
         fps, fps_source = _resolve_client_fps(source_fps, source_fps_origin)
+        mjpeg_report: dict[str, Any] = {}
         sampled, total_mjpeg, dec_indices, eff_step, truncated_by_max = extract_mjpeg_frames_pure_python(
             path,
             max_frames=max_frames,
@@ -2453,6 +2586,7 @@ def decode_media_frames(
             frame_step=frame_step,
             sampling_mode=sampling_mode,
             sink=emit,
+            report=mjpeg_report,
         )
         if emit.count:
             h, w = emit.shape[:2]
@@ -2483,6 +2617,10 @@ def decode_media_frames(
                 "truncated_by_max_frames": truncated_by_max,
                 "decoder": "mjpeg_segment_parser",
                 "fps_source": fps_source,
+                **_decode_completeness(
+                    mjpeg_report.get("planned", []), dec_indices, mjpeg_report.get("reasons"),
+                    mjpeg_report.get("notes"), container_frames=total_mjpeg,
+                ),
             }
 
     logger.info("Trying FFmpeg subprocess fallback on %s", path.name)
@@ -2493,6 +2631,7 @@ def decode_media_frames(
         raw_ff_fps, fps_source = _resolve_client_fps(source_fps, source_fps_origin)
     ff_start = start_sec if start_sec is not None else (start_frame / raw_ff_fps if start_frame is not None else None)
     ff_end = end_sec if end_sec is not None else (end_frame / raw_ff_fps if end_frame is not None else None)
+    ff_report: dict[str, Any] = {}
     _, eff_step_ff = extract_frames_via_ffmpeg(
         path,
         max_frames=max_frames,
@@ -2504,6 +2643,7 @@ def decode_media_frames(
         fps=raw_ff_fps,
         duration=probed_dur,
         input_rate=None if probed_fps is not None else raw_ff_fps,
+        report=ff_report,
     )
     if emit.count:
         ff_count = emit.count
@@ -2511,10 +2651,29 @@ def decode_media_frames(
         ff_fps = round(raw_ff_fps, 2)
         out_fps = round(max(1.0, raw_ff_fps / max(1.0, eff_step_ff)), 2) if adjust_fps else ff_fps
         first_idx = int(round(float(ff_start or 0.0) * raw_ff_fps))
-        ff_indices = [first_idx + math.floor(i * eff_step_ff + 0.5) for i in range(ff_count)]
+        def _ff_index(k: int) -> int:
+            return first_idx + math.floor(k * eff_step_ff + 0.5)
+
+        ff_ok = ff_report.get("decoded_ordinals") or list(range(ff_count))
+        ff_indices = [_ff_index(k) for k in ff_ok]
         r_start = round(float(ff_start or 0.0), 3)
         r_end = round(ff_indices[-1] / raw_ff_fps, 3)
         total_frames = max(ff_indices[-1] + 1, int(round(probed_dur * raw_ff_fps)))
+        png_count = int(ff_report.get("png_count", ff_count))
+        expected = ff_report.get("expected")
+        shortfall = 0
+        if expected is not None and png_count < expected - max(2, int(0.02 * expected)):
+            shortfall = expected - png_count
+        ff_completeness = _decode_completeness(
+            [_ff_index(k) for k in range(png_count)],
+            ff_indices,
+            {_ff_index(k): "unreadable" for k in sorted(set(range(png_count)) - set(ff_ok))},
+            container_frames=total_frames if shortfall else None,
+            unidentified_missing=shortfall,
+            unidentified_reason=(
+                "short of what the container's duration implies (estimate; FFmpeg does not say which frames)"
+            ),
+        )
         return emit.frames, {
             "width": w,
             "height": h,
@@ -2536,6 +2695,7 @@ def decode_media_frames(
             "truncated_by_max_frames": False,
             "decoder": "ffmpeg_fallback",
             "fps_source": fps_source,
+            **ff_completeness,
         }
 
     raise RuntimeError(
@@ -2551,6 +2711,31 @@ def encode_h264_mp4(frames_bgr: Any, out_path: Path, fps: float = 15.0) -> Path:
         for f in frames_bgr:
             writer.write(f)
     return out_path
+
+
+def _source_decode_summary(meta: dict[str, Any]) -> dict[str, Any]:
+    """Provenance of one source decode, for the job manifest."""
+    return {
+        "decoder": meta.get("decoder"),
+        "fps": meta.get("fps"),
+        "fps_source": meta.get("fps_source"),
+        "container_frame_count": meta.get("frame_count"),
+        "sampled_count": meta.get("sampled_count"),
+        "seek_fallback": bool(meta.get("seek_fallback", False)),
+        **_completeness_view(meta),
+    }
+
+
+def _completeness_view(meta: dict[str, Any]) -> dict[str, Any]:
+    """The decode-completeness keys of a decoder's meta (a decoder that predates them reports complete)."""
+    view = {k: meta[k] for k in DECODE_COMPLETENESS_KEYS if k in meta}
+    view.setdefault("planned_count", int(meta.get("sampled_count", 0)))
+    view.setdefault("missing_indices", [])
+    view.setdefault("missing_count", 0)
+    view.setdefault("decode_complete", True)
+    view.setdefault("decode_warning", "")
+    view.setdefault("decode_notes", [])
+    return view
 
 
 def probe_media(
@@ -2613,6 +2798,7 @@ def probe_media(
         "decoder": decoded_meta["decoder"],
         "seek_fallback": bool(decoded_meta.get("seek_fallback", False)),
         "fps_source": decoded_meta.get("fps_source", "assumed_default"),
+        **_completeness_view(decoded_meta),
     }
 
 
@@ -3001,6 +3187,7 @@ def export_selected_window_video(
         "width": ow - (ow % 2),
         "height": oh - (oh % 2),
         "sha256": sha256_file(out_mp4),
+        **_completeness_view(meta),
     }
 
 
@@ -3455,13 +3642,15 @@ def run_b1_homography_rpca(
     planner: MemoryPlanner | None = None,
     keep_rpca_frames: bool = True,
     log: Callable[[str], None] | None = None,
+    decode_report: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], Path, FrameStore, float, FrameStore]:
     """Returns (artifacts, keyframe_dir, rpca_frames, out_fps, stabilized_frames).
 
     Both frame sequences are FrameStores (list-like, RAM or disk-backed). stabilized_frames are
     the exact uint8 frames encoded to stabilized_mirror.mp4; downstream branches read them
     instead of re-decoding the lossy H.264 file. rpca_frames is empty unless need_rpca and
-    keep_rpca_frames."""
+    keep_rpca_frames. `decode_report`, when given, receives the source decode summary (decoder,
+    frame counts, decode_complete, missing frames, warning); an incomplete decode is also logged."""
     out_dir.mkdir(parents=True, exist_ok=True)
     kf_dir = out_dir / "keyframes"
     kf_dir.mkdir(exist_ok=True)
@@ -3524,6 +3713,11 @@ def run_b1_homography_rpca(
         aligner.abort()
         raise RuntimeError("No frames decoded for B1 branch.")
     out_fps = float(meta.get("output_fps", meta.get("fps", 15.0)))
+    summary = _source_decode_summary(meta)
+    if decode_report is not None:
+        decode_report.update(summary)
+    if not summary["decode_complete"]:
+        say(f"WARNING: {summary['decode_warning']}")
     stab = aligner.finish()
     T_n = len(stab)
     timings = {"decode_align_encode_s": round(time.monotonic() - t_phase, 1)}
@@ -4908,6 +5102,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         want_b6 = "B6_UNCERTAINTY_MAP" in req.branches
         log_step(f"Executing B1 Stabilization & RPCA {range_label} ({mask_label})...", 15)
         b1_dir = branches_root / "B1_homography_rpca"
+        source_decode: dict[str, Any] = {}
         with stage("B1 stabilization + RPCA") as st:
             artifacts, kf_dir, rpca_vid_frames, out_fps, stab_frames = run_b1_homography_rpca(
                 video_path,
@@ -4925,6 +5120,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 planner=planner,
                 keep_rpca_frames=keep_rpca,
                 log=log_note,
+                decode_report=source_decode,
             )
         log_note(st.summary())
         stab_vid = b1_dir / "stabilized_mirror.mp4"
@@ -5173,6 +5369,8 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             # the job is recorded in source_integrity and never replaces this value.
             "source_sha256": integrity["sha256_at_job_start"],
             "source_integrity": integrity,
+            # How completely the source was decoded; decode_warning is set when frames are missing.
+            "source_decode": source_decode,
             "branch_errors": branch_errors,
             "time_range_sec": {
                 "start": req.start_sec,
@@ -5641,7 +5839,7 @@ def api_reanalyze_roi(req: ReanalyzeRoiRequest) -> JSONResponse:
         raise HTTPException(status_code=404, detail="Source media not found in run workspace.")
 
     try:
-        _, analysis = decode_and_analyze(
+        media_meta, analysis = decode_and_analyze(
             src_files[0],
             probe_hardware(),
             roi_override=req.roi_quad,
@@ -5660,7 +5858,13 @@ def api_reanalyze_roi(req: ReanalyzeRoiRequest) -> JSONResponse:
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"ROI re-analysis failed: {exc}") from exc
 
-    return JSONResponse({"run_id": req.run_id, "analysis": analysis})
+    return JSONResponse(
+        {
+            "run_id": req.run_id,
+            "analysis": analysis,
+            "media": {k: media_meta[k] for k in DECODE_COMPLETENESS_KEYS},
+        }
+    )
 
 
 @app.post("/api/export_window_video")

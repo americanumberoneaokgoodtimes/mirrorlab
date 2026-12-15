@@ -37,7 +37,7 @@ function page(...names) {
     _imgCache: new Map(),
     stageCanvas: { width: 4, height: 4 },
     stageCtx: { clearRect() {} },
-    closeImportRangeModal() {}, syncRemoteRunButtons() {}, syncReimportButton() {},
+    closeImportRangeModal() {}, renderDecodeWarning() {}, syncRemoteRunButtons() {}, syncReimportButton() {},
     syncTrimControlsToFrames() {}, populateResultsTab() {}, switchTab() {}, addLog() {}, setProgress() {},
     showToast: (msg) => shown.push(msg),
     formatSec: (s) => `${s}s`,
