@@ -167,6 +167,9 @@ MAX_RUNS_GB: float | None = (
     if os.environ.get("MIRRORLAB_MAX_RUNS_GB")
     else None
 )
+QUOTA_ACTION: str = (os.environ.get("MIRRORLAB_QUOTA_ACTION") or "refuse").strip().lower()
+if QUOTA_ACTION not in {"refuse", "prune"}:
+    raise SystemExit(f"MIRRORLAB_QUOTA_ACTION must be 'refuse' or 'prune', not {QUOTA_ACTION!r}")
 
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
@@ -1745,14 +1748,29 @@ def _is_run_active(run_id: str) -> bool:
         return _run_active_locked(run_id)
 
 
-def _remove_run_dir_if_idle(run_dir: Path) -> bool:
+DELETIONS_LOG_LOCK = threading.Lock()
+
+
+def _log_deletion(run_id: str, reason: str, nbytes: int) -> None:
+    """Append one line (UTC time, run id, reason, bytes) to <runs-dir>/deletions.log."""
+    line = f"{datetime.now(timezone.utc).strftime('%Y-%m-%dT%H:%M:%SZ')}\t{run_id}\t{reason}\t{nbytes}\n"
+    try:
+        with DELETIONS_LOG_LOCK, open(RUNS_DIR / "deletions.log", "a", encoding="utf-8") as fh:
+            fh.write(line)
+    except OSError as exc:
+        logger.warning("Could not write deletions.log: %s", exc)
+
+
+def _remove_run_dir_if_idle(run_dir: Path, reason: str = "api_delete") -> bool:
     """Delete a run workspace unless it is in use. The check and the rename happen under one lock, so
-    a job cannot be queued on a workspace that is being removed."""
+    a job cannot be queued on a workspace that is being removed. Every deletion is logged."""
     with JOBS_LOCK:
         if _run_active_locked(run_dir.name):
             return False
+        nbytes = _dir_size_bytes(run_dir)
         trash = run_dir.with_name(f".deleting-{run_dir.name}-{uuid.uuid4().hex[:6]}")
         run_dir.rename(trash)
+    _log_deletion(run_dir.name, reason, nbytes)
     shutil.rmtree(trash)
     return True
 
@@ -1768,10 +1786,45 @@ def _dir_size_bytes(root: Path) -> int:
     return total
 
 
-def _enforce_runs_disk_quota(exclude_run_id: str | None = None) -> list[str]:
+def _quota_limit_bytes() -> int | None:
     if MAX_RUNS_GB is None or MAX_RUNS_GB <= 0:
+        return None
+    return int(MAX_RUNS_GB * (1024**3))
+
+
+def _runs_usage_bytes() -> int:
+    total = 0
+    for child in RUNS_DIR.iterdir():
+        if RUN_ID_RE.match(child.name) and (child / "00_source").is_dir():
+            total += _dir_size_bytes(child)
+    return total
+
+
+def _quota_refusal(incoming_bytes: int = 0) -> HTTPException | None:
+    """HTTP 507 when quota action is 'refuse' and usage plus incoming bytes would exceed the limit."""
+    limit = _quota_limit_bytes()
+    if limit is None or QUOTA_ACTION != "refuse":
+        return None
+    used = _runs_usage_bytes()
+    if used + incoming_bytes <= limit:
+        return None
+    gb = 1024**3
+    return HTTPException(
+        status_code=507,
+        detail=(
+            f"Disk quota reached: runs/ uses {used / gb:.2f} GB"
+            + (f" and this upload adds {incoming_bytes / gb:.2f} GB" if incoming_bytes else "")
+            + f", the limit is {limit / gb:.2f} GB (--max-runs-gb). Nothing was deleted and the upload was refused. "
+            "Raise the limit with --max-runs-gb, free space by deleting runs yourself, "
+            "or start with --quota-action prune to let the server delete the oldest runs."
+        ),
+    )
+
+
+def _enforce_runs_disk_quota(exclude_run_id: str | None = None) -> list[str]:
+    limit_bytes = _quota_limit_bytes()
+    if limit_bytes is None or QUOTA_ACTION != "prune":
         return []
-    limit_bytes = int(MAX_RUNS_GB * (1024**3))
     run_entries: list[tuple[float, int, Path]] = []
     total_bytes = 0
 
@@ -1799,7 +1852,7 @@ def _enforce_runs_disk_quota(exclude_run_id: str | None = None) -> list[str]:
         if rid == exclude_run_id:
             continue
         try:
-            if not _remove_run_dir_if_idle(child):
+            if not _remove_run_dir_if_idle(child, "quota_prune"):
                 continue
             total_bytes -= sz
             pruned.append(rid)
@@ -5427,6 +5480,7 @@ def _store_upload(src_file: Any, dst_path: Path) -> tuple[int, str]:
 
 @app.post("/api/analyze")
 async def api_analyze(
+    request: Request,
     file: UploadFile = File(...),
     start_sec: float | None = None,
     end_sec: float | None = None,
@@ -5458,6 +5512,14 @@ async def api_analyze(
     if not safe_name:
         raise HTTPException(status_code=400, detail="Invalid filename.")
 
+    try:
+        declared = int(request.headers.get("content-length") or 0)
+    except ValueError:
+        declared = 0
+    refusal = await run_in_threadpool(_quota_refusal, max(0, declared))
+    if refusal is not None:
+        raise refusal
+
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     run_id = f"{ts}_{uuid.uuid4().hex[:8]}"
     run_dir = safe_run_dir(run_id)
@@ -5472,6 +5534,9 @@ async def api_analyze(
         total_written, source_sha = await run_in_threadpool(_store_upload, file.file, dst_path)
         if total_written == 0:
             raise HTTPException(status_code=400, detail="Uploaded file is empty.")
+        refusal = await run_in_threadpool(_quota_refusal, 0)  # the stored upload is now counted
+        if refusal is not None:
+            raise refusal  # the handler below removes only this run's own directory
         write_source_integrity_record(run_dir, dst_path, source_sha, total_written)
 
         media_meta, analysis = await run_in_threadpool(
@@ -5767,6 +5832,7 @@ def api_list_runs() -> dict[str, Any]:
         "runs": runs,
         "total_size_mb": round(total_bytes / (1024**2), 2),
         "max_runs_gb": MAX_RUNS_GB,
+        "quota_action": QUOTA_ACTION,
     }
 
 
@@ -5813,7 +5879,7 @@ def api_serve_artifact(run_id: str, file_path: str) -> FileResponse:
 
 
 def main() -> None:
-    global RUNS_DIR, JOB_SEMAPHORE, API_TOKEN, MAX_RUNS_GB
+    global RUNS_DIR, JOB_SEMAPHORE, API_TOKEN, MAX_RUNS_GB, QUOTA_ACTION
     parser = argparse.ArgumentParser(description="MirrorLab Single-File Linux Forensic Backend")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
@@ -5843,7 +5909,14 @@ def main() -> None:
         "--max-runs-gb",
         type=float,
         default=None,
-        help="Optional disk quota in GB for runs/ directory; prunes oldest inactive workspaces",
+        help="Optional disk quota in GB for runs/ directory (see --quota-action)",
+    )
+    parser.add_argument(
+        "--quota-action",
+        choices=["refuse", "prune"],
+        default=None,
+        help="What to do when --max-runs-gb is exceeded: refuse the upload with HTTP 507 (default, "
+        "$MIRRORLAB_QUOTA_ACTION) or prune the oldest inactive runs, source media included",
     )
     args = parser.parse_args()
 
@@ -5855,6 +5928,8 @@ def main() -> None:
         API_TOKEN = args.api_token.strip() or None
     if args.max_runs_gb is not None:
         MAX_RUNS_GB = args.max_runs_gb
+    if args.quota_action is not None:
+        QUOTA_ACTION = args.quota_action
 
     if args.cors_origins:
         origins = [o.strip() for o in args.cors_origins.split(",") if o.strip()]

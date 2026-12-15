@@ -5053,8 +5053,9 @@
         });
         if (gen !== state.uploadGeneration) return false;
         if (!resp.ok) {
-          const detail = await resp.text();
-          throw new Error(`HTTP ${resp.status}: ${detail}`);
+          let detail = await resp.text();
+          try { const j = JSON.parse(detail); if (j && typeof j.detail === 'string') detail = j.detail; } catch (_) { /* keep raw text */ }
+          throw new Error(resp.status === 507 ? detail : `HTTP ${resp.status}: ${detail}`);
         }
         const data = await resp.json();
         if (gen !== state.uploadGeneration) return false;
