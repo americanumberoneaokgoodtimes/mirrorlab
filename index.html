@@ -1095,6 +1095,10 @@
       $('stage-frame-num').textContent = '00';
       $('stage-frame-total').textContent = '00';
       $('stage-quad-readout').textContent = 'QUAD: —';
+      $('stage-time-readout').textContent = '—';
+      const hist = $('roi-hist-canvas');
+      hist.getContext('2d').clearRect(0, 0, hist.width, hist.height);
+      $('hist-percentiles').textContent = 'P10 -- · P99 --';
       ['meta-sha', 'meta-dims', 'meta-motion', 'meta-darkfloor', 'meta-ghosting'].forEach((id) => { $(id).textContent = '—'; });
       $('manifest-preview').textContent = '{ "status": "Run a pipeline to generate a sealed SWGDE manifest." }';
       return state.uploadGeneration;
@@ -4677,6 +4681,20 @@
       }
     }
 
+    function isImageSource(file) {
+      return (file.type || '').startsWith('image/') || /\.(png|jpe?g|webp|bmp|tiff?)$/.test(file.name.toLowerCase());
+    }
+
+    // Framerate provenance for the browser manifest. An upload never gets the synthetic clip's
+    // values: with no probe (a still image, or nothing probed) there is no framerate to report.
+    function sourceFpsProvenance() {
+      if (state.sourceMode === 'synthetic') return { source_fps: 15.0, source_fps_origin: 'synthetic' };
+      const pr = state.uploadedProbe;
+      if (pr) return { source_fps: Number(pr.detectedFps), source_fps_origin: pr.fpsSource || 'assumed_default' };
+      const still = state.uploadedFile && isImageSource(state.uploadedFile);
+      return { source_fps: null, source_fps_origin: still ? 'still_image' : 'unknown' };
+    }
+
     async function handleFileUpload(file) {
       if (!file) return;
       state.sourceMode = 'upload';
@@ -4709,7 +4727,7 @@
       addLog(`Loaded upload: ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB, SHA256=${state.uploadedSha.slice(0, 12)}…)`);
 
       const lower = file.name.toLowerCase();
-      const isImageFile = file.type.startsWith('image/') || /\.(png|jpe?g|webp|bmp|tiff?)$/.test(lower);
+      const isImageFile = isImageSource(file);
       const isMjpegExt = /\.(mjpg|mjpeg)$/.test(lower);
 
       if (isImageFile && state.engineMode === 'browser') {
@@ -5052,6 +5070,7 @@
       }
       updateRoiHistogramHud();
       if (state.engineMode === 'python' && state.pythonRunId) {
+        const gen = state.uploadGeneration;
         try {
           const apiUrl = getApiUrl();
           const nativeQuad = scaleQuad(orderQuadClockwise(state.roiQuad), state.width, state.height, state.nativeWidth, state.nativeHeight);
@@ -5070,10 +5089,12 @@
           });
           if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
           const data = await resp.json();
+          if (gen !== state.uploadGeneration) return;
           applyAnalysisMetadataToUi(data.analysis);
           addLog(`Re-scanned optical metrics inside updated ROI window (${data.analysis.motion_profile}).`, 'SUCCESS');
           showToast('Updated optical diagnostics for selected window.', 'success');
         } catch (err) {
+          if (gen !== state.uploadGeneration) return;
           showToast(`ROI re-scan failed: ${err.message}`, 'error');
         }
         return;
@@ -5686,8 +5707,7 @@
           source_mode: state.sourceMode,
           source_file: state.uploadedFile ? state.uploadedFile.name : 'synthetic_two_way_mirror.sim',
           source_sha256: state.uploadedSha,
-          source_fps: state.sourceMode === 'upload' && state.uploadedProbe ? Number(state.uploadedProbe.detectedFps) : 15.0,
-          source_fps_origin: state.sourceMode === 'upload' && state.uploadedProbe ? (state.uploadedProbe.fpsSource || 'assumed_default') : 'synthetic',
+          ...sourceFpsProvenance(),
           engine_notes: [
             'B4 and B8 use the same method in the browser and Python engines (parity-tested within 3/255).',
             'B1, B2, B3 and B5 use different algorithms per engine; compare outputs only within one engine.',

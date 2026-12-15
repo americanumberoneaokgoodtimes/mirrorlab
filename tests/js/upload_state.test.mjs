@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import { loadPage } from './harness.mjs';
 
 const fakeEl = () => ({
-  textContent: '', value: '', disabled: false, style: {},
+  textContent: '', value: '', disabled: false, style: {}, width: 4, height: 4, cleared: 0,
   classList: { add() {}, remove() {}, toggle() {} },
+  getContext() { return { clearRect: () => { this.cleared++; } }; },
 });
 
 // Page context with the named declarations, a permissive DOM and no-op UI helpers.
@@ -73,7 +74,7 @@ const file = (name, bytes, read) => ({
 });
 
 const uploadPage = () => {
-  const ctx = page('handleFileUpload');
+  const ctx = page('handleFileUpload', 'isImageSource');
   Object.assign(ctx, {
     computeSha256Hex: async (buf) => `sha-of-${new Uint8Array(buf)[0]}`.padEnd(64, '0'),
     computeSha256OfFileStreaming: async () => 'streamed'.padEnd(64, '0'),
@@ -150,3 +151,63 @@ test('a browser import overtaken by a new source applies no frames', async () =>
   assert.equal(ctx.state.frames.length, 0);
   assert.equal(ctx.state.roiQuad, null);
 });
+
+test('resetUploadState clears the histogram HUD and time readout', () => {
+  const ctx = page();
+  ctx.$('hist-percentiles').textContent = 'P10 12 · P99 240';
+  ctx.$('stage-time-readout').textContent = '1.20s / 9.00s';
+
+  ctx.resetUploadState();
+
+  assert.equal(ctx.$('hist-percentiles').textContent, 'P10 -- · P99 --');
+  assert.equal(ctx.$('stage-time-readout').textContent, '—');
+  assert.equal(ctx.$('roi-hist-canvas').cleared, 1);
+});
+
+test('manifest framerate is synthetic only for the synthetic clip', () => {
+  const ctx = loadPage('isImageSource', 'sourceFpsProvenance');
+  const of = (state) => {
+    ctx.state = state;
+    return JSON.stringify(ctx.sourceFpsProvenance());
+  };
+  const expect = (source_fps, source_fps_origin) => JSON.stringify({ source_fps, source_fps_origin });
+  const upload = (name, type, uploadedProbe = null) =>
+    ({ sourceMode: 'upload', uploadedFile: { name, type }, uploadedProbe });
+
+  assert.equal(of({ sourceMode: 'synthetic', uploadedProbe: null }), expect(15, 'synthetic'));
+  assert.equal(of(upload('a.png', 'image/png')), expect(null, 'still_image'));
+  assert.equal(of(upload('a.TIF', '')), expect(null, 'still_image'));
+  assert.equal(of(upload('a.avi', 'video/avi')), expect(null, 'unknown'));
+  assert.equal(of(upload('a.avi', 'video/avi', { detectedFps: 25, fpsSource: 'container' })),
+    expect(25, 'container'));
+});
+
+for (const outcome of ['reply', 'failure']) {
+  test(`a late ROI re-scan ${outcome} is ignored after a new upload`, async () => {
+    const ctx = page('reanalyzeCurrentRoi');
+    const response = deferred();
+    const shown = [];
+    Object.assign(ctx, {
+      isQuadConvexAndValid: () => true,
+      updateRoiHistogramHud() {},
+      orderQuadClockwise: (q) => q,
+      scaleQuad: (q) => q,
+      sourceFpsHint: () => ({}),
+      getApiUrl: () => '',
+      getApiHeaders: () => ({}),
+      fetch: () => response.promise,
+      applyAnalysisMetadataToUi: () => shown.push('metadata'),
+      showToast: () => shown.push('toast'),
+    });
+    Object.assign(ctx.state, { engineMode: 'python', pythonRunId: 'run-a', frames: [{}], frameTimes: [0], trimStartIdx: 0, trimEndIdx: 0 });
+    const pending = ctx.reanalyzeCurrentRoi();
+    ctx.resetUploadState();
+
+    response.resolve(outcome === 'reply'
+      ? { ok: true, json: async () => ({ analysis: { motion_profile: 'STATIC' } }) }
+      : { ok: false, status: 500 });
+    await pending;
+
+    assert.deepEqual(shown, []);
+  });
+}
