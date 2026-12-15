@@ -1,5 +1,9 @@
 # MirrorLab changelog
 
+## Unreleased
+
+- Tests: pytest fixtures for the backend and a Node harness for the page and CV worker (`tests/README.md`).
+
 ## 0.9.3
 
 The backend is renamed from `server092.py` to `MirrorLab.py`, and from this release versions are

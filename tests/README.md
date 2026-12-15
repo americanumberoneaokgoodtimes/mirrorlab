@@ -1,0 +1,29 @@
+# Tests
+
+Run both from the repository root. `OPENBLAS_CORETYPE=ARMV8` (ARM only) and `MIRRORLAB_GPU=off`
+are set by `conftest.py`.
+
+```bash
+uv run --with pytest --with httpx --with fastapi --with uvicorn --with python-multipart \
+  --with opencv-python-headless --with numpy --with scipy --with pillow --with pydantic pytest tests -q
+node --test tests/js/
+```
+
+## Python (`conftest.py`)
+
+- `M`: the imported `MirrorLab` module (imported from a scratch directory, so `./runs` is not the repo's).
+- `client`: a `TestClient` whose `M.RUNS_DIR` is `tmp_path / "runs"`.
+- `write_video(M, path, n, fps, w=160, h=120)`: a small synthetic `.avi` or `.mp4`.
+- `run_job(client, video, branches, **run_fields)`: analyze, run, poll; returns the manifest of a
+  completed job. `run_fields` are extra `/api/run` fields such as `params`.
+
+Import the helpers with `from conftest import run_job, write_video`.
+
+## Page (`js/harness.mjs`)
+
+- `loadWorker()`: evaluates `CV_WORKER_SOURCE`; its functions are properties of the returned context.
+- `loadPage(...names)`: cuts the named `function` / `const` declarations out of the page script and
+  returns a context holding them. Set stubs such as `state` or `$` on the context before calling.
+
+Arrays and objects returned from a context belong to another realm, so `assert.deepStrictEqual`
+rejects them against local literals. Compare `JSON.stringify` output or spread into a local value.
