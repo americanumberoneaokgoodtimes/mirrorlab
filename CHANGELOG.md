@@ -3,6 +3,7 @@
 ## Unreleased
 
 - Tests: pytest fixtures for the backend and a Node harness for the page and CV worker (`tests/README.md`).
+- Fix: choosing a new source (upload, drop or demo clip) now clears the previous one's bytes, hash, framerate probe, frames, ROI, results, manifest and run id, and unfinished upload/import work for it is discarded, so two files can no longer be mixed.
 
 ## 0.9.3
 

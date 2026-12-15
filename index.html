@@ -949,6 +949,7 @@
       importModalActive: false,
       importCancelRequested: false,
       pythonRunId: null,
+      uploadGeneration: 0,   // bumped by resetUploadState; async upload/import work checks it
       deleteConfirmPending: false,
       deleteConfirmTimer: null,
       activeJobId: null,
@@ -1071,6 +1072,32 @@
       }
       $('btn-delete-remote-run').textContent = 'Delete Run';
       $('btn-delete-run-manifest').textContent = 'Delete Remote Workspace';
+    }
+
+    // Drops everything tied to the current source, so none of it can be shown or hashed under
+    // the next one. Upload/import code keeps the generation it started with and stops after any
+    // await if state.uploadGeneration has moved on.
+    function resetUploadState() {
+      state.uploadGeneration += 1;
+      clearArtifactsAndRevokeUrls();
+      Object.assign(state, {
+        uploadedFile: null, uploadedBuffer: null, uploadedSha: '', uploadedProbe: null,
+        lastImportOpts: null, pythonRunId: null, manifest: null, roiQuad: null,
+        frames: [], frameTimes: [], currentFrameIdx: 0, draggingCorner: -1,
+      });
+      closeImportRangeModal();
+      syncRemoteRunButtons();
+      syncReimportButton();
+      syncTrimControlsToFrames(true);
+      populateResultsTab();
+      stageCtx.clearRect(0, 0, stageCanvas.width, stageCanvas.height);
+      $('frame-scrubber').max = '0';
+      $('stage-frame-num').textContent = '00';
+      $('stage-frame-total').textContent = '00';
+      $('stage-quad-readout').textContent = 'QUAD: —';
+      ['meta-sha', 'meta-dims', 'meta-motion', 'meta-darkfloor', 'meta-ghosting'].forEach((id) => { $(id).textContent = '—'; });
+      $('manifest-preview').textContent = '{ "status": "Run a pipeline to generate a sealed SWGDE manifest." }';
+      return state.uploadGeneration;
     }
 
     async function fetchProtectedAssetBlobUrl(url) {
@@ -3669,12 +3696,7 @@
     async function generateSyntheticMirrorClip() {
       const w = 480, h = 320, numFrames = 28;
       state.sourceMode = 'synthetic';
-      state.uploadedFile = null;
-      state.uploadedBuffer = null;
-      state.uploadedProbe = null;
-      state.pythonRunId = null;
-      syncRemoteRunButtons();
-      syncReimportButton();
+      const gen = resetUploadState();
       state.width = w;
       state.height = h;
       state.nativeWidth = w;
@@ -3800,7 +3822,9 @@
       for (let f = 0; f < frames.length; f++) {
         fullClipBytes.set(frames[f].data, f * frameLen);
       }
-      state.uploadedSha = await computeSha256Hex(fullClipBytes);
+      const sha = await computeSha256Hex(fullClipBytes);
+      if (gen !== state.uploadGeneration) return;
+      state.uploadedSha = sha;
 
       syncTrimControlsToFrames(true);
       $('frame-scrubber').max = String(frames.length - 1);
@@ -4476,6 +4500,8 @@
       const buf = state.uploadedBuffer;
       const probe = state.uploadedProbe;
       if (!file && !state.pythonRunId) return;
+      const gen = state.uploadGeneration;
+      const stale = () => gen !== state.uploadGeneration;
 
       state.lastImportOpts = importOpts;
       $('btn-imp-confirm').disabled = true;
@@ -4491,17 +4517,19 @@
           } else {
             await uploadAndAnalyzeOnPythonBackend(file, importOpts);
           }
+          if (stale()) return;
           closeImportRangeModal();
           return;
         }
 
         const onProg = (done, tot) => {
+          if (stale()) return;
           const pct = Math.min(99, Math.round((done / Math.max(1, tot)) * 100));
           $('imp-progress-label').textContent = `Decoding frame ${done} / ${tot}...`;
           $('imp-progress-pct').textContent = `${pct}%`;
           $('imp-progress-bar').style.width = `${pct}%`;
         };
-        const isCanc = () => state.importCancelRequested;
+        const isCanc = () => state.importCancelRequested || stale();
 
         if (probe && probe.isMjpeg) {
           let sF = 0, eF = probe.totalFrames - 1;
@@ -4523,6 +4551,7 @@
             onProgress: onProg,
             isCancelled: isCanc,
           });
+          if (stale()) return;
           if (!res.frames.length) throw new Error('No valid JPEG frames decoded in selected range.');
           state.frames = res.frames;
           state.fps = (probe.detectedFps || 15.0) / importOpts.frameStep;
@@ -4557,6 +4586,7 @@
               onProgress: onProg,
               isCancelled: isCanc,
             });
+            if (stale()) return;
             if (!res.frames.length) throw new Error('No frames extracted from HTML5 video');
             state.frames = res.frames;
             state.totalDurationSec = res.duration;
@@ -4571,16 +4601,21 @@
             $('meta-dims').textContent = `${res.nativeW}×${res.nativeH} (${res.duration.toFixed(1)}s, ${res.frames.length}f @ ${state.fps.toFixed(1)}fps)`;
             addLog(`Imported ${res.frames.length} video frames (${formatSec(res.frameTimes[0])}–${formatSec(res.frameTimes[res.frameTimes.length - 1])}).`, 'SUCCESS');
           } catch (videoErr) {
-            if (state.importCancelRequested) throw videoErr;
+            if (isCanc()) throw videoErr;
             addLog(`HTML5 <video> rejected ${file.name} (${videoErr.message}); scanning for embedded MJPEG frames...`, 'WARN');
-            const spans = indexMjpegSlicesInBrowser(buf);
+            // Files over 64 MB are hashed by streaming, so their bytes are read only now.
+            const scanBuf = buf || await file.arrayBuffer();
+            if (stale()) return;
+            state.uploadedBuffer = scanBuf;
+            const spans = indexMjpegSlicesInBrowser(scanBuf);
             if (!spans.length) {
               throw new Error(`Browser cannot decode ${file.name} (${videoErr.message}). Switch to "Linux Python API" for OpenCV/FFmpeg decoding.`);
             }
             const fb = await describeFpsForFile(file);
+            if (stale()) return;
             state.uploadedProbe = { isMjpeg: true, nativeW: 0, nativeH: 0, duration: (spans.length - 1) / fb.fps, totalFrames: spans.length, mjpegSpans: spans, detectedFps: fb.fps, fpsSource: fb.fpsSource, fpsDetail: fb.fpsDetail };
             addLog(fpsReportLine(state.uploadedProbe), fb.fpsSource === 'container' ? 'SUCCESS' : 'WARN');
-            const mjpegRes = await extractMjpegFramesRangeInBrowser(buf, spans, {
+            const mjpegRes = await extractMjpegFramesRangeInBrowser(scanBuf, spans, {
               startFrame: 0,
               endFrame: spans.length - 1,
               maxFrames: importOpts.maxFrames,
@@ -4591,6 +4626,7 @@
               onProgress: onProg,
               isCancelled: isCanc,
             });
+            if (stale()) return;
             if (!mjpegRes.frames.length) throw new Error('No valid MJPEG frames recovered.');
             state.frames = mjpegRes.frames;
             state.fps = fb.fps / importOpts.frameStep;
@@ -4625,6 +4661,7 @@
         closeImportRangeModal();
         showToast(`Imported ${state.frames.length} frames from ${file.name}`, 'success');
       } catch (err) {
+        if (stale()) return;
         const isCancel = err.message && err.message.includes('cancelled');
         addLog(`Media import ${isCancel ? 'cancelled' : 'failed'}: ${err.message}`, isCancel ? 'WARN' : 'ERROR');
         closeImportRangeModal();
@@ -4636,16 +4673,16 @@
           showToast('Import cancelled.', 'warn');
         }
       } finally {
-        $('btn-imp-confirm').disabled = false;
+        if (!stale()) $('btn-imp-confirm').disabled = false;
       }
     }
 
     async function handleFileUpload(file) {
       if (!file) return;
       state.sourceMode = 'upload';
+      const gen = resetUploadState();
+      const stale = () => gen !== state.uploadGeneration;
       state.uploadedFile = file;
-      state.pythonRunId = null;
-      state.frames = [];
       state.isPlaying = false;
       $('simulator-controls').classList.add('hidden');
       $('stage-error-banner').classList.add('hidden');
@@ -4655,13 +4692,18 @@
       // loading it into memory at once. Never hash a partial prefix: this value goes into the manifest.
       if (file.size > 64 * 1024 * 1024) {
         $('meta-sha').textContent = 'hashing… 0%';
-        state.uploadedSha = await computeSha256OfFileStreaming(file, (done, tot) => {
-          $('meta-sha').textContent = `hashing… ${Math.round((done / Math.max(1, tot)) * 100)}%`;
+        const sha = await computeSha256OfFileStreaming(file, (done, tot) => {
+          if (!stale()) $('meta-sha').textContent = `hashing… ${Math.round((done / Math.max(1, tot)) * 100)}%`;
         });
+        if (stale()) return;
+        state.uploadedSha = sha;
       } else {
         const buf = await file.arrayBuffer();
+        if (stale()) return;
         state.uploadedBuffer = buf;
-        state.uploadedSha = await computeSha256Hex(buf);
+        const sha = await computeSha256Hex(buf);
+        if (stale()) return;
+        state.uploadedSha = sha;
       }
       $('meta-sha').textContent = state.uploadedSha.slice(0, 14) + '…';
       addLog(`Loaded upload: ${file.name} (${(file.size / (1024 * 1024)).toFixed(2)} MB, SHA256=${state.uploadedSha.slice(0, 12)}…)`);
@@ -4673,6 +4715,7 @@
       if (isImageFile && state.engineMode === 'browser') {
         try {
           const decoded = await decodeBlobToImageData(file, 960);
+          if (stale()) return;
           state.frames = [decoded.imageData];
           state.frameTimes = [0];
           state.fps = 1.0;
@@ -4698,6 +4741,7 @@
           renderStageFrame();
           showToast(`Loaded image ${file.name}`, 'success');
         } catch (err) {
+          if (stale()) return;
           addLog(`Image decode failed: ${err.message}`, 'ERROR');
           showToast(`Image decode failed: ${err.message}`, 'error');
         }
@@ -4706,6 +4750,7 @@
 
       if (isMjpegExt) {
         const buf = state.uploadedBuffer || await file.arrayBuffer();
+        if (stale()) return;
         state.uploadedBuffer = buf;
         const spans = indexMjpegSlicesInBrowser(buf);
         state.uploadedProbe = {
@@ -4730,7 +4775,9 @@
         // the backend reports exact values after upload.
         try {
           const meta = await probeHtml5VideoMetadata(file);
+          if (stale()) return;
           const fpsInfo = await describeFpsForFile(file, meta.detectedFps);
+          if (stale()) return;
           state.uploadedProbe = {
             isMjpeg: false,
             nativeW: meta.nativeW,
@@ -4743,8 +4790,10 @@
             mjpegSpans: null,
           };
         } catch (probeErr) {
+          if (stale()) return;
           addLog(`Browser could not probe ${file.name} (${probeErr.message}); Import Modal geometry is a placeholder until the Linux backend decodes it.`, 'WARN');
           const fb = await describeFpsForFile(file);
+          if (stale()) return;
           state.uploadedProbe = {
             isMjpeg: false,
             nativeW: 1280,
@@ -4764,7 +4813,9 @@
 
       try {
         const meta = await probeHtml5VideoMetadata(file);
+        if (stale()) return;
         const fpsInfo = await describeFpsForFile(file, meta.detectedFps);
+        if (stale()) return;
         state.uploadedProbe = {
           isMjpeg: false,
           nativeW: meta.nativeW,
@@ -4779,11 +4830,14 @@
         addLog(fpsReportLine(state.uploadedProbe), fpsInfo.fpsSource === 'container' ? 'SUCCESS' : 'INFO');
         openImportRangeModal(false);
       } catch (probeErr) {
+        if (stale()) return;
         const buf = state.uploadedBuffer || await file.arrayBuffer();
+        if (stale()) return;
         state.uploadedBuffer = buf;
         const spans = indexMjpegSlicesInBrowser(buf);
         if (spans.length > 0) {
           const fb = await describeFpsForFile(file);
+          if (stale()) return;
           state.uploadedProbe = {
             isMjpeg: true,
             nativeW: 0,
@@ -4819,7 +4873,20 @@
       }
     }
 
-    async function applyPythonAnalyzeResponse(data, labelName) {
+    async function applyPythonAnalyzeResponse(data, labelName, gen = state.uploadGeneration) {
+      // Decode the previews before touching state, so a superseded response writes nothing.
+      const previewFrames = [];
+      for (const dataUrl of data.analysis.preview_frames || []) {
+        const img = new Image();
+        await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = dataUrl; });
+        const c = document.createElement('canvas');
+        c.width = img.naturalWidth; c.height = img.naturalHeight;
+        const ctx = c.getContext('2d');
+        ctx.drawImage(img, 0, 0);
+        previewFrames.push(ctx.getImageData(0, 0, c.width, c.height));
+      }
+      if (gen !== state.uploadGeneration) return;
+
       state.pythonRunId = data.run_id;
       syncRemoteRunButtons();
       syncReimportButton();
@@ -4859,17 +4926,6 @@
         showToast(`Server disk quota deleted ${data.pruned_runs.length} old run(s); see log.`, 'warn');
       }
 
-      const previewFrames = [];
-      for (const dataUrl of data.analysis.preview_frames || []) {
-        const img = new Image();
-        await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = dataUrl; });
-        const c = document.createElement('canvas');
-        c.width = img.naturalWidth; c.height = img.naturalHeight;
-        const ctx = c.getContext('2d');
-        ctx.drawImage(img, 0, 0);
-        previewFrames.push(ctx.getImageData(0, 0, c.width, c.height));
-      }
-
       if (!previewFrames.length) throw new Error('Server returned no preview frames.');
       $('stage-error-banner').classList.add('hidden');
       state.frames = previewFrames;
@@ -4902,6 +4958,7 @@
     }
 
     async function uploadAndAnalyzeOnPythonBackend(file, importOpts = null) {
+      const gen = state.uploadGeneration;
       try {
         const apiUrl = getApiUrl();
         showToast(`Uploading ${file.name} to Linux Python API...`, 'info');
@@ -4933,14 +4990,17 @@
           headers: getApiHeaders(),
           body: fd,
         });
+        if (gen !== state.uploadGeneration) return false;
         if (!resp.ok) {
           const detail = await resp.text();
           throw new Error(`HTTP ${resp.status}: ${detail}`);
         }
         const data = await resp.json();
-        await applyPythonAnalyzeResponse(data, file.name);
-        return true;
+        if (gen !== state.uploadGeneration) return false;
+        await applyPythonAnalyzeResponse(data, file.name, gen);
+        return gen === state.uploadGeneration;
       } catch (err) {
+        if (gen !== state.uploadGeneration) return false;
         addLog(`Python backend analysis failed: ${err.message}`, 'ERROR');
         $('stage-error-text').textContent = `Linux Python API error: ${err.message}`;
         $('stage-error-banner').classList.remove('hidden');
@@ -4950,6 +5010,7 @@
     }
 
     async function reimportRangeOnPythonBackend(importOpts) {
+      const gen = state.uploadGeneration;
       const apiUrl = getApiUrl();
       showToast('Re-slicing range on Linux Python API (no re-upload)...', 'info');
       const nativeQuad = isQuadConvexAndValid(state.roiQuad)
@@ -4979,7 +5040,8 @@
       });
       if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
       const data = await resp.json();
-      await applyPythonAnalyzeResponse(data, state.uploadedFile ? state.uploadedFile.name : state.pythonRunId);
+      if (gen !== state.uploadGeneration) return;
+      await applyPythonAnalyzeResponse(data, state.uploadedFile ? state.uploadedFile.name : state.pythonRunId, gen);
     }
 
     async function reanalyzeCurrentRoi() {
@@ -5986,7 +6048,14 @@
       const count = state.artifacts.length;
       $('results-count-badge').textContent = String(count);
       $('compare-empty-state').classList.toggle('hidden', count > 0);
-      if (!count) return;
+      if (!count) {
+        $('compare-left-select').innerHTML = '';
+        $('compare-right-select').innerHTML = '';
+        $('artifacts-grid').replaceChildren();
+        $('results-playback-bar').classList.add('hidden');
+        compareCtx.clearRect(0, 0, compareCanvas.width, compareCanvas.height);
+        return;
+      }
 
       const leftSel = $('compare-left-select');
       const rightSel = $('compare-right-select');
@@ -6445,6 +6514,10 @@
     // Session Profile Export / Import
     // -------------------------------------------------------------------------
     function exportSessionProfile() {
+      if (!state.roiQuad) {
+        showToast('No source loaded: there is no ROI to export.', 'error');
+        return;
+      }
       const { branches, params, maskOutside } = collectSelectedBranchesAndParams();
       const profile = {
         profile_version: APP_VERSION,
@@ -6722,7 +6795,9 @@
         closeImportRangeModal();
       });
       $('btn-imp-confirm').addEventListener('click', async () => {
+        const gen = state.uploadGeneration;
         if (state.engineMode === 'python') await refreshServerRamForImport();
+        if (gen !== state.uploadGeneration) return;
         updateImportModalEstimates();
         const gate = state.importRamGate;
         if (gate && gate.level === 'refuse') {
@@ -6970,7 +7045,7 @@
       const onStageDown = (clientX, clientY) => {
         const [mx, my] = getCanvasCoords(stageCanvas, clientX, clientY);
         let best = -1, bestDist = 24;
-        state.roiQuad.forEach(([x, y], i) => {
+        (state.roiQuad || []).forEach(([x, y], i) => {
           const d = Math.hypot(mx - x, my - y);
           if (d < bestDist) { bestDist = d; best = i; }
         });
