@@ -4,19 +4,19 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## What this is
 
-MirrorLab Forensic Optical Workbench: a tool for examining two-way mirrors and reflections in video. It has two main parts, each a single large file, and there is no package manifest, test suite, linter config or git repo. Small side builds: the inlined CSS (`tailwind/rebuild.sh`) and the optional Vulkan helper (`gpu/build.sh`).
+MirrorLab Forensic Optical Workbench: a tool for examining two-way mirrors and reflections in video. It has two main parts, each a single large file, and there is no package manifest, test suite or linter config. Small side builds: the inlined CSS (`tailwind/rebuild.sh`) and the optional Vulkan helper (`gpu/build.sh`).
 
 - `index.html` (~7.1k lines): the whole frontend (inlined Tailwind build, vanilla JS in one IIFE). It also contains a complete **in-browser CV engine**.
-- `server092.py` (~5.6k lines): an optional FastAPI backend (`APP_VERSION = "0.9.2"`). In-app docs and the module docstring call it `mirrorlab_linux_forensic_backend.py`, and that file does not exist here.
+- `MirrorLab.py` (~5.7k lines): an optional FastAPI backend (`APP_VERSION = "0.9.3"`).
 
-Versioning convention: each release is a new copy of the file (`server091.py` → `server092.py`), not an in-place edit. `server091.py` is the previous release; it is not kept in this directory (and there is no `old/` directory here). Make edits in `server092.py` and `index.html` unless told otherwise, and keep `APP_VERSION` in the backend and frontend (`'0.9.2-browser'`, plus the `<title>`) in sync when bumping.
+Versioning convention: releases are tracked in git, and files are edited in place (up to 0.9.2 each release was a new `serverNNN.py` copy). Keep `APP_VERSION` in the backend and frontend (`'0.9.3-browser'`, plus the `<title>` and header badge) in sync when bumping.
 
 ## Running
 
 ```bash
 # CPU baseline
 uv run --with fastapi --with uvicorn --with python-multipart --with opencv-python-headless \
-  --with numpy --with scipy --with pillow --with pydantic python server092.py --host 127.0.0.1 --port 8000
+  --with numpy --with scipy --with pillow --with pydantic python MirrorLab.py --host 127.0.0.1 --port 8000
 # GPU extras (RAFT flow, Retinexformer): add --with torch --with torchvision --with einops --with huggingface-hub
 ```
 
@@ -24,7 +24,7 @@ uv run --with fastapi --with uvicorn --with python-multipart --with opencv-pytho
 
 CLI flags: `--runs-dir` (default `./runs`, relative to the CWD and not to the script), `--api-token`, `--max-concurrent-jobs`, `--max-runs-gb`, `--cors-origins`. Matching env vars: `MIRRORLAB_API_TOKEN`, `MIRRORLAB_MAX_RUNS_GB`, `MIRRORLAB_CORS_ORIGINS`. External model code is found through `MIRRORLAB_RETINEXFORMER_DIR` / `MIRRORLAB_WINDOWSEAT_DIR`, or through `Retinexformer/` and `windowseat-reflection-removal/` next to the script. ffmpeg/ffprobe are optional; the code falls back to OpenCV and a pure-Python MJPEG slicer.
 
-There are no tests in the repo. To check changes, run `python -m py_compile server092.py` and `node --check` on the page's script, start the server and use the UI, or curl `/api/health`.
+There are no tests in the repo. To check changes, run `python -m py_compile MirrorLab.py` and `node --check` on the page's script, start the server and use the UI, or curl `/api/health`.
 
 ## Architecture
 
@@ -38,7 +38,7 @@ There are no tests in the repo. To check changes, run `python -m py_compile serv
 
 **Security invariants to preserve:** `safe_run_dir` validates run IDs against `RUN_ID_RE`. Artifact paths are resolved and confined to the run root. The optional token is checked with `hmac.compare_digest`, from either the `X-MirrorLab-Token` or the `Authorization: Bearer` header. Uploads are capped at `MAX_UPLOAD_BYTES`. When a token is set, the frontend must fetch protected assets via `fetchProtectedAssetBlobUrl` and send `getApiHeaders()`.
 
-**Frontend:** the single global `state` object holds everything. Settings persist to localStorage under `mirrorlab_v092_settings` (rename the key when bumping versions). Browser-mode imports decode with HTML5 `<video>` seeking or an in-browser MJPEG slicer. The import-range modal's sampling (`selectFrameIndices`, `sampling_mode` `'step'` vs `'autofit'`) mirrors the backend's `_select_frame_indices`.
+**Frontend:** the single global `state` object holds everything. Settings persist to localStorage under `mirrorlab_v093_settings` (rename the key when bumping versions). Browser-mode imports decode with HTML5 `<video>` seeking or an in-browser MJPEG slicer. The import-range modal's sampling (`selectFrameIndices`, `sampling_mode` `'step'` vs `'autofit'`) mirrors the backend's `_select_frame_indices`.
 
 ## Gotchas
 
@@ -49,7 +49,7 @@ There are no tests in the repo. To check changes, run `python -m py_compile serv
 - RAM limits: browser mode budgets from `performance.memory`/`navigator.deviceMemory` (browsers cannot read free RAM) and refuses imports/runs that would not fit, with the reason and smaller-width/frame suggestions (`evaluateRamGate`, run gate in `runSelectedBranches`). The backend reads `/proc/meminfo` (`read_system_memory_gb`, exposed in `/api/health`) and `ram_gate` refuses `/api/analyze` with HTTP 413, or fails B1, above 80% of free RAM.
 - Jobs are in memory only. A server restart loses them, and the frontend reports a 404 on poll as "job not found".
 - Styling is a Tailwind v3 build inlined between the `TW-BEGIN`/`TW-END` comments in `index.html` (works offline; system font stacks, no webfonts). After adding or changing utility classes, run `sh tailwind/rebuild.sh` (needs npx); classes must appear as literal strings in the page to be included.
-- On some Android/aarch64 CPUs the pip OpenBLAS crashes with "Illegal instruction" on mixed-dtype matmul (B1). `server092.py` sets `OPENBLAS_CORETYPE=ARMV8` itself on ARM Linux before importing numpy/cv2 (unless already set); keep that block above those imports.
+- On some Android/aarch64 CPUs the pip OpenBLAS crashes with "Illegal instruction" on mixed-dtype matmul (B1). `MirrorLab.py` sets `OPENBLAS_CORETYPE=ARMV8` itself on ARM Linux before importing numpy/cv2 (unless already set); keep that block above those imports.
 - In Python mode the Import Modal calls `/api/health` itself (`refreshServerRamForImport`, on open and on Import) so the RAM check uses the server's current free memory; `pingPythonApi({auto:true})` skips the toast and auto-upload.
 - **Streaming pipeline (backend):** never collect whole clips into lists or float stacks. Use the existing pieces:
   - **Decoders:** pass a `sink` to the decoders and they push frames one at a time. `PrefetchSink` overlaps decoding with the consumer.

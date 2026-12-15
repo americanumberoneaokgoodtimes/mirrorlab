@@ -1,7 +1,37 @@
 # MirrorLab changelog
 
-All changes are in place in `server092.py` / `index.html` (version stays 0.9.2; `server091.py` is the
-previous release). Measurements were taken on the development phone (Snapdragon SM8850, Adreno 840,
+## 0.9.3
+
+The backend is renamed from `server092.py` to `MirrorLab.py`, and from this release versions are
+tracked in git instead of as a new file per release. The version string is updated in the backend
+and frontend. Saved browser settings start fresh (the storage key is now `mirrorlab_v093_settings`).
+0.9.3 contains everything in the sections below; their file names are the ones in use when they
+were written.
+
+### Performance (pixel output unchanged)
+Measured per operation on 1614x908 frames (best of five), on the development phone:
+
+| Operation | Before | After |
+|---|---|---|
+| B4 sliding median, Python (3 to 5 frames) | 94-154 ms | 2-4 ms |
+| B4 sliding median, browser (5 frames, 480x270) | 28 ms | 10 ms |
+| B8 Wiener deconvolution | 228 ms | 163 ms |
+| B1 RPCA lift, one batch | 110 ms | 61 ms |
+| B1 RPCA soft threshold | 6.7 ms | 2.2 ms |
+
+All raw frames handed to the H.264 encoder by a full 1080p run are identical before and after.
+
+### Quality
+- **Contact sheet** (both engines) shows every result in a 3-column grid. It used to stop after six,
+  which with all branches selected meant B1 only.
+- **Evidence bundle** is built under a temporary name and renamed into place, so overlapping
+  downloads cannot corrupt it. PNG and MP4 entries are stored without recompression.
+- `/api/reanalyze_roi` reports out-of-memory as 413 like the other endpoints.
+- Browser settings saved by 0.9.2 are carried over.
+- Added `README.md`.
+
+### Measurements in the sections below
+Measurements were taken on the development phone (Snapdragon SM8850, Adreno 840,
 ~4–6 GB free RAM, Termux/proot, `OPENBLAS_CORETYPE=ARMV8`).
 
 ## Release review fixes

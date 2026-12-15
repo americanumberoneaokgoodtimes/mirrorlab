@@ -1,8 +1,13 @@
 #!/usr/bin/env python3
 """
-mirrorlab_linux_forensic_backend.py — Single-File Linux Forensic Optical Analysis Backend (v0.9.2)
+MirrorLab.py — Single-File Linux Forensic Optical Analysis Backend (v0.9.3)
 ====================================================================================================
 Provides a local FastAPI backend for the MirrorLab Forensic Optical Workbench.
+
+Changes in v0.9.3 (details in CHANGELOG.md):
+  * Streaming pipeline: memory is bounded by frame size, not clip length.
+  * Release review fixes: evidence integrity, framerate provenance, engine parity,
+    upload cap and run-directory safety.
 
 Key Fixes & Optimizations in v0.9.2:
   - Raised preview frame budget ceiling from 600 to 2000 frames (eliminating the ~241-256 frame
@@ -72,10 +77,15 @@ from fastapi.responses import FileResponse, JSONResponse
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field, field_validator, model_validator
 
+try:  # SciPy's inverse FFT is much faster than NumPy's for the B8 spectra
+    from scipy.fft import irfft2 as _irfft2
+except ImportError:
+    _irfft2 = np.fft.irfft2
+
 # ==============================================================================
 # Global Configuration, Security State & Logging
 # ==============================================================================
-APP_VERSION = "0.9.2"
+APP_VERSION = "0.9.3"
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 MJPEG_EXTENSIONS = {".mjpg", ".mjpeg"}
 KNOWN_BRANCHES = {
@@ -1296,9 +1306,26 @@ ANDROID_VULKAN_LOADER = Path("/system/lib64/libvulkan.so")
 def _temporal_median(frames: list[np.ndarray]) -> np.ndarray:
     """Exact per-pixel median across uint8 frames (float32 result, same as np.median).
 
-    np.partition on the uint8 stack is ~2x faster than np.median on a float32 copy."""
+    Windows of 3, 4 or 5 frames (B4's sliding window) use a min/max selection network, which is
+    40-55x faster than partitioning and gives the same values. Other sizes use np.partition."""
+    n = len(frames)
+    if n == 3:
+        a, b, c = frames
+        return cv2.max(cv2.min(a, b), cv2.min(cv2.max(a, b), c)).astype(np.float32)
+    if n == 4:
+        a, b, c, d = frames
+        # The two middle values of four are max(of the minima) and min(of the maxima), in some order.
+        lo = cv2.max(cv2.min(a, b), cv2.min(c, d))
+        out = lo.astype(np.float32)
+        out += cv2.min(cv2.max(a, b), cv2.max(c, d))
+        out *= 0.5
+        return out
+    if n == 5:
+        a, b, c, d, e = frames
+        lo = cv2.max(cv2.min(a, b), cv2.min(c, d))
+        hi = cv2.min(cv2.max(a, b), cv2.max(c, d))
+        return cv2.max(cv2.min(lo, hi), cv2.min(cv2.max(lo, hi), e)).astype(np.float32)
     stack = np.stack(frames, axis=0)
-    n = stack.shape[0]
     mid = n // 2
     if n % 2:
         return np.partition(stack, mid, axis=0)[mid].astype(np.float32)
@@ -2983,9 +3010,7 @@ def rpca_ialm(
         else:
             L.fill(0.0)
 
-        temp_S = M_f32 - L + inv_mu * Y
-        thresh = np.float32(lmbda / mu)
-        S = np.sign(temp_S) * np.maximum(np.abs(temp_S) - thresh, 0.0)
+        S = _shrink(M_f32 - L + inv_mu * Y, lmbda / mu, inplace=True)
 
         Z = M_f32 - L - S
         Y = Y + np.float32(mu) * Z
@@ -3287,8 +3312,8 @@ def sketch_lift_rpca(
             if cancel_check is not None:
                 cancel_check()
             t1 = min(T, t0 + tb)
-            F = stab.slab(t0, t1).reshape(t1 - t0, P, 3).transpose(2, 0, 1).astype(np.float32, order="C")
-            yield t0, t1, F
+            # Raw uint8 slab: each channel task converts only its own plane, in parallel.
+            yield t0, t1, stab.slab(t0, t1).reshape(t1 - t0, P, 3)
 
     tm["sketch_ialm_s"] = round(time.monotonic() - t_s, 2)
     t_s = time.monotonic()
@@ -3296,7 +3321,7 @@ def sketch_lift_rpca(
     pool = numeric_pool()
     for t0, t1, F in batches():
         def lift_c(c: int, F: np.ndarray = F, t0: int = t0, t1: int = t1) -> None:
-            A[c] += F[c].T @ Q[c][t0:t1]
+            A[c] += F[:, :, c].astype(np.float32, order="C").T @ Q[c][t0:t1]
 
         list(pool.map(lift_c, range(3)))
 
@@ -3313,12 +3338,13 @@ def sketch_lift_rpca(
     for bi, (t0, t1, F) in enumerate(batches()):
         def refit_c(c: int, F: np.ndarray = F, t0: int = t0, t1: int = t1, bi: int = bi) -> None:
             Qb = Q[c][t0:t1]
-            S = _shrink(F[c] - Qb @ A[c].T, tau_full[c], inplace=True)
+            Fc = F[:, :, c].astype(np.float32, order="C")
+            S = _shrink(Fc - Qb @ A[c].T, tau_full[c], inplace=True)
             if bi % 4 == 0:  # the display scale only needs a 1-in-4 sample of the batches
                 hists[c] += np.bincount(
                     np.minimum((np.abs(S) * 4.0).astype(np.int32).ravel(), 2047), minlength=2048
                 )
-            np.subtract(F[c], S, out=S)
+            np.subtract(Fc, S, out=S)
             A2[c] += S.T @ Qb
 
         list(pool.map(refit_c, range(3)))
@@ -4317,21 +4343,27 @@ def _estimate_ghost_offset_2d(frame_bgr: np.ndarray) -> tuple[int, int]:
     return dx, dy
 
 
+@functools.lru_cache(maxsize=1)
+def _ghost_wiener_filter(ph: int, pw: int, dx: int, dy: int, alpha: float) -> np.ndarray:
+    """Wiener filter for one ghost model. It is the same for every frame of a clip."""
+    fy = np.fft.fftfreq(ph)[:, None]
+    fx = np.fft.rfftfreq(pw)[None, :]
+    H = 1.0 + alpha * np.exp(-2j * np.pi * (fx * dx + fy * dy))
+    W = np.conj(H) / (np.abs(H) ** 2 + 0.015)
+    W.flags.writeable = False  # shared between frame worker threads
+    return W
+
+
 def _deconvolve_ghost_wiener(frame_bgr: np.ndarray, dx: int, dy: int, alpha: float) -> np.ndarray:
     pad = max(24, abs(dx) * 2, abs(dy) * 2)
     padded = cv2.copyMakeBorder(frame_bgr, pad, pad, pad, pad, cv2.BORDER_REFLECT101).astype(np.float32)
     ph, pw = padded.shape[:2]
-    fy = np.fft.fftfreq(ph)[:, None]
-    fx = np.fft.rfftfreq(pw)[None, :]
-    H = 1.0 + alpha * np.exp(-2j * np.pi * (fx * dx + fy * dy))
-    reg = 0.015
-    W = np.conj(H) / (np.abs(H) ** 2 + reg)
+    W = _ghost_wiener_filter(ph, pw, dx, dy, alpha)
 
     out_pad = np.empty_like(padded)
     for c in range(3):
         spec = np.fft.rfft2(padded[:, :, c])
-        rec = np.fft.irfft2(spec * W, s=(ph, pw))
-        out_pad[:, :, c] = rec
+        out_pad[:, :, c] = _irfft2(spec * W, s=(ph, pw))
     cropped = out_pad[pad : ph - pad, pad : pw - pad]
     return np.clip(cropped, 0, 255).astype(np.uint8)
 
@@ -4465,10 +4497,12 @@ def run_b9_lens_glint(
     heat_bgr = cv2.applyColorMap(heat_u8, cv2.COLORMAP_INFERNO).astype(np.float32)
     alpha_map = np.where(norm_map > 0.35, 0.52 * norm_map, 0.12 * norm_map)[:, :, None]
 
+    keep_map, heat_part = 1.0 - alpha_map, heat_bgr * alpha_map  # identical for every frame
     with StreamedOutput(out_dir / "lens_glint_detector.mp4", fps, len(source_frames)) as out:
         def render(i: int) -> np.ndarray:
-            f = source_frames[i]
-            vis = np.clip(f.astype(np.float32) * (1.0 - alpha_map) + heat_bgr * alpha_map, 0, 255).astype(np.uint8)
+            vis = source_frames[i].astype(np.float32) * keep_map
+            vis += heat_part
+            vis = np.clip(vis, 0, 255, out=vis).astype(np.uint8)
             for idx, cand in enumerate(candidates):
                 color = (238, 211, 34) if idx == 0 else (36, 191, 251)
                 cx, cy, rad = cand["x"], cand["y"], cand["radius"] + 4
@@ -4583,24 +4617,23 @@ def build_contact_sheet(artifacts: list[dict[str, Any]], out_path: Path) -> dict
     if not panels:
         return None
 
-    imgs = [Image.open(p).convert("RGB") for _, p in panels[:6]]
-    target_h = max(220, min(im.height for im in imgs))
-    resized = [
-        im.resize((max(1, int(im.width * target_h / im.height)), target_h), Image.Resampling.LANCZOS)
-        for im in imgs
-    ]
-
-    banner_h = 36
-    total_w = sum(im.width for im in resized)
-    sheet = Image.new("RGB", (total_w, target_h + banner_h), (16, 20, 28))
+    # Every still goes on the sheet, in a 3-column grid. Panels keep their aspect ratio.
+    cell_w, cell_h, banner_h = 640, 420, 36
+    cols = min(3, len(panels))
+    rows = math.ceil(len(panels) / cols)
+    sheet = Image.new("RGB", (cols * cell_w, rows * (cell_h + banner_h)), (16, 20, 28))
     draw = ImageDraw.Draw(sheet)
     font = _load_font(13)
 
-    x_cursor = 0
-    for (title, _), im in zip(panels[:6], resized):
-        sheet.paste(im, (x_cursor, banner_h))
-        draw.text((x_cursor + 10, 10), title[:48], fill=(235, 240, 245), font=font)
-        x_cursor += im.width
+    for i, (title, path) in enumerate(panels):
+        x, y = (i % cols) * cell_w, (i // cols) * (cell_h + banner_h)
+        with Image.open(path) as src:  # one source image in memory at a time
+            im = src.convert("RGB")
+        scale = min(cell_w / im.width, cell_h / im.height)
+        size = (max(1, round(im.width * scale)), max(1, round(im.height * scale)))
+        im = im.resize(size, Image.Resampling.LANCZOS)
+        sheet.paste(im, (x + (cell_w - size[0]) // 2, y + banner_h + (cell_h - size[1]) // 2))
+        draw.text((x + 10, y + 10), title[:72], fill=(235, 240, 245), font=font)
 
     out_path.parent.mkdir(parents=True, exist_ok=True)
     sheet.save(out_path)
@@ -5464,6 +5497,8 @@ def api_reanalyze_roi(req: ReanalyzeRoiRequest) -> JSONResponse:
             source_fps=req.source_fps,
             source_fps_origin=req.source_fps_origin,
         )
+    except MemoryError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
     except Exception as exc:
         raise HTTPException(status_code=422, detail=f"ROI re-analysis failed: {exc}") from exc
 
@@ -5583,6 +5618,21 @@ def _build_evidence_bundle_zip(run_root: Path, run_id: str) -> Path:
     bundle_dir = run_root / "01_exports"
     bundle_dir.mkdir(parents=True, exist_ok=True)
     zip_path = bundle_dir / f"mirrorlab_evidence_{run_id}.zip"
+    # Built under a unique name and renamed into place, so a second request cannot truncate or
+    # interleave with a bundle that is still being written or downloaded.
+    tmp_path = bundle_dir / f".{zip_path.name}.{uuid.uuid4().hex[:8]}.part"
+    try:
+        _write_bundle(tmp_path, manifest_path, manifest, run_root, run_id)
+        os.replace(tmp_path, zip_path)
+    finally:
+        tmp_path.unlink(missing_ok=True)
+    return zip_path
+
+
+def _write_bundle(zip_path: Path, manifest_path: Path, manifest: dict[str, Any], run_root: Path,
+                  run_id: str) -> None:
+    def method(p: Path) -> int:  # PNG and MP4 are already compressed; deflating them only costs time
+        return zipfile.ZIP_STORED if p.suffix.lower() in {".png", ".mp4"} else zipfile.ZIP_DEFLATED
 
     checksum_lines: list[str] = []
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
@@ -5599,7 +5649,7 @@ def _build_evidence_bundle_zip(run_root: Path, run_id: str) -> Path:
                     if arc in seen_arcs:
                         arc = f"artifacts/{art.get('id', 'art')}_{Path(rel).name}"
                     seen_arcs.add(arc)
-                    zf.write(p, arcname=arc)
+                    zf.write(p, arcname=arc, compress_type=method(p))
                     checksum_lines.append(f"{sha256_file(p)}  {arc}")
             vurl = art.get("video_url", "")
             prefix = f"/api/runs/{run_id}/"
@@ -5611,12 +5661,10 @@ def _build_evidence_bundle_zip(run_root: Path, run_id: str) -> Path:
                     if varc in seen_arcs:
                         varc = f"videos/{art.get('id', 'vid')}_{Path(vrel).name}"
                     seen_arcs.add(varc)
-                    zf.write(vp, arcname=varc)
+                    zf.write(vp, arcname=varc, compress_type=method(vp))
                     checksum_lines.append(f"{sha256_file(vp)}  {varc}")
 
         zf.writestr("CHECKSUMS.sha256", "\n".join(checksum_lines) + "\n")
-
-    return zip_path
 
 
 @app.get("/api/runs")

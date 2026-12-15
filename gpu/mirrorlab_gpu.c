@@ -1,4 +1,4 @@
-// mirrorlab-gpu: Vulkan compute helper for server092.py (MirrorLab v0.9.2).
+// mirrorlab-gpu: Vulkan compute helper for MirrorLab.py (MirrorLab v0.9.3).
 //
 // Runs in native Termux (bionic) so Android's Vulkan loader and the Adreno driver can load:
 //   env -i LD_LIBRARY_PATH=/system/lib64 ./mirrorlab-gpu <dir-with-spv>

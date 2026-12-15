@@ -4,7 +4,7 @@
 //      reflect-101 borders, rounded (shared-memory tile)                 u  -> d
 //   2: separable Gaussian (radius pc.gr <= 6, sigma pc.sigma), rounded, then unsharp mask
 //      out = round((1+amt)*d - amt*blur)  (shared-memory tile)          d  -> out
-// Mirrors _b4_post_cpu in server092.py (float resize, cv2.bilateralFilter, cv2.GaussianBlur,
+// Mirrors _b4_post_cpu in MirrorLab.py (float resize, cv2.bilateralFilter, cv2.GaussianBlur,
 // cv2.addWeighted) and runB4MultiFrameSRVideoPy in index.html. Every buffer holds packed
 // 8-bit pixels (B,G,R,255) as one uint; intermediates are integer-valued so nothing is lost.
 #version 450

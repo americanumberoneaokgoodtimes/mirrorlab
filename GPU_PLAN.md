@@ -1,13 +1,13 @@
 # MirrorLab GPU / NPU implementation plan
 
 Status (2026-12-13): **planned, nothing implemented**. No GPU code exists in `index.html` or
-`server092.py`; the CUDA/torch path in `server092.py` (RAFT, Retinexformer) does not apply to this phone.
+`MirrorLab.py`; the CUDA/torch path in `MirrorLab.py` (RAFT, Retinexformer) does not apply to this phone.
 
 ## What the hardware allows (measured on this device)
 
 | Path | Works? | Notes |
 |---|---|---|
-| Vulkan from Kali proot (where `server092.py` runs) | No | Only llvmpipe (CPU). Adreno vendor driver is bionic-only; Mesa Turnip here has no `/dev/kgsl` backend. |
+| Vulkan from Kali proot (where `MirrorLab.py` runs) | No | Only llvmpipe (CPU). Adreno vendor driver is bionic-only; Mesa Turnip here has no `/dev/kgsl` backend. |
 | **Vulkan from native Termux** | **Yes** | Adreno **840** (not 820), Vulkan 1.4.295. Must load `/system/lib64/libvulkan.so` (`LD_LIBRARY_PATH=/system/lib64`); Termux's own loader only finds llvmpipe. Test kernel: 4M floats in 1.89 ms vs 44.9 ms llvmpipe. |
 | OpenCL | No | Blocked by Android linker namespace from Termux; unloadable from Kali. |
 | Hexagon HTP v81 NPU | Not yet | `/dev/fastrpc-*` permission-denied from Kali and Termux. Needs `adb shell` (wireless debugging pairing). QNN SDK 2.29 at `~/llama.cpp/qnn_2.29_sdk`; v81 skel libs under `~/ai-hub-apps/geniex_chat_android/.../hexagon-v81/`. |
@@ -36,7 +36,7 @@ env -i HOME=… PREFIX=/data/data/com.termux/files/usr LD_LIBRARY_PATH=/system/l
 
 - **Helper**: C (Termux `clang`), Vulkan compute, GLSL compiled to SPIR-V at build time with `glslc` (both already installed in Termux). Built on top of the tested `vkcompute.c` prototype in the scratchpad.
 - **Transport**: Unix socket for commands plus a shared-memory file in `/data/data/com.termux/files/usr/tmp` (visible to both userlands) for frame buffers, so megabytes of pixels are never copied through a pipe. Commands: `warp`, `gram`, `matmul`, `bilateral5`, `gauss`, `median_t`, `fft_wiener`, `ping`.
-- **Server side** (`server092.py`): a small `GpuBackend` class with `available()`, plus one function per kernel that mirrors the existing NumPy/OpenCV call. Each `run_bN_*` keeps its current CPU code as the fallback: `out = gpu.bilateral5(x) if gpu.ok else cv2.bilateralFilter(...)`.
+- **Server side** (`MirrorLab.py`): a small `GpuBackend` class with `available()`, plus one function per kernel that mirrors the existing NumPy/OpenCV call. Each `run_bN_*` keeps its current CPU code as the fallback: `out = gpu.bilateral5(x) if gpu.ok else cv2.bilateralFilter(...)`.
 - **Probing**: `probe_hardware()` reports `gpu_backend: "vulkan-termux" | "none"`, the device name, and the reason when unavailable (e.g. "Termux helper not built", "Vulkan loader found only llvmpipe"). The UI shows this next to the RAM line, following the user-level-reporting rule.
 - **Provenance**: each artifact's `metrics.method` gets ` [GPU: Adreno 840 Vulkan]` or ` [CPU]`; the manifest records the helper version and SPIR-V hashes.
 - **Correctness gate**: on startup the helper runs every kernel on a fixed test image and compares against the CPU reference. Any kernel exceeding 1/255 max error is disabled and logged, never silently used.
