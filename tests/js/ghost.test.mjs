@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadPage, loadWorker } from './harness.mjs';
-import { CASES, caseGray, checksum, toRgba, W, H } from './ghost_fixture.mjs';
+import { CASES, NO_GHOST, TRUE_OFFSET, caseGray, checksum, toRgba, W, H } from './ghost_fixture.mjs';
 
 // Identical fixtures to tests/test_ghost.py (same formula; the Python test compares the checksums).
 const worker = loadWorker();
@@ -15,9 +15,29 @@ const est = (name, mask = null) => {
 test('fixture checksums match the Python formula', () => {
   // values printed by tests/ghost_fixture.py (checksum of the 8 gray frames)
   const expected = {
-    plain: 9281548323, ghost_12_6: 9288196926, ghost_m12_6: 9263446700, ghost_18_0: 9294885634,
-    blur2_plain: 9290795171, blur3_plain: 9295494219, blur2_ghost_12_6: 9297970697,
-    blur3_ghost_12_6: 9302890432, double_10_5: 9281309476,
+    plain: 9281548323,
+    ghost_12_6: 9288196926,
+    ghost_m12_6: 9263446700,
+    ghost_18_0: 9294885634,
+    blur2_plain: 9290795171,
+    blur3_plain: 9295494219,
+    blur2_ghost_12_6: 9297970697,
+    blur3_ghost_12_6: 9302890432,
+    double_10_5: 9281309476,
+    edges_1: 10074822709,
+    edges_2: 10029792173,
+    edges_3: 9774965809,
+    edges_3_b1: 9775285278,
+    edges_2_b2: 10030683561,
+    edges_3_noise: 9775136329,
+    lattice_8: 8130707459,
+    lattice_12: 8130462669,
+    lattice_16: 8130757899,
+    window: 12772688442,
+    edges_ghost_12_6: 10070519280,
+    edges_ghost_m12_6: 10033846423,
+    mild_lattice_ghost_12_6: 7865594291,
+    lattice_16_ghost_12_6: 8130554954
   };
   for (const name of Object.keys(CASES)) assert.equal(checksum(caseGray(name)), expected[name], name);
 });
@@ -31,11 +51,11 @@ for (const [name, dx, dy] of [['ghost_12_6', 12, 6], ['ghost_m12_6', -12, 6], ['
   });
 }
 
-for (const name of ['plain', 'blur2_plain', 'blur3_plain']) {
+for (const name of NO_GHOST) {
   test(`${name} (no ghost) gives null with a reason`, () => {
     const { r, details } = est(name);
     assert.equal(r, null);
-    assert.ok(['no_peak', 'no_local_maximum', 'ambiguous_weak'].includes(details.reason), details.reason);
+    assert.ok(['no_peak', 'no_local_maximum', 'ambiguous_weak', 'competing_peaks', 'periodic_structure'].includes(details.reason), details.reason);
   });
 }
 
@@ -81,10 +101,14 @@ test('the ghost readout shows offset, confidence, ambiguity and the no-evidence 
   const page = loadPage('formatGhostReadout');
   const f = page.formatGhostReadout;
   assert.equal(f(null, '1.02'), 'Checking… · R/B 1.02');
-  assert.equal(f({ detected: false, reason: 'no_peak' }, '1.02'), 'No ghost evidence · R/B 1.02');
+  
   assert.match(f({ detected: false, reason: 'ambiguous_weak' }, '1.02'), /weak, direction unresolved/);
+  assert.match(f({ detected: false, reason: 'no_peak' }, '1.02'), /faint or soft ghost can go undetected/);
+  assert.match(f({ detected: false, reason: 'periodic_structure' }, '1.02'), /periodic or hard-edged structure/);
   assert.equal(f({ detected: true, dx: -12, dy: 6, confidence: 0.76, direction_ambiguous: false }, '1.02'), 'Ghost Δ-12,6px · conf 0.76 · R/B 1.02');
-  assert.equal(f({ detected: true, dx: 10, dy: 5, confidence: 0.8, direction_ambiguous: true }, '1.02'), 'Ghost ±(10,5)px, direction ambiguous · conf 0.80 · R/B 1.02');
+  const amb = f({ detected: true, dx: 24, dy: 0, confidence: null, direction_ambiguous: true }, '1.02');
+  assert.equal(amb, 'Possible ghost or periodic structure ±(24,0)px; not applied · R/B 1.02');
+  assert.ok(!/conf/.test(amb) && !/1\.00/.test(amb), 'no confidence is shown for an ambiguous result');
 });
 
 // ---- the browser B8 branch end to end (B1 first, as in the page) ----------------------------------
@@ -135,4 +159,33 @@ test('browser B8 ambiguous direction: no output, both candidates; a manual offse
   assert.deepEqual(amb.skips[0].candidates.map((c) => [c.dx, c.dy]).sort(), [[-10, -5], [10, 5]]);
   const man = await runB8('double_10_5', { b8_dx: 10, b8_dy: 5 });
   assert.deepEqual([man.b8.metrics.source, man.b8.metrics.auto_detected, man.b8.metrics.confidence], ['manual', false, null]);
+});
+
+test('edge, lattice and window scenes without a ghost: zero false detections', () => {
+  const hostile = NO_GHOST.filter((k) => /^(edges|lattice|window)/.test(k));
+  assert.ok(hostile.length >= 10);
+  const wrong = NO_GHOST.filter((k) => est(k).r !== null);
+  assert.deepEqual(wrong, []);
+});
+
+for (const name of ['edges_ghost_12_6', 'edges_ghost_m12_6', 'mild_lattice_ghost_12_6', 'lattice_16_ghost_12_6']) {
+  test(`a real ghost on a hostile scene (${name}) is null or exact, never another offset`, () => {
+    const { r, details } = est(name);
+    if (r === null) { assert.ok(details.reason); return; }
+    const [dx, dy] = TRUE_OFFSET[name];
+    assert.ok((r.dx === dx && r.dy === dy) || (r.direction_ambiguous && r.candidates.some((c) => c.dx === dx && c.dy === dy)));
+  });
+}
+
+test('an ambiguous result has no confidence; an applied one records its residual', () => {
+  assert.equal(est('double_10_5').r.confidence, null);
+  const ok = est('ghost_12_6').r;
+  assert.ok(Math.abs(ok.residual) <= 0.1 * ok.peak);
+});
+
+test('browser B8 on a lattice writes nothing and the log says a faint ghost can go undetected', async () => {
+  const { b8, skips, logs } = await runB8('lattice_8');
+  assert.equal(b8, undefined);
+  assert.deepEqual([skips[0].auto_detected, skips[0].source], [false, 'automatic']);
+  assert.ok(logs.some((l) => l.includes('faint or soft ghost can go undetected')));
 });

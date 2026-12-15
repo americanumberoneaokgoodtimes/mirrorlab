@@ -17,8 +17,7 @@ from conftest import run_job, write_video
 
 def est(M, name, **kw):
     details = {}
-    ghosts, blur = gf.CASES[name]
-    return M.estimate_ghost(gf.clip_bgr(ghosts, blur), details=details, **kw), details
+    return M.estimate_ghost(gf.case_bgr(name), details=details, **kw), details
 
 
 @pytest.mark.parametrize("name,offset", [("ghost_12_6", (12, 6)), ("ghost_m12_6", (-12, 6)), ("ghost_18_0", (18, 0))])
@@ -34,7 +33,9 @@ def test_textured_ghost_returns_the_exact_signed_offset(M, name, offset):
 def test_textured_and_blurred_scenes_without_a_ghost_give_none(M, name):
     r, details = est(M, name)
     assert r is None, r
-    assert details["reason"] in ("no_peak", "no_local_maximum", "ambiguous_weak")
+    assert details["reason"] in (
+        "no_peak", "no_local_maximum", "ambiguous_weak", "competing_peaks", "periodic_structure"
+    )
 
 
 @pytest.mark.parametrize("name", ["blur2_ghost_12_6", "blur3_ghost_12_6"])
@@ -54,12 +55,12 @@ def test_symmetric_double_ghost_is_direction_ambiguous(M):
 
 
 def test_single_frame_and_frame_list_are_both_accepted(M):
-    frames = gf.clip_bgr(*gf.CASES["ghost_m12_6"])
+    frames = gf.case_bgr("ghost_m12_6")
     one = M.estimate_ghost(frames[3])
     many = M.estimate_ghost(frames)
     assert (one["dx"], one["dy"]) == (many["dx"], many["dy"]) == (-12, 6)
     assert one["frames_used"] == 1 and many["frames_used"] == 8
-    gray = M.estimate_ghost(gf.clip_gray(*gf.CASES["ghost_m12_6"]))
+    gray = M.estimate_ghost(gf.case_clip("ghost_m12_6"))
     assert (gray["dx"], gray["dy"]) == (-12, 6)
 
 
@@ -72,7 +73,7 @@ def test_flat_and_tiny_frames_are_none_with_a_reason(M):
 
 
 def test_mask_restricts_the_analysed_region(M):
-    frames = gf.clip_bgr(*gf.CASES["ghost_12_6"])
+    frames = gf.case_bgr("ghost_12_6")
     mask = np.zeros(frames[0].shape[:2], bool)
     mask[20:220, 20:300] = True
     r = M.estimate_ghost(frames, mask=mask)
@@ -84,14 +85,65 @@ def test_mask_restricts_the_analysed_region(M):
     assert d["reason"] == "mask_too_small"
 
 
+# ---- hostile scenes: edges, lattices, windows (the Task 18 review) --------------------------------
+
+HOSTILE = [k for k in gf.NO_GHOST if k.startswith(("edges", "lattice", "window"))]
+
+
+@pytest.mark.parametrize("name", HOSTILE)
+def test_edge_lattice_and_window_scenes_without_a_ghost_give_none(M, name):
+    r, details = est(M, name)
+    assert r is None, (name, r)
+    assert details["reason"] in ("periodic_structure", "competing_peaks", "no_peak", "residual_not_removed", "sparsity_not_improved")
+
+
+def test_zero_false_detections_over_all_no_ghost_fixtures(M):
+    assert len(gf.NO_GHOST) == 13
+    assert [k for k in gf.NO_GHOST if est(M, k)[0] is not None] == []
+
+
+@pytest.mark.parametrize("name", ["edges_ghost_12_6", "edges_ghost_m12_6", "mild_lattice_ghost_12_6", "lattice_16_ghost_12_6"])
+def test_a_real_ghost_on_a_hostile_scene_is_none_or_exact_never_another_offset(M, name):
+    r, details = est(M, name)
+    if r is None:
+        assert details["reason"]
+    else:
+        assert (r["dx"], r["dy"]) == gf.TRUE_OFFSET[name] or r["direction_ambiguous"]
+        if r["direction_ambiguous"]:
+            assert gf.TRUE_OFFSET[name] in {(c["dx"], c["dy"]) for c in r["candidates"]}
+
+
+def test_ambiguous_result_carries_no_confidence_and_a_residual_is_recorded_for_applied_ones(M):
+    amb, _ = est(M, "double_10_5")
+    assert amb["direction_ambiguous"] is True and amb["confidence"] is None
+    ok, _ = est(M, "ghost_12_6")
+    assert abs(ok["residual"]) <= 0.1 * ok["peak"]
+
+
+def test_pre_analysis_reports_periodic_structure_as_no_ghost(M):
+    frames = gf.case_clip("lattice_8")
+    g = M.compute_ghosting_metrics(np.repeat(frames[0][:, :, None], 3, axis=2), frames)
+    assert g["detected"] is False and g["reason"] in ("periodic_structure", "competing_peaks")
+
+
+def test_b8_on_a_lattice_writes_nothing_and_the_reason_says_a_faint_ghost_can_be_missed(M, tmp_path):
+    items, skips, logs = run_b8(M, tmp_path, "lattice_8")
+    assert items == [] and skips[0]["auto_detected"] is False
+    assert "faint or soft ghost can go undetected" in logs[0]
+
+
+def test_engine_notes_say_the_pre_analysis_pixels_differ(M):
+    assert any("rectified ROI" in n and "masks it" in n for n in M.ENGINE_NOTES)
+
+
 # ---- pre-analysis ---------------------------------------------------------------------------------
 
 def test_pre_analysis_uses_the_same_estimator_in_2d(M):
-    frames = gf.clip_gray(*gf.CASES["ghost_m12_6"])
+    frames = gf.case_clip("ghost_m12_6")
     g = M.compute_ghosting_metrics(np.repeat(frames[0][:, :, None], 3, axis=2), frames)
     assert g["detected"] is True and (g["dx"], g["dy"]) == (-12, 6)
     assert g["direction_ambiguous"] is False and g["confidence"] > 0.5
-    plain = gf.clip_gray(*gf.CASES["blur2_plain"])
+    plain = gf.case_clip("blur2_plain")
     g = M.compute_ghosting_metrics(np.repeat(plain[0][:, :, None], 3, axis=2), plain)
     assert g["detected"] is False and g["dx"] is None and g["reason"]
 
@@ -99,10 +151,9 @@ def test_pre_analysis_uses_the_same_estimator_in_2d(M):
 # ---- B8 -------------------------------------------------------------------------------------------
 
 def run_b8(M, tmp_path, name, params=None):
-    ghosts, blur = gf.CASES[name]
     skips, logs = [], []
     items = M.run_b8_ghost_deconv(
-        gf.clip_bgr(ghosts, blur), tmp_path / "b8", params or {}, fps=10.0, skips=skips, log=logs.append
+        gf.case_bgr(name), tmp_path / "b8", params or {}, fps=10.0, skips=skips, log=logs.append
     )
     return items, skips, logs
 
@@ -187,18 +238,32 @@ def test_fixtures_are_identical_in_both_languages():
 def test_python_and_browser_engines_agree_on_offsets_and_deconvolution(M):
     js = node_dump()
     for name in gf.CASES:
-        py = M.estimate_ghost(gf.clip_bgr(*gf.CASES[name]))
+        py = M.estimate_ghost(gf.case_bgr(name))
         jr = js["estimates"][name]
         if py is None:
             assert jr is None, (name, jr)
+            assert js["details"][name].get("reason") is not None
             continue
         assert jr is not None, name
         assert (py["dx"], py["dy"], py["direction_ambiguous"]) == (jr["dx"], jr["dy"], jr["direction_ambiguous"]), name
         assert py["prominence"] == pytest.approx(jr["prominence"], abs=1e-3)
-        assert py["confidence"] == pytest.approx(jr["confidence"], abs=0.01)
+        if py["confidence"] is None:
+            assert jr["confidence"] is None
+        else:
+            assert py["confidence"] == pytest.approx(jr["confidence"], abs=0.01)
     # deconvolution of the same frame with the same offset: within 3/255
-    ghosts, blur = gf.CASES["ghost_m12_6"]
-    frame = gf.clip_bgr(ghosts, blur)[2]
+    frame = gf.case_bgr("ghost_m12_6")[2]
     out = M._deconvolve_ghost_wiener(frame, -12, 6, 0.22)
     jd = np.array(js["deconvolved"], dtype=np.int16).reshape(out.shape[:2])
     assert int(np.abs(out[:, :, 0].astype(np.int16) - jd).max()) <= 3
+
+
+def test_sign_test_arithmetic_is_identical_in_both_engines(M):
+    """The review's lattice case split the engines because the Wiener sign test padded differently
+    (power of two in the browser, unpadded in Python). The deconvolved planes now agree."""
+    js = node_dump()["sign_test"]
+    plane = gf.case_clip("lattice_16")[0].astype(np.float64)
+    for sgn, key in ((1, "positive"), (-1, "negative")):
+        dec = M._ghost_wiener_plane(plane, 0, sgn * 24, 0.3)
+        l1, l2 = M._gradient_sparsity(dec, None)
+        assert l1 / l2 ** 0.5 == pytest.approx(js[key], rel=1e-6), key

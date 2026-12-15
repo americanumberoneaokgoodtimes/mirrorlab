@@ -136,6 +136,7 @@ BRANCH_METHODS_PYTHON: dict[str, str] = {
 ENGINE_NOTES = [
     "B4 and B8 use the same method in the browser and Python engines (parity-tested within 3/255).",
     "B1, B2, B3 and B5 use different algorithms per engine; compare outputs only within one engine.",
+    "The pre-analysis ghost check is the same estimator in both engines but sees different pixels: the Python engine estimates on the rectified ROI (warped grayscale frames), the browser crops the ROI bounding box and masks it with the ROI quad, so its readout can differ. B8 uses the rectified frames in both. No evidence is not the same as no ghost: a faint or soft ghost can go undetected.",
 ]
 
 
@@ -4602,6 +4603,11 @@ GHOST_PROM_MIN = 0.10  # peak minus the median at the same radius, in units of t
 GHOST_Z_MIN = 8.0  # prominence over the robust spread (1.4826 MAD) of all ring prominences
 GHOST_SIGN_MARGIN = 0.005  # relative mean L1/L2 difference below which the direction is ambiguous
 GHOST_AMBIGUOUS_PROM_MIN = 0.25  # an ambiguous direction needs this much prominence, else it is not reported
+GHOST_DOMINANCE = 0.6  # the runner-up peak (> 3 px away) must stay below this fraction of the best prominence
+GHOST_HALF_MIN = 0.5  # the peak must reach this fraction of its full value in the even and the odd frames alone
+GHOST_RESIDUAL_MAX = 0.10  # after deconvolution the lag-d correlation must fall below this fraction of the peak
+GHOST_WORSE_MAX = 0.02  # the deconvolution may not make the gradient less sparse than the input by more than this
+GHOST_TIE = 1e-4  # per-frame sparsity differences below this (relative) are ties, not votes
 GHOST_OVERLAP_MIN = 0.25  # lags overlapping less than this fraction of the mask are not scored
 GHOST_MARGIN = 12  # px ignored at the crop border when measuring gradient sparsity
 
@@ -4632,13 +4638,16 @@ def _median_low(values: np.ndarray) -> float:
 
 
 def _ghost_wiener_plane(plane: np.ndarray, dx: int, dy: int, alpha: float) -> np.ndarray:
-    """Wiener deconvolution of one float plane (not clipped); the same model as _deconvolve_ghost_wiener."""
+    """Wiener deconvolution of one float plane (not clipped); the same model as _deconvolve_ghost_wiener.
+    Padded to a power of two with REFLECT101, exactly as the browser engine does, so both engines take
+    the same sign decision."""
+    h, w = plane.shape
     pad = max(24, abs(dx) * 2, abs(dy) * 2)
-    padded = np.pad(plane, pad, mode="reflect")
-    ph, pw = padded.shape
+    ph, pw = _next_pow2(h + 2 * pad), _next_pow2(w + 2 * pad)
+    padded = np.pad(plane, ((pad, ph - h - pad), (pad, pw - w - pad)), mode="reflect")
     W = _ghost_wiener_filter(ph, pw, dx, dy, alpha)
     out = _irfft2(np.fft.rfft2(padded) * W, s=(ph, pw))
-    return out[pad : ph - pad, pad : pw - pad]
+    return out[pad : pad + h, pad : pad + w]
 
 
 def _gradient_sparsity(plane: np.ndarray, weight: np.ndarray | None) -> tuple[float, float]:
@@ -4705,18 +4714,21 @@ def estimate_ghost(frames: Any, mask: np.ndarray | None = None, details: dict[st
     ring_hi = GHOST_RING[1]
     ph, pw = _next_pow2(ch + ring_hi + 1), _next_pow2(cw + ring_hi + 1)
     cnt = float(mk.sum()) if mk is not None else float(ch * cw)
-    power = np.zeros((ph, pw // 2 + 1))
-    for pl in planes:
-        q = np.pad(pl, 1, mode="reflect")
-        lap = q[:-2, 1:-1] + q[2:, 1:-1] + q[1:-1, :-2] + q[1:-1, 2:] - 4.0 * pl
-        if mk is not None:
-            lap = lap * mk
-            lap = (lap - lap.sum() / cnt) * mk
-        else:
-            lap = lap - lap.mean()
-        spec = np.fft.rfft2(lap, s=(ph, pw))
-        power += spec.real * spec.real + spec.imag * spec.imag
-    R = np.fft.irfft2(power, s=(ph, pw))
+
+    def power_of(group: list[np.ndarray]) -> np.ndarray:
+        acc = np.zeros((ph, pw // 2 + 1))
+        for pl in group:
+            q = np.pad(pl, 1, mode="reflect")
+            lap = q[:-2, 1:-1] + q[2:, 1:-1] + q[1:-1, :-2] + q[1:-1, 2:] - 4.0 * pl
+            if mk is not None:
+                lap = lap * mk
+                lap = (lap - lap.sum() / cnt) * mk
+            else:
+                lap = lap - lap.mean()
+            spec = np.fft.rfft2(lap, s=(ph, pw))
+            acc += spec.real * spec.real + spec.imag * spec.imag
+        return acc
+
     if mk is not None:
         mspec = np.fft.rfft2(mk, s=(ph, pw))
         Nn = np.fft.irfft2(mspec.real * mspec.real + mspec.imag * mspec.imag, s=(ph, pw))
@@ -4724,17 +4736,27 @@ def estimate_ghost(frames: Any, mask: np.ndarray | None = None, details: dict[st
         ay = np.abs(np.fft.fftfreq(ph, 1.0 / ph))[:, None]
         ax = np.abs(np.fft.fftfreq(pw, 1.0 / pw))[None, :]
         Nn = np.where((ay < ch) & (ax < cw), (ch - ay) * (cw - ax), 0.0)
-    r0, n0 = float(R[0, 0]), float(Nn[0, 0])
-    if not r0 > 1e-9 or not n0 > 0:
-        _ghost_note(details, "flat_frames")
-        return None
-
+    n0 = float(Nn[0, 0])
     L = ring_hi + 1
     lags = np.arange(-L, L + 1)
-    sub = R[np.ix_(lags % ph, lags % pw)]
     subn = Nn[np.ix_(lags % ph, lags % pw)]
     valid = subn >= GHOST_OVERLAP_MIN * n0
-    rho = np.where(valid, sub * n0 / (r0 * np.where(valid, subn, 1.0)), -np.inf)
+
+    def rho_of(power: np.ndarray) -> np.ndarray | None:
+        R = np.fft.irfft2(power, s=(ph, pw))
+        r0 = float(R[0, 0])
+        if not r0 > 1e-9 or not n0 > 0:
+            return None
+        sub = R[np.ix_(lags % ph, lags % pw)]
+        return np.where(valid, sub * n0 / (r0 * np.where(valid, subn, 1.0)), -np.inf)
+
+    # even and odd frames are accumulated apart so the peak can be checked in each half
+    power_a = power_of(planes[0::2] if m >= 4 else planes)
+    power_b = power_of(planes[1::2]) if m >= 4 else None
+    rho = rho_of(power_a + power_b if power_b is not None else power_a)
+    if rho is None:
+        _ghost_note(details, "flat_frames")
+        return None
 
     gy, gx = np.mgrid[-L : L + 1, -L : L + 1]
     d2 = gx * gx + gy * gy
@@ -4767,8 +4789,9 @@ def estimate_ghost(frames: Any, mask: np.ndarray | None = None, details: dict[st
     if not cand.any():
         _ghost_note(details, "no_local_maximum")
         return None
-    score = np.where(cand, prom, -np.inf)
-    by, bx = np.unravel_index(int(np.argmax(score)), score.shape)
+    cy_, cx_ = np.nonzero(cand)  # row-major scan order
+    order = sorted(range(len(cy_)), key=lambda i: (-float(prom[cy_[i], cx_[i]]), i))
+    by, bx = int(cy_[order[0]]), int(cx_[order[0]])
     best_prom = float(prom[by, bx])
     z = best_prom / max(sigma, 1e-9)
     if best_prom < GHOST_PROM_MIN or z < GHOST_Z_MIN:
@@ -4777,34 +4800,86 @@ def estimate_ghost(frames: Any, mask: np.ndarray | None = None, details: dict[st
     dx, dy = int(gx[by, bx]), int(gy[by, bx])
     peak = float(rho[by, bx])
 
+    # Evidence beyond the peak. A single ghost is THE dominant peak; hard-edged or periodic scenes have
+    # several comparable ones (rectangle widths, lattice harmonics), and a lattice repeats along a line.
+    rival = None
+    for i in order[1:]:
+        ry_, rx_ = int(cy_[i]), int(cx_[i])
+        if max(abs(rx_ - bx), abs(ry_ - by)) <= 3:
+            continue
+        pr = float(prom[ry_, rx_])
+        if pr < GHOST_DOMINANCE * best_prom:
+            break
+        collinear = abs((rx_ - L) * dy - (ry_ - L) * dx) <= 1.5 * math.hypot(dx, dy)
+        if rival is None or collinear:
+            rival = (int(gx[ry_, rx_]), int(gy[ry_, rx_]), pr, collinear)
+        if collinear:
+            break
+    if rival is not None:
+        reason = "periodic_structure" if rival[3] else "competing_peaks"
+        _ghost_note(details, reason, dx=dx, dy=dy, prominence=round(best_prom, 4), rival_dx=rival[0], rival_dy=rival[1], rival_prominence=round(rival[2], 4))
+        return None
+    if power_b is not None:
+        halves = []
+        for pw_ in (power_a, power_b):
+            rh = rho_of(pw_)
+            halves.append(float(rh[by, bx]) if rh is not None else 0.0)
+        if min(halves) < GHOST_HALF_MIN * peak:
+            _ghost_note(details, "inconsistent_frames", dx=dx, dy=dy, prominence=round(best_prom, 4), half_peaks=[round(v, 4) for v in halves])
+            return None
+
     # amplitude from peak = a / (1 + a^2), for the sign test only (B8 uses its own alpha)
     pk = min(max(peak, 0.02), 0.49)
     alpha_est = min(0.6, max(0.08, (1.0 - math.sqrt(1.0 - 4.0 * pk * pk)) / (2.0 * pk)))
     sign_idx = _sample_indices(m, min(m, GHOST_SIGN_FRAMES))
     per: list[list[float]] = [[], []]
+    decs: list[list[np.ndarray]] = [[], []]
     for k, sgn in enumerate((1, -1)):
         for i in sign_idx:
-            a, b2 = _gradient_sparsity(_ghost_wiener_plane(planes[i], sgn * dx, sgn * dy, alpha_est), mk)
+            dec = _ghost_wiener_plane(planes[i], sgn * dx, sgn * dy, alpha_est)
+            decs[k].append(dec)
+            a, b2 = _gradient_sparsity(dec, mk)
             per[k].append(a / max(math.sqrt(b2), 1e-12))
     r_pos, r_neg = float(np.mean(per[0])), float(np.mean(per[1]))
     gap = abs(r_pos - r_neg) / max(r_pos, r_neg)
-    votes_pos = sum(1 for a, b in zip(per[0], per[1]) if a < b)  # frames where +d is the sparser
-    unanimous = votes_pos in (0, len(sign_idx))
+    votes_pos = sum(1 for a, b in zip(per[0], per[1]) if a < b and (b - a) / b >= GHOST_TIE)
+    votes_neg = sum(1 for a, b in zip(per[0], per[1]) if b < a and (a - b) / a >= GHOST_TIE)
+    unanimous = votes_pos == 0 or votes_neg == 0
     ambiguous = bool(gap < GHOST_SIGN_MARGIN or not unanimous)
     if ambiguous and best_prom < GHOST_AMBIGUOUS_PROM_MIN:
         _ghost_note(details, "ambiguous_weak", dx=dx, dy=dy, prominence=round(best_prom, 4), z=round(z, 2), relative_gap=round(gap, 5))
         return None
-    if not ambiguous and r_neg < r_pos:
-        dx, dy = -dx, -dy
+    residual = None
+    if not ambiguous:
+        win = 1 if r_neg < r_pos else 0
+        if win == 1:
+            dx, dy = -dx, -dy
+        # residual test: deconvolving at the candidate must remove the lag-d correlation (a real ghost leaves ~0)
+        rr = rho_of(power_of(decs[win]))
+        residual = float(rr[L + dy, L + dx]) if rr is not None else peak
+        if abs(residual) > GHOST_RESIDUAL_MAX * peak:
+            _ghost_note(details, "residual_not_removed", dx=dx, dy=dy, prominence=round(best_prom, 4), peak=round(peak, 4), residual=round(residual, 4))
+            return None
+        # ... and must not make the gradient less sparse than the input (an intrinsic structure is not a ghost)
+        inp = []
+        for i in sign_idx:
+            a, b2 = _gradient_sparsity(planes[i], mk)
+            inp.append(a / max(math.sqrt(b2), 1e-12))
+        r_in, r_win = float(np.mean(inp)), min(r_pos, r_neg)
+        if r_win > r_in * (1.0 + GHOST_WORSE_MAX):
+            _ghost_note(details, "sparsity_not_improved", dx=dx, dy=dy, prominence=round(best_prom, 4), input_ratio=round(r_in, 5), result_ratio=round(r_win, 5))
+            return None
+    conf = None if ambiguous else round(z / (z + GHOST_Z_MIN), 4)
     return {
         "dx": dx,
         "dy": dy,
-        "confidence": round(z / (z + GHOST_Z_MIN), 4),
+        "confidence": conf,  # not given for an ambiguous result: it is not a verified ghost
         "direction_ambiguous": ambiguous,
         "alpha_est": round(alpha_est, 3),
         "prominence": round(best_prom, 4),
         "z": round(z, 2),
         "peak": round(peak, 4),
+        "residual": None if residual is None else round(residual, 4),
         "frames_used": m,
         "candidates": [{"dx": dx, "dy": dy}, {"dx": -dx, "dy": -dy}] if ambiguous else [{"dx": dx, "dy": dy}],
         "sparsity": {
@@ -4812,6 +4887,7 @@ def estimate_ghost(frames: Any, mask: np.ndarray | None = None, details: dict[st
             "negative": round(r_neg, 5),
             "relative_gap": round(gap, 5),
             "frames_preferring_positive": votes_pos,
+            "frames_preferring_negative": votes_neg,
             "frames_compared": len(sign_idx),
         },
     }
@@ -4852,9 +4928,15 @@ _GHOST_REASONS = {
     "no_peak": "no autocorrelation peak in the 4-24 px ring reached the evidence thresholds "
     f"(prominence >= {GHOST_PROM_MIN}, z >= {GHOST_Z_MIN:g})",
     "ambiguous_weak": "a weak peak was found but +d and -d deconvolve equally well, so neither a direction nor a ghost is supported",
-    "direction_ambiguous": "a ghost peak was found but +d and -d deconvolve equally well, so the direction is ambiguous "
-    "(no automatic output; give the offset manually)",
+    "direction_ambiguous": "possible ghost or periodic structure: a peak was found but +d and -d deconvolve equally well, "
+    "so the direction is ambiguous and nothing is applied (give the offset manually)",
+    "periodic_structure": "periodic structure: several comparable peaks repeat along one line (a lattice, tiles or a window grid), not a single ghost",
+    "competing_peaks": "several comparable autocorrelation peaks (periodic or hard-edged scene structure), not a single ghost",
+    "inconsistent_frames": "the peak is not present in both the even and the odd frames",
+    "residual_not_removed": "deconvolving at the candidate did not remove its correlation, so it is scene structure, not a ghost",
+    "sparsity_not_improved": "deconvolving at the candidate made the image less sparse, so it is scene structure, not a ghost",
 }
+_GHOST_CAVEAT = " A faint or soft ghost can go undetected: no evidence is not the same as no ghost."
 
 
 def run_b8_ghost_deconv(
@@ -4891,7 +4973,7 @@ def run_b8_ghost_deconv(
             reason, info = "direction_ambiguous", {"candidates": est["candidates"], "confidence": est["confidence"]}
         if reason is not None:
             text = _GHOST_REASONS.get(reason, reason)
-            msg = f"B8 produced no output: automatic ghost detection found no usable offset ({text})."
+            msg = f"B8 produced no output: automatic ghost detection found no usable offset ({text})." + _GHOST_CAVEAT
             if info.get("candidates"):
                 msg += " Candidates: " + ", ".join(f"({c['dx']},{c['dy']})" for c in info["candidates"]) + "."
             logger.info(msg)
