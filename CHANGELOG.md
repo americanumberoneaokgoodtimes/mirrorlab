@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Fix: without `crypto.subtle` (plain-HTTP origins) the page stored a 32-bit FNV value labelled `_non_crypto_fallback` as `sha256`; every page hash (source, artifacts, CHECKSUMS) is now a real SHA-256 from the one pure-JS implementation, and the manifest environment records `hash_impl`.
 - Tests: pytest fixtures for the backend and a Node harness for the page and CV worker (`tests/README.md`).
 - Fix: choosing a new source (upload, drop or demo clip) now clears the previous one's bytes, hash, framerate probe, frames, ROI, results, manifest and run id, and unfinished upload/import work for it is discarded, so two files can no longer be mixed.
 - Fix: a run's manifest and results are attributed to the source captured when it started; a run overtaken by a new source is discarded (browser and Python engines), loading a file or demo is disabled while it runs, previous results are replaced only after a run succeeds (a failed run no longer leaves a half-cleared Results tab), and the window export names its download after the run it was requested for.

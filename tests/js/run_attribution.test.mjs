@@ -69,7 +69,7 @@ function browserRun() {
     roiCropBox: () => ({ x: 0, y: 0, w: 4, h: 4 }),
     fmtBytes: (n) => `${n}B`,
     RAM_WARN_FRACTION: 0.7,
-    APP_VERSION: 'test',
+    APP_VERSION: 'test', SHA256_HASH_IMPL: 'test-impl',
     navigator: {},
     window: {},
     ImageData: class { constructor(data, w, h) { Object.assign(this, { data, width: w, height: h }); } },
