@@ -1077,13 +1077,26 @@ def _ffmpeg_has_libx264() -> bool:
     return _LIBX264
 
 
+MIN_WRITER_FPS = 0.1
+MAX_WRITER_FPS = 1000.0
+
+
 class H264Writer:
     """Streams BGR frames into a single libx264 encode (raw frames on ffmpeg's stdin, CRF 18);
     OpenCV's mp4v writer is used only when ffmpeg/libx264 is unavailable. Holds one frame."""
 
     def __init__(self, out_path: Path, fps: float = 15.0) -> None:
         self.out_path = out_path
-        self.fps = float(fps) if (math.isfinite(fps) and 1.0 <= fps <= 120.0) else 15.0
+        # Never substitute a rate: a wrong output rate silently changes the timing of the evidence.
+        try:
+            fps_f = float(fps)
+        except (TypeError, ValueError):
+            fps_f = float("nan")
+        if not (math.isfinite(fps_f) and MIN_WRITER_FPS <= fps_f <= MAX_WRITER_FPS):
+            raise ValueError(
+                f"H264Writer fps must be a finite number in [{MIN_WRITER_FPS}, {MAX_WRITER_FPS}], got {fps!r}"
+            )
+        self.fps = fps_f
         self.count = 0
         self._size: tuple[int, int] | None = None
         self._proc: subprocess.Popen[bytes] | None = None
