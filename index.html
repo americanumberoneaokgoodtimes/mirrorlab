@@ -3908,7 +3908,7 @@
     }
 
     // -------------------------------------------------------------------------
-    // Browser Media Decoding, Fast FPS Probe, RVFC Sequential Extractor & MJPEG Indexer
+    // Browser Media Decoding, Fast FPS Probe, Seek-based Frame Extractor & MJPEG Indexer
     // -------------------------------------------------------------------------
     function decodeBlobToImageData(blob, maxW = 560) {
       return new Promise((resolve, reject) => {
@@ -3930,31 +3930,6 @@
           reject(new Error('Image decode failed'));
         };
         img.src = url;
-      });
-    }
-
-    function seekVideoSafe(video, targetTime) {
-      return new Promise((resolve) => {
-        const maxDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime;
-        const clamped = Math.max(0, Math.min(maxDur, targetTime));
-        if (Math.abs(video.currentTime - clamped) < 0.005 && video.readyState >= 2) {
-          resolve();
-          return;
-        }
-        let settled = false;
-        const finish = () => {
-          if (settled) return;
-          settled = true;
-          video.removeEventListener('seeked', finish);
-          resolve();
-        };
-        video.addEventListener('seeked', finish, { once: true });
-        setTimeout(finish, 1200);
-        try {
-          video.currentTime = clamped;
-        } catch (_) {
-          finish();
-        }
       });
     }
 
@@ -4107,55 +4082,99 @@
       return spans;
     }
 
-    // Seeks to targetTime and resolves true only once the browser reports the seek finished with a
-    // frame ready. A timeout resolves false: the caller must count that frame as missing.
-    function seekVideoExact(video, targetTime, timeoutMs = 5000) {
+    // One real seek: resolves only on a `seeked` event (never by comparing currentTime, which a
+    // pending seek already reports as the target). Where requestVideoFrameCallback exists it then
+    // waits briefly for the presented frame and returns its mediaTime (null if none arrived).
+    function seekOnce(video, t, timeoutMs, presentWaitMs) {
       return new Promise((resolve) => {
-        const maxDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime;
-        const clamped = Math.max(0, Math.min(maxDur, targetTime));
-        if (Math.abs(video.currentTime - clamped) < 0.0005 && video.readyState >= 2) {
-          resolve(true);
-          return;
-        }
+        const hasRvfc = typeof video.requestVideoFrameCallback === 'function';
         let settled = false;
+        let presented = null;
         let timer = null;
+        let presentTimer = null;
         const finish = (ok) => {
           if (settled) return;
           settled = true;
           clearTimeout(timer);
+          clearTimeout(presentTimer);
           video.removeEventListener('seeked', onSeeked);
           video.removeEventListener('canplay', onReady);
-          resolve(ok);
+          video.removeEventListener('error', onError);
+          resolve({ ok, mediaTime: presented, rvfc: hasRvfc });
         };
-        const onReady = () => finish(true);
+        const onReady = () => {
+          if (settled) return;
+          if (!hasRvfc || presentWaitMs <= 0) { finish(true); return; }
+          video.requestVideoFrameCallback((_now, meta) => {
+            presented = meta && typeof meta.mediaTime === 'number' ? meta.mediaTime : null;
+            finish(true);
+          });
+          presentTimer = setTimeout(() => finish(true), presentWaitMs);
+        };
         const onSeeked = () => {
-          if (video.readyState >= 2) finish(true);
+          if (video.readyState >= 2) onReady();
           else video.addEventListener('canplay', onReady);
         };
+        const onError = () => finish(false);
         video.addEventListener('seeked', onSeeked);
+        video.addEventListener('error', onError);
         timer = setTimeout(() => finish(false), timeoutMs);
         try {
-          video.currentTime = clamped;
+          video.currentTime = t;
         } catch (_) {
           finish(false);
         }
       });
     }
 
+    // Seeks to targetTime. Resolves {ok, mediaTime, rvfc}; ok is true only once the browser reported
+    // the seek finished with a frame ready. The no-seek shortcut applies only when nothing is
+    // pending. `force` (used for the retry after a timeout) seeks away and back, because a seek
+    // that timed out leaves currentTime at the target while the old frame is still displayed.
+    async function seekVideoExact(video, targetTime, timeoutMs = 5000, opts = {}) {
+      const { force = false, presentWaitMs = 150 } = opts;
+      const maxDur = Number.isFinite(video.duration) && video.duration > 0 ? video.duration : targetTime;
+      const clamped = Math.max(0, Math.min(maxDur, targetTime));
+      if (!force && !video.seeking && video.readyState >= 2 && Math.abs(video.currentTime - clamped) < 0.0005) {
+        return { ok: true, mediaTime: null, rvfc: typeof video.requestVideoFrameCallback === 'function', shortcut: true };
+      }
+      if (force) {
+        const away = clamped > 0.2 ? clamped - 0.1 : Math.min(maxDur, clamped + 0.1);
+        if (Math.abs(away - clamped) >= 0.0005) {
+          const r = await seekOnce(video, away, timeoutMs, 0);
+          if (!r.ok) return r;
+        }
+      }
+      return seekOnce(video, clamped, timeoutMs, presentWaitMs);
+    }
+
     // What was planned against what was captured (arrays of frame indices). Pure. `causes` are
     // human-readable reasons for the shortfall; `forceIncomplete` marks a shortfall that cannot be
     // listed by index (for example frames past the MJPEG index cap).
     function summarizeImport(planned, captured, causes = [], opts = {}) {
+      const uniquePlanned = [...new Set(planned)];
+      if (!uniquePlanned.length) return { complete: false, missing: [], reason: 'empty plan' };
       const got = new Set(captured);
-      const missing = planned.filter((i) => !got.has(i));
+      const missing = uniquePlanned.filter((i) => !got.has(i));
       const complete = missing.length === 0 && !opts.forceIncomplete;
       let reason = '';
       if (!complete) {
-        reason = `${missing.length} of ${planned.length} planned frames were not captured`;
+        reason = `${missing.length} of ${uniquePlanned.length} planned frames were not captured`;
         if (causes.length) reason += `: ${causes.join('; ')}`;
         reason += '.';
       }
       return { complete, missing, reason };
+    }
+
+    // Frames the user's budget excluded are not lost: they were never planned. Reported apart.
+    function describeBudgetTruncation(indices, budget, kind) {
+      if (!indices.length) return null;
+      const first = indices[0];
+      const last = indices[indices.length - 1];
+      return {
+        count: indices.length, first_index: first, last_index: last, budget, kind,
+        note: `Frames ${first + 1}-${last + 1} of the selected range were not imported (${kind} ${budget}).`,
+      };
     }
 
     // The browser manifest / banner block; key names match the backend's media fields.
@@ -4171,9 +4190,10 @@
       };
     }
 
-    // Captures each planned frame by seeking to its time (never from real-time playback, which
-    // skips frames on a slow device). Planned frames that could not be captured are reported in
-    // `summary`; a stall ends the import with summary.complete false and never counts as success.
+    // Captures each planned frame by seeking to the centre of its frame interval (never from
+    // real-time playback, which skips frames on a slow device). Planned frames that could not be
+    // captured are reported in `summary`; a stall ends the import with summary.complete false and
+    // never counts as success. Frames excluded only by the budget are in `truncated`, not `missing`.
     async function decodeHtml5VideoFramesRange(fileOrBlob, opts = {}) {
       const {
         startSec = 0,
@@ -4228,24 +4248,28 @@
         else if (Number(gridFps) > 0) { gFps = Number(gridFps); gOrigin = gridFpsOrigin || 'caller'; }
         else { gFps = 24; gOrigin = 'assumed_default'; }
         const notes = [];
+        const identityReasons = [];
         if (gOrigin === 'assumed_default' || gOrigin === 'measured') {
-          notes.push(`Frame grid of ${gFps} fps was not read from the file (${gOrigin}); frames between grid points may not be sampled, so completeness is measured against this grid only.`);
+          identityReasons.push(`grid fps ${gFps} is not an exact container rate (${gOrigin}); a clip such as 29.97 fps on a 30 fps grid drifts by one frame within about 1000 frames`);
+        } else if (gOrigin === 'user_target_fps') {
+          identityReasons.push(`frames are resampled on the user's ${gFps} fps grid, not read as source frames`);
         }
 
         const step = Math.max(1, parseInt(frameStep, 10) || 1);
         const cap = importAll ? 5000 : Math.max(1, maxFrames);
+        const capKind = importAll ? '5000-frame cap' : 'frame budget';
         const gridCount = Math.max(1, Math.floor(spanSec * gFps + 1e-6) + 1);
         const mode = samplingMode === 'autofit' ? 'autofit' : 'step';
         let planned;
-        let attempt;
+        let truncated = null;
         if (mode === 'autofit') {
           // The user chose to spread the budget over the range; that is the plan, not a shortfall.
           planned = selectFrameIndices(gridCount, cap, step, 'autofit').indices;
-          attempt = planned;
           notes.push('Sampling mode autofit: frames spread over the range to fit the budget.');
         } else {
-          planned = selectFrameIndices(gridCount, 0, step, 'step').indices;
-          attempt = planned.slice(0, cap);
+          const all = selectFrameIndices(gridCount, 0, step, 'step').indices;
+          planned = all.slice(0, cap);
+          truncated = describeBudgetTruncation(all.slice(cap), cap, capKind);
         }
 
         const frames = [];
@@ -4253,19 +4277,46 @@
         const captured = [];
         const causes = [];
         let seekFailures = 0;
+        let mismatched = 0;
+        let unpresented = 0;
+        let duplicates = 0;
+        let sawRvfc = false;
+        let allPresented = true;
         let consecutive = 0;
         let stalledAt = -1;
-        for (let k = 0; k < attempt.length; k++) {
+        let prevData = null;
+        let prevMedia = null;
+        for (let k = 0; k < planned.length; k++) {
           if (isCancelled()) throw new Error('Import cancelled by user.');
-          const idx = attempt[k];
-          const t = Math.min(effEnd, effStart + idx / gFps);
-          let ok = await seekVideoExact(video, t, seekTimeoutMs);
-          if (!ok) ok = await seekVideoExact(video, t, seekTimeoutMs);
+          const idx = planned[k];
+          const expected = effStart + idx / gFps; // presentation time of this grid frame
+          // Seek to the middle of the frame interval so timescale rounding cannot land on frame n-1.
+          const t = Math.min(duration - 0.001, effStart + (idx + 0.5) / gFps);
+          let r = await seekVideoExact(video, t, seekTimeoutMs);
+          if (!r.ok) r = await seekVideoExact(video, t, seekTimeoutMs, { force: true });
+          let ok = r.ok;
+          if (r.rvfc) sawRvfc = true;
           if (ok) {
+            if (r.mediaTime !== null && Math.abs(r.mediaTime - expected) > 0.5 / gFps) {
+              mismatched++; // a different frame was presented than the one planned
+              consecutive = 0;
+              continue;
+            }
             try {
               ctx.drawImage(video, 0, 0, w, h);
-              frames.push(ctx.getImageData(0, 0, w, h));
-              frameTimes.push(Number(video.currentTime.toFixed(3)));
+              const img = ctx.getImageData(0, 0, w, h);
+              if (r.mediaTime === null) { unpresented++; allPresented = false; }
+              const dupMedia = r.mediaTime !== null && prevMedia !== null && Math.abs(r.mediaTime - prevMedia) < 1e-4;
+              let dupBytes = false;
+              if (prevData && img.data && prevData.length === img.data.length) {
+                dupBytes = true;
+                for (let q = 0; q < img.data.length; q++) { if (img.data[q] !== prevData[q]) { dupBytes = false; break; } }
+              }
+              if (dupMedia || dupBytes) duplicates++;
+              prevData = img.data || null;
+              prevMedia = r.mediaTime;
+              frames.push(img);
+              frameTimes.push(Number((r.mediaTime !== null ? r.mediaTime : video.currentTime).toFixed(3)));
               captured.push(idx);
               consecutive = 0;
             } catch (_) { ok = false; }
@@ -4275,19 +4326,29 @@
             consecutive++;
             if (consecutive >= Math.max(1, maxConsecutiveSeekFailures)) { stalledAt = k + 1; break; }
           }
-          if (onProgress && (k % 4 === 0 || k === attempt.length - 1)) onProgress(k + 1, attempt.length);
-        }
-        if (planned.length > attempt.length) {
-          causes.push(`${planned.length - attempt.length} frames beyond the ${importAll ? '5000-frame' : 'frame-budget'} cap of ${cap} were not imported`);
+          if (onProgress && (k % 4 === 0 || k === planned.length - 1)) onProgress(k + 1, planned.length);
         }
         if (seekFailures) causes.push(`${seekFailures} seeks did not complete or could not be drawn`);
+        if (mismatched) causes.push(`${mismatched} frames were rejected because the presented frame time differed from the planned frame by more than half a frame`);
+        if (duplicates) causes.push(`${duplicates} consecutive frames are identical to the previous capture (suspected duplicates)`);
         if (stalledAt >= 0) {
-          causes.push(`import stopped after ${consecutive} consecutive failed seeks; ${attempt.length - stalledAt} later frames were not attempted`);
+          causes.push(`import stopped after ${consecutive} consecutive failed seeks; ${planned.length - stalledAt} later frames were not attempted`);
+        }
+        if (!sawRvfc) identityReasons.push('requestVideoFrameCallback is unavailable, so presented frame times were not read');
+        else if (unpresented) identityReasons.push(`${unpresented} frames had no presented-frame time`);
+        if (duplicates) identityReasons.push(`${duplicates} suspected duplicate frames`);
+        const frameIdentityVerified = identityReasons.length === 0 && frames.length > 0;
+        if (!frameIdentityVerified) {
+          notes.push(`Frame identity not verified (captured frames were not confirmed equal to planned frames): ${identityReasons.join('; ') || 'no frames captured'}.`);
         }
         const summary = summarizeImport(planned, captured, causes);
         return {
           frames, frameTimes, duration, nativeW, nativeH, fps: gFps / step,
-          planned, captured, summary, notes, samplingMode: mode, gridFps: gFps, gridFpsOrigin: gOrigin,
+          planned, captured, summary, notes, truncated, samplingMode: mode,
+          gridFps: gFps, gridFpsOrigin: gOrigin,
+          timesPresented: frames.length > 0 && allPresented,
+          frameIdentityVerified, frameIdentityReason: identityReasons.join('; '),
+          suspectedDuplicates: duplicates,
         };
       } finally {
         URL.revokeObjectURL(url);
@@ -4320,6 +4381,7 @@
       for (let idx = sF; idx <= eF; idx += step) steppedPicks.push(idx);
       const cap = importAll ? 5000 : Math.max(1, maxFrames);
       const picks = steppedPicks.slice(0, cap);
+      const truncated = describeBudgetTruncation(steppedPicks.slice(cap), cap, importAll ? '5000-frame cap' : 'frame budget');
 
       const frames = [];
       const frameTimes = [];
@@ -4345,14 +4407,11 @@
         }
       }
       const causes = [];
-      if (steppedPicks.length > picks.length) {
-        causes.push(`${steppedPicks.length - picks.length} frames beyond the ${importAll ? '5000-frame' : 'frame-budget'} cap of ${cap} were not imported`);
-      }
       if (decodeFailures) causes.push(`${decodeFailures} JPEG frames failed to decode`);
       const indexTruncated = !!allSpans.truncated;
       if (indexTruncated) causes.push('the MJPEG index stopped at 50000 frames, so later frames in the file were not indexed');
-      const summary = summarizeImport(steppedPicks, captured, causes, { forceIncomplete: indexTruncated });
-      return { frames, frameTimes, totalFound, nativeW, nativeH, planned: steppedPicks, captured, summary, notes: [] };
+      const summary = summarizeImport(picks, captured, causes, { forceIncomplete: indexTruncated });
+      return { frames, frameTimes, totalFound, nativeW, nativeH, planned: picks, captured, summary, notes: [], truncated };
     }
 
     // ---------- RAM budget & gate (user-facing reasons) ----------
@@ -4595,7 +4654,7 @@
       const maxFrames = Math.max(1, Math.min(5000, parseInt($('imp-max-frames').value, 10) || 300));
       const frameStep = Math.max(1, Math.min(30, parseInt($('imp-step').value, 10) || 1));
       const rawFps = parseInt($('imp-fps').value, 10);
-      const targetFps = rawFps > 0 ? Math.min(60, rawFps) : 0; // 0 = native stream FPS via RVFC
+      const targetFps = rawFps > 0 ? Math.min(60, rawFps) : 0; // 0 = use the probed/container framerate as the frame grid
       const maxW = parseInt($('imp-max-width').value, 10) || 0;
       const startFrame = Math.max(1, parseInt($('imp-start-frame').value, 10) || 1);
       const endFrame = Math.max(startFrame, parseInt($('imp-end-frame').value, 10) || startFrame);
@@ -4610,6 +4669,7 @@
       state.sourceDecode = block;
       renderDecodeWarning(block);
       for (const n of block.decode_notes) addLog(n, 'WARN');
+      if (block.truncated_by_budget) addLog(block.truncated_by_budget.note, 'INFO');
       if (!block.decode_complete) {
         addLog(`${block.missing_count} of ${plannedCount} planned frames are missing. ${block.decode_warning}`, 'WARN');
         showToast(`Import incomplete: ${block.missing_count} of ${plannedCount} planned frames missing.`, 'warn');
@@ -4686,7 +4746,7 @@
           $('source-type-badge').textContent = 'USER MJPEG';
           $('meta-dims').textContent = `${res.nativeW}×${res.nativeH} [MJPEG] (${res.frames.length}/${res.totalFound}f)`;
           addLog(`Imported ${res.frames.length} MJPEG frames (range F${sF + 1}–F${eF + 1}, step=${importOpts.frameStep}).`, 'SUCCESS');
-          reportImportShortfall(res.summary, res.planned.length, res.notes, { index_basis: 'file_frame_index', sampling_mode: 'step' });
+          reportImportShortfall(res.summary, res.planned.length, res.notes, { index_basis: 'file_frame_index', sampling_mode: 'step', truncated_by_budget: res.truncated });
         } else {
           let sSec = 0, eSec = probe ? probe.duration : null;
           const refFps = importOpts.targetFps > 0 ? importOpts.targetFps : (probe?.detectedFps || 30);
@@ -4716,7 +4776,8 @@
             if (!res.frames.length) throw new Error(`No frames extracted from HTML5 video. ${res.summary.reason}`);
             state.frames = res.frames;
             state.totalDurationSec = res.duration;
-            state.fps = res.frames.length > 1
+            // Presented times may set the rate; requested times are the grid itself (circular).
+            state.fps = res.timesPresented && res.frames.length > 1
               ? Math.max(1, (res.frames.length - 1) / Math.max(0.05, (res.frameTimes[res.frameTimes.length - 1] - res.frameTimes[0]) || res.duration))
               : res.fps;
             state.frameTimes = res.frameTimes;
@@ -4729,6 +4790,8 @@
             reportImportShortfall(res.summary, res.planned.length, res.notes, {
               index_basis: 'range_grid_index', sampling_mode: res.samplingMode,
               grid_fps: res.gridFps, grid_fps_origin: res.gridFpsOrigin,
+              frame_identity_verified: res.frameIdentityVerified, frame_identity_reason: res.frameIdentityReason,
+              truncated_by_budget: res.truncated,
             });
           } catch (videoErr) {
             if (isCanc()) throw videoErr;
@@ -4769,7 +4832,7 @@
             $('source-type-badge').textContent = 'USER MJPEG';
             $('meta-dims').textContent = `${mjpegRes.nativeW}×${mjpegRes.nativeH} [MJPEG] (${mjpegRes.frames.length}/${mjpegRes.totalFound}f)`;
             addLog(`Recovered ${mjpegRes.frames.length} MJPEG frames from ${file.name} via browser marker scanner.`, 'SUCCESS');
-            reportImportShortfall(mjpegRes.summary, mjpegRes.planned.length, mjpegRes.notes, { index_basis: 'file_frame_index', sampling_mode: 'step' });
+            reportImportShortfall(mjpegRes.summary, mjpegRes.planned.length, mjpegRes.notes, { index_basis: 'file_frame_index', sampling_mode: 'step', truncated_by_budget: mjpegRes.truncated });
           }
         }
 

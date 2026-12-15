@@ -46,6 +46,7 @@ test('resetUploadState clears everything that belongs to the previous source', (
     uploadedSha: 'a'.repeat(64),
     uploadedProbe: { detectedFps: 25 },
     lastImportOpts: { scope: 'frame_range' },
+    sourceDecode: { decode_complete: false, missing_count: 3 },
     artifacts: [{ id: 'b1_rpca' }],
     manifest: { source_sha256: 'a'.repeat(64) },
     roiQuad: [[0, 0], [1, 0], [1, 1], [0, 1]],
@@ -58,7 +59,7 @@ test('resetUploadState clears everything that belongs to the previous source', (
 
   const s = ctx.state;
   for (const k of ['uploadedFile', 'uploadedBuffer', 'uploadedProbe', 'lastImportOpts',
-    'manifest', 'roiQuad', 'pythonRunId']) {
+    'manifest', 'roiQuad', 'pythonRunId', 'sourceDecode']) {
     assert.equal(s[k], null, k);
   }
   assert.equal(s.uploadedSha, '');
