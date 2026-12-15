@@ -74,3 +74,16 @@ def test_no_quota_means_no_refusal(M, client, tmp_path):
     _old_run(tmp_path)
     assert M.MAX_RUNS_GB is None
     assert _upload(client, write_video(M, tmp_path / "clip.avi", n=4, fps=15)).status_code == 200
+
+
+def test_size_walk_runs_outside_jobs_lock(M, client, tmp_path, monkeypatch):
+    _old_run(tmp_path)
+    real = M._dir_size_bytes
+
+    def checked(root):
+        assert not M.JOBS_LOCK.locked(), "size walk must not hold JOBS_LOCK"
+        return real(root)
+
+    monkeypatch.setattr(M, "_dir_size_bytes", checked)
+    assert client.delete(f"/api/runs/{OLD}").status_code == 200
+    assert (tmp_path / "runs" / "deletions.log").read_text().strip().endswith("\t4096")

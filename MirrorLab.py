@@ -1758,7 +1758,7 @@ def _log_deletion(run_id: str, reason: str, nbytes: int) -> None:
         with DELETIONS_LOG_LOCK, open(RUNS_DIR / "deletions.log", "a", encoding="utf-8") as fh:
             fh.write(line)
     except OSError as exc:
-        logger.warning("Could not write deletions.log: %s", exc)
+        logger.warning("Could not write deletions.log (%s); record: %s", exc, line.rstrip("\n"))
 
 
 def _remove_run_dir_if_idle(run_dir: Path, reason: str = "api_delete") -> bool:
@@ -1767,9 +1767,9 @@ def _remove_run_dir_if_idle(run_dir: Path, reason: str = "api_delete") -> bool:
     with JOBS_LOCK:
         if _run_active_locked(run_dir.name):
             return False
-        nbytes = _dir_size_bytes(run_dir)
         trash = run_dir.with_name(f".deleting-{run_dir.name}-{uuid.uuid4().hex[:6]}")
         run_dir.rename(trash)
+    nbytes = _dir_size_bytes(trash)  # outside JOBS_LOCK: a large walk must not stall the API
     _log_deletion(run_dir.name, reason, nbytes)
     shutil.rmtree(trash)
     return True
