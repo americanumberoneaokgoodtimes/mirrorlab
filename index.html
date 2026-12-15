@@ -4011,7 +4011,7 @@
           nativeH,
           duration,
           detectedFps,
-          totalFrames: Math.max(1, Math.round(duration * detectedFps) + 1),
+          totalFrames: Math.max(1, Math.round(duration * detectedFps)),
         };
       } finally {
         URL.revokeObjectURL(url);
@@ -4112,6 +4112,7 @@
           presentTimer = setTimeout(() => finish(true), presentWaitMs);
         };
         const onSeeked = () => {
+          if (video.seeking) return; // another seek started; wait for its own 'seeked'
           if (video.readyState >= 2) onReady();
           else video.addEventListener('canplay', onReady);
         };
@@ -4164,6 +4165,14 @@
         reason += '.';
       }
       return { complete, missing, reason };
+    }
+
+    // Frames on a fps grid over a span. A range ending inside the clip includes the frame that
+    // starts at its end; a range ending at the clip end does not, because no frame starts there
+    // (a 2 s clip at 10 fps has 20 frames, not 21).
+    function gridFrameCount(spanSec, fps, endsAtClipEnd) {
+      const n = spanSec * fps;
+      return Math.max(1, endsAtClipEnd ? Math.ceil(n - 1e-6) : Math.floor(n + 1e-6) + 1);
     }
 
     // Frames the user's budget excluded are not lost: they were never planned. Reported apart.
@@ -4258,7 +4267,7 @@
         const step = Math.max(1, parseInt(frameStep, 10) || 1);
         const cap = importAll ? 5000 : Math.max(1, maxFrames);
         const capKind = importAll ? '5000-frame cap' : 'frame budget';
-        const gridCount = Math.max(1, Math.floor(spanSec * gFps + 1e-6) + 1);
+        const gridCount = gridFrameCount(spanSec, gFps, effEnd >= duration - 1e-6);
         const mode = samplingMode === 'autofit' ? 'autofit' : 'step';
         let planned;
         let truncated = null;
@@ -4533,17 +4542,19 @@
           const spanCount = Math.ceil((eF - sF + 1) / step);
           estFrames = importAll ? Math.min(5000, spanCount) : Math.min(spanCount, maxFrames);
         } else {
-          let spanSec = probe.duration || 1.0;
+          const dur = probe.duration || 1.0;
+          let startS = 0, endS = dur;
           if (scope === 'frame_range') {
             const sF = Math.max(1, parseInt($('imp-start-frame').value, 10) || 1);
             const eF = Math.max(sF, parseInt($('imp-end-frame').value, 10) || sF);
-            spanSec = Math.max(0, (eF - sF) / fps);
+            startS = (sF - 1) / fps;
+            endS = Math.min(dur, (eF - 1) / fps);
           } else if (scope === 'time_range') {
-            const sSec = Math.max(0, parseFloat($('imp-start-sec').value) || 0);
-            const eSec = Math.max(sSec, Math.min(probe.duration || sSec, parseFloat($('imp-end-sec').value) || sSec));
-            spanSec = Math.max(0, eSec - sSec);
+            startS = Math.max(0, parseFloat($('imp-start-sec').value) || 0);
+            endS = Math.max(startS, Math.min(dur, parseFloat($('imp-end-sec').value) || startS));
           }
-          const spanCount = Math.max(1, Math.ceil((Math.round(spanSec * fps) + 1) / step));
+          const gridN = gridFrameCount(Math.max(0, endS - startS), fps, endS >= dur - 1e-6);
+          const spanCount = Math.max(1, Math.ceil(gridN / step));
           estFrames = importAll ? Math.min(5000, spanCount) : Math.min(spanCount, maxFrames);
         }
       }
@@ -4593,7 +4604,7 @@
       } else {
         const durStr = probe.duration > 0 ? `${probe.duration.toFixed(2)}s` : 'stream';
         const fpsVal = probe.detectedFps || 30;
-        const estTotalF = probe.totalFrames > 0 ? probe.totalFrames : Math.max(1, Math.round(probe.duration * fpsVal) + 1);
+        const estTotalF = probe.totalFrames > 0 ? probe.totalFrames : Math.max(1, Math.round(probe.duration * fpsVal));
         $('imp-file-meta').textContent = `${fname} · ${probe.nativeW}×${probe.nativeH} · ${durStr} (~${estTotalF}f @ ${fpsVal.toFixed(2)}fps)`;
         if (!isReimport) {
           $('imp-start-frame').value = '1';
@@ -4994,7 +5005,7 @@
             detectedFps: fpsInfo.fps,
             fpsSource: fpsInfo.fpsSource,
             fpsDetail: fpsInfo.fpsDetail,
-            totalFrames: Math.max(1, Math.round(meta.duration * fpsInfo.fps) + 1),
+            totalFrames: Math.max(1, Math.round(meta.duration * fpsInfo.fps)),
             mjpegSpans: null,
           };
         } catch (probeErr) {
@@ -5032,7 +5043,7 @@
           detectedFps: fpsInfo.fps,
           fpsSource: fpsInfo.fpsSource,
           fpsDetail: fpsInfo.fpsDetail,
-          totalFrames: Math.max(1, Math.round(meta.duration * fpsInfo.fps) + 1),
+          totalFrames: Math.max(1, Math.round(meta.duration * fpsInfo.fps)),
           mjpegSpans: null,
         };
         addLog(fpsReportLine(state.uploadedProbe), fpsInfo.fpsSource === 'container' ? 'SUCCESS' : 'INFO');

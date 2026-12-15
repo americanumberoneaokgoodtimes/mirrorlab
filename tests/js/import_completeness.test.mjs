@@ -35,7 +35,7 @@ test('summarizeImport: duplicate planned indices count once; an empty plan is no
 // seek never complete, leaving the previous frame on screen.
 function makePage({ fps = 10, duration = 2, stuck = () => false, rvfc = false, mediaOffset = () => 0, frameOf = (n) => n } = {}) {
   const ctx = loadPage('seekOnce', 'seekVideoExact', 'summarizeImport', 'describeBudgetTruncation',
-    'selectFrameIndices', 'decodeHtml5VideoFramesRange');
+    'gridFrameCount', 'selectFrameIndices', 'decodeHtml5VideoFramesRange');
   const seeks = [];
   const count = new Map();
   ctx.state = {};
@@ -335,4 +335,60 @@ test('a source change during the import aborts it and reports nothing under the 
   assert.deepEqual(rendered, []);
   assert.equal(ctx.state.frames.length, 0);
   assert.equal(ctx.toasts.length, 0);
+});
+
+// ---------- full-range imports ----------
+for (const rvfc of [true, false]) {
+  for (const end of [undefined, 2]) {
+    test(`decode: a full-range import of a 2 s / 10 fps clip plans 20 frames, no phantom frame (rvfc ${rvfc}, endSec ${end})`, async () => {
+      const { ctx } = makePage({ rvfc });
+      const o = { maxFrames: 100, gridFps: 10, gridFpsOrigin: 'container', startSec: 0 };
+      if (end !== undefined) o.endSec = end;
+      const r = await ctx.decodeHtml5VideoFramesRange({}, o);
+      assert.equal(r.planned.length, 20);
+      assert.deepEqual(plain(r.captured), range(20));
+      assert.deepEqual(shownFrames(r), range(20)); // the last real frame is not captured twice
+      assert.equal(r.summary.complete, true);
+      assert.equal(r.suspectedDuplicates, 0);
+    });
+  }
+}
+
+test('decode: a range ending mid-clip keeps its inclusive last index', async () => {
+  const { ctx } = makePage({ rvfc: true });
+  const r = await ctx.decodeHtml5VideoFramesRange({}, { maxFrames: 100, gridFps: 10, gridFpsOrigin: 'container', startSec: 0, endSec: 1.9 });
+  assert.deepEqual(plain(r.planned), range(20));
+  const r2 = await ctx.decodeHtml5VideoFramesRange({}, { ...O, endSec: 1 });
+  assert.deepEqual(plain(r2.planned), range(11));
+});
+
+test('seekOnce keeps waiting when another seek has started by the time seeked fires', async () => {
+  const { ctx } = makePage();
+  const L = {};
+  const v = { readyState: 4, seeking: true, duration: 2,
+    addEventListener(n, f) { (L[n] ||= []).push(f); }, removeEventListener(n, f) { L[n] = (L[n] || []).filter((x) => x !== f); },
+    set currentTime(_) { setTimeout(() => (L.seeked || []).slice().forEach((f) => f()), 0); } };
+  const r = await ctx.seekOnce(v, 0.5, 30, 0);
+  assert.equal(r.ok, false); // seeking stayed true, so the seek is not success
+});
+
+test('the Import Modal estimate agrees with the decoder plan', () => {
+  const ctx = loadPage('updateImportModalEstimates', 'gridFrameCount');
+  const els = {};
+  const el = (id) => (els[id] ??= { value: '', checked: false, textContent: '', classList: { toggle() {} }, style: {} });
+  const set = (v) => Object.entries(v).forEach(([k, val]) => { el(k).value = val; });
+  Object.assign(ctx, {
+    $: el, fmtBytes: String,
+    evaluateRamGate: () => ({ level: 'ok', need: 1, budget: { bytes: 1e12, detail: '' }, reason: '' }),
+    state: { engineMode: 'browser', uploadedProbe: { isMjpeg: false, duration: 2, detectedFps: 10, nativeW: 16, nativeH: 16, totalFrames: 20 } },
+  });
+  set({ 'imp-scope': 'all', 'imp-max-frames': '300', 'imp-step': '1', 'imp-fps': '', 'imp-max-width': '0' });
+  ctx.updateImportModalEstimates();
+  assert.match(els['imp-est-frames'].textContent, /Estimated import: 20 frames/);
+  set({ 'imp-scope': 'time_range', 'imp-start-sec': '0', 'imp-end-sec': '1' });
+  ctx.updateImportModalEstimates();
+  assert.match(els['imp-est-frames'].textContent, /11 frames/);
+  set({ 'imp-scope': 'frame_range', 'imp-start-frame': '1', 'imp-end-frame': '20' });
+  ctx.updateImportModalEstimates();
+  assert.match(els['imp-est-frames'].textContent, /20 frames/);
 });
