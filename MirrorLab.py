@@ -3679,6 +3679,7 @@ def run_b1_homography_rpca(
     keep_rpca_frames: bool = True,
     log: Callable[[str], None] | None = None,
     decode_report: dict[str, Any] | None = None,
+    geometry: dict[str, Any] | None = None,
 ) -> tuple[list[dict[str, Any]], Path, FrameStore, float, FrameStore]:
     """Returns (artifacts, keyframe_dir, rpca_frames, out_fps, stabilized_frames).
 
@@ -3755,6 +3756,8 @@ def run_b1_homography_rpca(
     if not summary["decode_complete"]:
         say(f"WARNING: {summary['decode_warning']}")
     stab = aligner.finish()
+    if geometry is not None:  # rectified -> source pixels (reference frame), for B9's source_xy
+        geometry["rect_to_source"] = np.linalg.inv(aligner.H_init)
     T_n = len(stab)
     timings = {"decode_align_encode_s": round(time.monotonic() - t_phase, 1)}
     t_phase = time.monotonic()
@@ -4692,19 +4695,36 @@ def run_b8_ghost_deconv(
 # ==============================================================================
 # Branch B9: Multi-Scale Lens Glint & Dark-Cavity Anomaly Detector
 # ==============================================================================
+B9_Z_MIN = 8.0  # robust z of the raw score against the clip's own score map
+B9_CONTRAST_MIN = 12.0  # luminance contrast in 8-bit levels (colour alone never qualifies)
+B9_REF_WIDTH = 440.0  # the radii below are defined at this rectified width
+B9_RADII = (6, 12, 20)
+B9_MIN_DIST = 28
+B9_MAX_CANDIDATES = 3
+
+
 def run_b9_lens_glint(
     source_frames: Any,
     out_dir: Path,
     params: dict[str, Any],
     fps: float = 15.0,
     cancel_check: Callable[[], None] | None = None,
+    rect_to_source: Any = None,
 ) -> list[dict[str, Any]]:
+    """Dark-cavity / glint detector on the rectified clip. `rect_to_source` is the 3x3 homography
+    from rectified pixels to source-frame pixels (the inverse of the B1 rectification); without
+    it `source_xy` is null. Scores are raw luminance contrast in levels, never normalised by the
+    clip maximum; a candidate needs a robust z >= B9_Z_MIN and contrast >= B9_CONTRAST_MIN."""
     out_dir.mkdir(parents=True, exist_ok=True)
     if not source_frames:
         return []
 
-    sensitivity = max(0.5, min(2.5, float(params.get("b9_sensitivity", 1.3))))
+    sensitivity = max(0.5, min(2.5, float(params.get("b9_sensitivity", 1.3))))  # heat-map gain only
     h, w = source_frames[0].shape[:2]
+    scale = w / B9_REF_WIDTH
+    radii = [max(2, int(round(r * scale))) for r in B9_RADII]
+    min_dist = max(4, int(round(B9_MIN_DIST * scale)))
+    margin = int(round(max(radii) * 1.85))
 
     acc = np.zeros((h, w, 3), dtype=np.float64)  # streaming mean: one frame in memory at a time
     for f in source_frames:
@@ -4716,63 +4736,83 @@ def run_b9_lens_glint(
     mean_lum = cv2.cvtColor(np.clip(mean_bgr, 0, 255).astype(np.uint8), cv2.COLOR_BGR2GRAY).astype(np.float32)
     mean_chroma = np.max(mean_bgr, axis=2) - np.min(mean_bgr, axis=2)
 
-    score_map = np.zeros((h, w), dtype=np.float32)
-    best_rad = np.full((h, w), 12, dtype=np.int32)
+    score_map = np.zeros((h, w), dtype=np.float32)  # raw map: luminance contrast + local chroma excess
+    contrast_map = np.zeros((h, w), dtype=np.float32)  # luminance-only part of the winning scale
+    best_rad = np.full((h, w), radii[1], dtype=np.int32)
+    valid = h > 2 * margin and w > 2 * margin
 
-    for r_in in (6, 12, 20):
+    for r_in in radii:
         if cancel_check is not None:
             cancel_check()
         k_in = 2 * r_in + 1
         r_out = int(round(r_in * 1.85))
         k_out = 2 * r_out + 1
-        avg_in = cv2.boxFilter(mean_lum, cv2.CV_32F, (k_in, k_in))
-        avg_out_full = cv2.boxFilter(mean_lum, cv2.CV_32F, (k_out, k_out))
         area_in = float(k_in * k_in)
         area_tot = float(k_out * k_out)
-        avg_ring = (avg_out_full * area_tot - avg_in * area_in) / max(1.0, area_tot - area_in)
+
+        def ring_mean(img: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+            a_in = cv2.boxFilter(img, cv2.CV_32F, (k_in, k_in))
+            a_out = cv2.boxFilter(img, cv2.CV_32F, (k_out, k_out))
+            return a_in, (a_out * area_tot - a_in * area_in) / max(1.0, area_tot - area_in)
+
+        avg_in, avg_ring = ring_mean(mean_lum)
+        chr_in, chr_ring = ring_mean(mean_chroma)
 
         l_l = np.roll(mean_lum, r_in, axis=1)
         l_r = np.roll(mean_lum, -r_in, axis=1)
         l_t = np.roll(mean_lum, r_in, axis=0)
         l_b = np.roll(mean_lum, -r_in, axis=0)
-        rim_stack = np.stack([l_l, l_r, l_t, l_b], axis=0)
-        rim_std = np.std(rim_stack, axis=0)
+        rim_std = np.std(np.stack([l_l, l_r, l_t, l_b], axis=0), axis=0)
         sym_w = 1.0 / (1.0 + rim_std / 28.0)
 
-        dark_cavity = np.maximum(0.0, avg_ring - avg_in)
-        glint_contrast = np.maximum(0.0, avg_in - avg_ring) * 0.7
-        chr_in = cv2.boxFilter(mean_chroma, cv2.CV_32F, (k_in, k_in))
-        sc = (dark_cavity * 1.25 + glint_contrast + chr_in * 0.35) * sym_w
-        margin = r_out
-        if h > 2 * margin and w > 2 * margin:
-            sc[:margin, :] = 0
-            sc[-margin:, :] = 0
-            sc[:, :margin] = 0
-            sc[:, -margin:] = 0
+        lum_term = (np.maximum(0.0, avg_ring - avg_in) * 1.25 + np.maximum(0.0, avg_in - avg_ring) * 0.7) * sym_w
+        chroma_term = np.maximum(0.0, chr_in - chr_ring) * 0.35 * sym_w
+        sc = lum_term + chroma_term
 
         better = sc > score_map
         score_map = np.where(better, sc, score_map)
+        contrast_map = np.where(better, lum_term, contrast_map)
         best_rad = np.where(better, r_in, best_rad)
 
-    max_sc = max(float(np.max(score_map)), 1e-4)
-    norm_map = np.clip(score_map / max_sc, 0.0, 1.0)
-    thresh = max(0.28, 0.82 - sensitivity * 0.22)
-
-    work = norm_map.copy()
     candidates: list[dict[str, Any]] = []
-    min_dist = 28
-    for _ in range(3):
-        py, px = np.unravel_index(np.argmax(work), work.shape)
-        val = float(work[py, px])
-        if val < thresh:
-            break
-        candidates.append(
-            {"x": int(px), "y": int(py), "radius": int(best_rad[py, px]), "score": round(val, 3)}
-        )
-        y0, y1 = max(0, py - min_dist), min(h, py + min_dist)
-        x0, x1 = max(0, px - min_dist), min(w, px + min_dist)
-        work[y0:y1, x0:x1] = 0.0
+    peak_raw = 0.0
+    peak_z = 0.0
+    median = mad_sigma = 0.0
+    if valid:
+        score_map[:margin, :] = 0
+        score_map[-margin:, :] = 0
+        score_map[:, :margin] = 0
+        score_map[:, -margin:] = 0
+        inner = score_map[margin:-margin, margin:-margin]
+        median = float(np.median(inner))
+        mad_sigma = max(1.4826 * float(np.median(np.abs(inner - median))), 1e-3)
+        peak_raw = float(np.max(inner))
+        peak_z = (peak_raw - median) / mad_sigma
+        work = score_map.copy()
+        for _ in range(B9_MAX_CANDIDATES):
+            py, px = np.unravel_index(np.argmax(work), work.shape)
+            raw = float(work[py, px])
+            z = (raw - median) / mad_sigma
+            contrast = float(contrast_map[py, px])
+            if z < B9_Z_MIN or contrast < B9_CONTRAST_MIN:
+                break
+            src_xy = None
+            if rect_to_source is not None:
+                v = np.asarray(rect_to_source, dtype=np.float64) @ np.array([float(px), float(py), 1.0])
+                if abs(v[2]) > 1e-12:
+                    src_xy = [round(float(v[0] / v[2]), 2), round(float(v[1] / v[2]), 2)]
+            candidates.append(
+                {
+                    "x": int(px), "y": int(py), "radius": int(best_rad[py, px]),
+                    "score": round(contrast, 2), "z": round(float(z), 2), "source_xy": src_xy,
+                }
+            )
+            y0, y1 = max(0, py - min_dist), min(h, py + min_dist)
+            x0, x1 = max(0, px - min_dist), min(w, px + min_dist)
+            work[y0:y1, x0:x1] = 0.0
 
+    # Heat map on a fixed scale (4x the contrast floor), not on the clip maximum.
+    norm_map = np.clip(score_map / (4.0 * B9_CONTRAST_MIN), 0.0, 1.0)
     heat_u8 = np.clip(norm_map * sensitivity * 0.72 * 255.0, 0, 255).astype(np.uint8)
     heat_bgr = cv2.applyColorMap(heat_u8, cv2.COLORMAP_INFERNO).astype(np.float32)
     alpha_map = np.where(norm_map > 0.35, 0.52 * norm_map, 0.12 * norm_map)[:, :, None]
@@ -4805,7 +4845,22 @@ def run_b9_lens_glint(
         "tier": "FORENSIC",
         "title": f"B9 · Lens Glint & Cavity Detector ({len(candidates)} hits)",
         "path": out_path,
-        "metrics": {"candidate_count": len(candidates), "peak_score": round(max_sc, 2), "candidates": candidates},
+        "metrics": {
+            "candidate_count": len(candidates),
+            "peak_score": round(peak_raw, 2),
+            "peak_z": round(float(peak_z), 2),
+            "candidates": candidates,
+            "thresholds": {
+                "z_min": B9_Z_MIN, "contrast_min": B9_CONTRAST_MIN,
+                "radii_scale": round(scale, 4), "radii": radii, "min_dist": min_dist,
+                "reference_width": int(B9_REF_WIDTH),
+            },
+            "score_median": round(median, 3),
+            "score_sigma": round(mad_sigma, 3),
+            "score_units": "luminance levels (raw, not normalised by the clip maximum); z = (raw - median) / (1.4826 MAD)",
+            "source_xy_mapping": "inverse B1 rectification homography" if rect_to_source is not None else "unavailable",
+            "sensitivity_affects": "heat-map gain only (detection thresholds are fixed)",
+        },
     }
     if vid_path is not None:
         item["video_path"] = vid_path
@@ -5139,6 +5194,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         log_step(f"Executing B1 Stabilization & RPCA {range_label} ({mask_label})...", 15)
         b1_dir = branches_root / "B1_homography_rpca"
         source_decode: dict[str, Any] = {}
+        b1_geometry: dict[str, Any] = {}
         with stage("B1 stabilization + RPCA") as st:
             artifacts, kf_dir, rpca_vid_frames, out_fps, stab_frames = run_b1_homography_rpca(
                 video_path,
@@ -5157,6 +5213,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 keep_rpca_frames=keep_rpca,
                 log=log_note,
                 decode_report=source_decode,
+                geometry=b1_geometry,
             )
         log_note(st.summary())
         stab_vid = b1_dir / "stabilized_mirror.mp4"
@@ -5292,6 +5349,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                         req.params,
                         fps=out_fps,
                         cancel_check=cancel_cb,
+                        rect_to_source=b1_geometry.get("rect_to_source"),
                     )
                 )
             log_note(st.summary())

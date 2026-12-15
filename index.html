@@ -3096,11 +3096,24 @@
         }
       }
 
-      function runLensGlintDetector(framesRgba, w, h, sensitivity) {
+      const B9_Z_MIN = 8;
+      const B9_CONTRAST_MIN = 12;
+      const B9_REF_WIDTH = 440;
+      const B9_RADII = [6, 12, 20];
+      const B9_MIN_DIST = 28;
+
+      // Raw luminance contrast (levels) with a robust z against the clip's own score map; nothing is
+      // normalised by the clip maximum, and colour alone never qualifies (needs >= B9_CONTRAST_MIN of
+      // luminance contrast). rectToSource: row-major 3x3 rectified -> source-frame homography or null.
+      function runLensGlintDetector(framesRgba, w, h, sensitivity, rectToSource) {
         const n = w * h;
         const meanLum = new Float32Array(n);
         const meanChroma = new Float32Array(n);
         const T_n = framesRgba.length;
+        const scale = w / B9_REF_WIDTH;
+        const radii = B9_RADII.map(r => Math.max(2, Math.round(r * scale)));
+        const minDist = Math.max(4, Math.round(B9_MIN_DIST * scale));
+        const margin = Math.round(Math.max.apply(null, radii) * 1.85);
 
         for (let t = 0; t < T_n; t++) {
           const d = framesRgba[t];
@@ -3119,18 +3132,19 @@
 
         const iiLum = buildIntegralImage(meanLum, w, h);
         const iiChr = buildIntegralImage(meanChroma, w, h);
-        const radii = [6, 12, 20];
         const scoreMap = new Float32Array(n);
-        const bestRad = new Uint8Array(n);
+        const contrastMap = new Float32Array(n);
+        const bestRad = new Uint16Array(n).fill(radii[1]);
+        const valid = h > 2 * margin && w > 2 * margin;
 
-        for (let rIdx = 0; rIdx < radii.length; rIdx++) {
+        for (let rIdx = 0; valid && rIdx < radii.length; rIdx++) {
           const rIn = radii[rIdx];
           const rOut = Math.round(rIn * 1.85);
           const areaIn = (2 * rIn + 1) * (2 * rIn + 1);
           const areaOut = (2 * rOut + 1) * (2 * rOut + 1) - areaIn;
 
-          for (let y = rOut; y < h - rOut; y++) {
-            for (let x = rOut; x < w - rOut; x++) {
+          for (let y = margin; y < h - margin; y++) {
+            for (let x = margin; x < w - margin; x++) {
               const sumIn = boxSumIntegral(iiLum, w, x - rIn, y - rIn, x + rIn, y + rIn);
               const sumTot = boxSumIntegral(iiLum, w, x - rOut, y - rOut, x + rOut, y + rOut);
               const avgIn = sumIn / areaIn;
@@ -3146,47 +3160,84 @@
               );
               const symWeight = 1.0 / (1.0 + rimStd / 28.0);
 
-              const darkCavity = Math.max(0, avgRing - avgIn);
-              const glintContrast = Math.max(0, avgIn - avgRing) * 0.7;
-              const chrIn = boxSumIntegral(iiChr, w, x - rIn, y - rIn, x + rIn, y + rIn) / areaIn;
-              const sc = (darkCavity * 1.25 + glintContrast + chrIn * 0.35) * symWeight;
+              const lumTerm = (Math.max(0, avgRing - avgIn) * 1.25 + Math.max(0, avgIn - avgRing) * 0.7) * symWeight;
+              const sumChrIn = boxSumIntegral(iiChr, w, x - rIn, y - rIn, x + rIn, y + rIn);
+              const sumChrTot = boxSumIntegral(iiChr, w, x - rOut, y - rOut, x + rOut, y + rOut);
+              const chrIn = sumChrIn / areaIn;
+              const chrRing = (sumChrTot - sumChrIn) / Math.max(1, areaOut);
+              const chromaTerm = Math.max(0, chrIn - chrRing) * 0.35 * symWeight;
+              const sc = lumTerm + chromaTerm;
 
               const p = y * w + x;
               if (sc > scoreMap[p]) {
                 scoreMap[p] = sc;
+                contrastMap[p] = lumTerm;
                 bestRad[p] = rIn;
               }
             }
           }
         }
 
-        let maxSc = 1e-4;
-        for (let p = 0; p < n; p++) if (scoreMap[p] > maxSc) maxSc = scoreMap[p];
-
         const candidates = [];
-        const minDist = 28;
-        const thresh = Math.max(0.28, 0.82 - sensitivity * 0.22);
-        const work = Float32Array.from(scoreMap);
-        for (let k = 0; k < 3; k++) {
-          let bestP = -1, bestVal = 0;
-          for (let p = 0; p < n; p++) {
-            if (work[p] > bestVal) { bestVal = work[p]; bestP = p; }
+        let peakRaw = 0, peakZ = 0, median = 0, madSigma = 0;
+        if (valid) {
+          const inner = new Float32Array((h - 2 * margin) * (w - 2 * margin));
+          let k = 0;
+          for (let y = margin; y < h - margin; y++) {
+            for (let x = margin; x < w - margin; x++) inner[k++] = scoreMap[y * w + x];
           }
-          const normVal = bestVal / maxSc;
-          if (bestP === -1 || normVal < thresh) break;
-          const cx = bestP % w, cy = Math.floor(bestP / w);
-          candidates.push({ x: cx, y: cy, radius: bestRad[bestP] || 12, score: Number(normVal.toFixed(3)) });
-          for (let yy = Math.max(0, cy - minDist); yy < Math.min(h, cy + minDist); yy++) {
-            for (let xx = Math.max(0, cx - minDist); xx < Math.min(w, cx + minDist); xx++) {
-              work[yy * w + xx] = 0;
+          const medianOf = (arr) => {
+            const s = Float32Array.from(arr).sort();
+            const m = s.length >> 1;
+            return (s.length & 1) ? s[m] : 0.5 * (s[m - 1] + s[m]);
+          };
+          median = medianOf(inner);
+          const dev = new Float32Array(inner.length);
+          for (let i = 0; i < inner.length; i++) dev[i] = Math.abs(inner[i] - median);
+          madSigma = Math.max(1.4826 * medianOf(dev), 1e-3);
+          for (let i = 0; i < inner.length; i++) if (inner[i] > peakRaw) peakRaw = inner[i];
+          peakZ = (peakRaw - median) / madSigma;
+
+          const work = Float32Array.from(scoreMap);
+          for (let c = 0; c < 3; c++) {
+            let bestP = -1, bestVal = 0;
+            for (let p = 0; p < n; p++) {
+              if (work[p] > bestVal) { bestVal = work[p]; bestP = p; }
+            }
+            if (bestP === -1) break;
+            const z = (bestVal - median) / madSigma;
+            const contrast = contrastMap[bestP];
+            if (z < B9_Z_MIN || contrast < B9_CONTRAST_MIN) break;
+            const cx = bestP % w, cy = Math.floor(bestP / w);
+            let srcXy = null;
+            if (rectToSource) {
+              const M = rectToSource;
+              const dw = M[6] * cx + M[7] * cy + M[8];
+              if (Math.abs(dw) > 1e-12) {
+                srcXy = [
+                  Number(((M[0] * cx + M[1] * cy + M[2]) / dw).toFixed(2)),
+                  Number(((M[3] * cx + M[4] * cy + M[5]) / dw).toFixed(2)),
+                ];
+              }
+            }
+            candidates.push({
+              x: cx, y: cy, radius: bestRad[bestP] || radii[1],
+              score: Number(contrast.toFixed(2)), z: Number(z.toFixed(2)), source_xy: srcXy,
+            });
+            for (let yy = Math.max(0, cy - minDist); yy < Math.min(h, cy + minDist); yy++) {
+              for (let xx = Math.max(0, cx - minDist); xx < Math.min(w, cx + minDist); xx++) {
+                work[yy * w + xx] = 0;
+              }
             }
           }
         }
 
+        // Heat map on a fixed scale (4x the contrast floor), not on the clip maximum.
+        const heatScale = 4 * B9_CONTRAST_MIN;
         const outFrames = framesRgba.map(src => {
           const out = new Uint8ClampedArray(n * 4);
           for (let p = 0; p < n; p++) {
-            const norm = Math.min(1, (scoreMap[p] / maxSc) * sensitivity * 0.72);
+            const norm = Math.min(1, Math.min(1, scoreMap[p] / heatScale) * sensitivity * 0.72);
             const heat = colormapInferno(norm);
             const i = p * 4;
             const alpha = norm > 0.35 ? 0.52 * norm : 0.12 * norm;
@@ -3202,7 +3253,14 @@
           return out;
         });
 
-        return { outFrames, candidates, peakScore: Number(maxSc.toFixed(2)) };
+        return {
+          outFrames, candidates, peakScore: Number(peakRaw.toFixed(2)), peakZ: Number(peakZ.toFixed(2)),
+          scoreMedian: Number(median.toFixed(3)), scoreSigma: Number(madSigma.toFixed(3)),
+          thresholds: {
+            z_min: B9_Z_MIN, contrast_min: B9_CONTRAST_MIN, radii_scale: Number(scale.toFixed(4)),
+            radii: radii, min_dist: minDist, reference_width: B9_REF_WIDTH,
+          },
+        };
       }
 
       function runTemporalMicroAmplifier(stack, w, h, gain, band) {
@@ -3258,6 +3316,7 @@
       self.onmessage = async (e) => {
         try {
           const { width, height, q, rectW, rectH, refInsetMask, branches, params, rangeLabel, prePicked } = e.data;
+          const cropOrigin = e.data.cropOrigin || [0, 0];
           const frames = e.data.frames;
           e.data.frames = null;
           postProgress('B1: Stabilizing & Rectifying Selected ROI Window...', 8);
@@ -3544,7 +3603,15 @@
           if (branches.includes('B9_LENS_GLINT')) {
             const sens = Number(params.b9_sensitivity || 1.3);
             postProgress('B9: Scanning Behind-Glass Lens Cavities & Glints...', 87);
-            const { outFrames, candidates, peakScore } = runLensGlintDetector(rpcaVideoFrames, rectW, rectH, sens);
+            // rectified -> source-frame pixels: the B1 rectification homography H (rectified -> ROI quad in
+            // the worker's frame) followed by the crop origin the page cut the frames at.
+            const rectToSource = [
+              H[0] + cropOrigin[0] * H[6], H[1] + cropOrigin[0] * H[7], H[2] + cropOrigin[0] * H[8],
+              H[3] + cropOrigin[1] * H[6], H[4] + cropOrigin[1] * H[7], H[5] + cropOrigin[1] * H[8],
+              H[6], H[7], H[8],
+            ];
+            const { outFrames, candidates, peakScore, peakZ, thresholds, scoreMedian, scoreSigma } =
+              runLensGlintDetector(rpcaVideoFrames, rectW, rectH, sens, rectToSource);
             b9VideoFrames = outFrames;
             outputs.push({
               id: 'b9_lens_glint',
@@ -3555,7 +3622,18 @@
               h: rectH,
               still: outFrames[Math.floor(outFrames.length / 2)],
               videoFrames: outFrames,
-              metrics: { candidate_count: candidates.length, peak_score: peakScore, candidates },
+              metrics: {
+                candidate_count: candidates.length,
+                peak_score: peakScore,
+                peak_z: peakZ,
+                candidates,
+                thresholds,
+                score_median: scoreMedian,
+                score_sigma: scoreSigma,
+                score_units: 'luminance levels (raw, not normalised by the clip maximum); z = (raw - median) / (1.4826 MAD)',
+                source_xy_mapping: 'rectification homography (rectified -> source frame pixels, reference frame)',
+                sensitivity_affects: 'heat-map gain only (detection thresholds are fixed)',
+              },
             });
             postLog('B9 complete: Flagged ' + candidates.length + ' circular optical anomaly candidate(s).', 'SUCCESS');
           }
@@ -5861,6 +5939,7 @@
           width: box.w,
           height: box.h,
           q: cropped ? q.map(p => [p[0] - box.x, p[1] - box.y]) : q,
+          cropOrigin: cropped ? [box.x, box.y] : [0, 0],
           rectW,
           rectH,
           refInsetMask: fullMask && cropped ? cropPlane(fullMask, state.width, box, 1) : fullMask,
