@@ -5764,11 +5764,27 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         rpca_lifted = b1_dir / "rpca_lowrank.png"  # the pure low-rank frame (name kept for B6 below)
         raw_ref = b1_dir / "raw_reference.png"
 
+        branch_errors: list[dict[str, str]] = []
+
+        def guarded(branch: str, default: Any, fn: Callable[..., Any], *args: Any, **kwargs: Any) -> Any:
+            """Run one optional branch. A failure is recorded (manifest `branch_errors`, job log) and the
+            job goes on, so the branches that did succeed are still hashed and sealed. Cancellation
+            and B1 (everything depends on it) stay fatal."""
+            try:
+                return fn(*args, **kwargs)
+            except JobCancelledError:
+                raise
+            except Exception as exc:
+                logger.exception("Job %s: %s failed", job_id, branch)
+                branch_errors.append({"branch": branch, "error": str(exc)})
+                log_note(f"ERROR: {branch} failed and was skipped: {exc}")
+                return default
+
         if "B2_OPTICAL_FLOW" in req.branches:
             log_step("Computing B2 Dense Optical Flow Video & Parallax Divergence...", 38)
             with stage("B2 optical flow") as st:
                 artifacts.extend(
-                    run_b2_optical_flow(
+                    guarded("B2_OPTICAL_FLOW", [], run_b2_optical_flow,
                         stab_frames,
                         branches_root / "B2_optical_flow",
                         hw,
@@ -5786,7 +5802,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         if "B3_RETINEXFORMER" in req.branches:
             log_step("Running B3 Retinex Low-Light Video Lift...", 55)
             with stage("B3 retinex") as st:
-                b3_res, ret_vid_frames = run_b3_retinex(
+                b3_res, ret_vid_frames = guarded("B3_RETINEXFORMER", ([], None), run_b3_retinex,
                     kf_dir,
                     branches_root / "B3_retinexformer",
                     hw,
@@ -5808,7 +5824,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             sr_input_frames = rpca_vid_frames if need_rpca else stab_frames
             keep_b4 = want_b6 and "B3_RETINEXFORMER" not in req.branches
             with stage("B4 multi-frame restoration") as st:
-                b4_res, sr_vid_frames = run_b4_multiframe_sr(
+                b4_res, sr_vid_frames = guarded("B4_MULTIFRAME_SR", ([], None), run_b4_multiframe_sr,
                     sr_input_frames,
                     branches_root / "B4_multiframe_sr",
                     req.params,
@@ -5825,7 +5841,6 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 cand_frames_for_b6 = sr_vid_frames
                 cand_label = "B4_SR"
 
-        branch_errors: list[dict[str, str]] = []
         branch_skips: list[dict[str, Any]] = []  # a branch that ran but wrote nothing, with why
         if "B5_WINDOWSEAT" in req.branches:
             log_step("Running B5 WindowSeat DiT Dereflection Video [EXPLORATORY]...", 78)
@@ -5860,7 +5875,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             log_step("Computing B7 Spectral Chroma & Decorrelation Stretch...", 81)
             with stage("B7 spectral chroma") as st:
                 artifacts.extend(
-                    run_b7_spectral_chroma(
+                    guarded("B7_SPECTRAL_CHROMA", [], run_b7_spectral_chroma,
                         stab_frames,
                         branches_root / "B7_spectral_chroma",
                         req.params,
@@ -5874,7 +5889,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             log_step("Computing B8 Glass Ghosting Wiener Deconvolution...", 83)
             with stage("B8 ghost deconvolution") as st:
                 artifacts.extend(
-                    run_b8_ghost_deconv(
+                    guarded("B8_GHOST_DECONV", [], run_b8_ghost_deconv,
                         stab_frames,
                         branches_root / "B8_ghost_deconv",
                         req.params,
@@ -5890,7 +5905,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             log_step("Running B9 Lens Glint & Dark-Cavity Anomaly Detector...", 85)
             with stage("B9 lens glint") as st:
                 artifacts.extend(
-                    run_b9_lens_glint(
+                    guarded("B9_LENS_GLINT", [], run_b9_lens_glint,
                         stab_frames,
                         branches_root / "B9_lens_glint",
                         req.params,
@@ -5905,7 +5920,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             log_step("Running B10 Eulerian Micro-Motion & Flicker Amplifier...", 86)
             with stage("B10 temporal amplification") as st:
                 artifacts.extend(
-                    run_b10_temporal_amp(
+                    guarded("B10_TEMPORAL_AMP", [], run_b10_temporal_amp,
                         stab_frames,
                         branches_root / "B10_temporal_amp",
                         req.params,
@@ -5915,7 +5930,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 )
             log_note(st.summary())
 
-        hallucination_ratio = 0.0
+        hallucination_ratio: float | None = None  # None = not computed (B6 not run or failed), never 0.0
         per_frame_ratios: list[float] = []
         if "B6_UNCERTAINTY_MAP" in req.branches:
             if cand_for_b6 is None and rpca_lifted.exists():
@@ -5933,7 +5948,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             if b6_cand is not None and b6_ref.exists():
                 log_step(f"Computing B6 Cross-Branch Coherence Map & Video ({cand_label})...", 88)
                 with stage("B6 coherence") as st:
-                    b6_res, hallucination_ratio, per_frame_ratios = run_b6_uncertainty(
+                    b6_res, hallucination_ratio, per_frame_ratios = guarded("B6_UNCERTAINTY_MAP", ([], None, []), run_b6_uncertainty,
                         b6_ref,
                         b6_cand,
                         cand_label,
@@ -5949,7 +5964,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         if "OUT_CONTACT_SHEET" in req.branches:
             log_step("Rendering Annotated Forensic Contact Sheet...", 93)
             with stage("contact sheet") as st:
-                sheet_art = build_contact_sheet(artifacts, comp_dir / "forensic_contact_sheet.png")
+                sheet_art = guarded("OUT_CONTACT_SHEET", None, build_contact_sheet, artifacts, comp_dir / "forensic_contact_sheet.png")
             log_note(st.summary())
             if sheet_art:
                 artifacts.append(sheet_art)
@@ -5977,7 +5992,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             if right_vid.exists():
                 log_step("Encoding Synchronized Comparison Video...", 97)
                 with stage("comparison video") as st:
-                    vid_art = build_comparison_video(
+                    vid_art = guarded("OUT_COMPOSITE_VID", None, build_comparison_video,
                         stab_vid, right_vid, comp_dir / "synchronized_comparison.mp4", fps=out_fps
                     )
                 log_note(st.summary())
@@ -6863,6 +6878,23 @@ def api_serve_artifact(run_id: str, file_path: str) -> FileResponse:
     return FileResponse(target, headers={"Cache-Control": "no-store"})
 
 
+def check_bind_security(host: str, token: str | None, insecure_no_token: bool) -> str | None:
+    """Refuse to serve uploaded evidence to the network without a token. Returns a warning to log when
+    the operator explicitly accepted the risk, None when the bind is safe; raises SystemExit otherwise."""
+    if host in LOOPBACK_HOSTS or token:
+        return None
+    if insecure_no_token:
+        return (
+            f"Binding to non-loopback host '{host}' with NO API token (--insecure-no-token): anyone who can "
+            "reach this port can read, upload and delete evidence."
+        )
+    raise SystemExit(
+        f"Refusing to bind to non-loopback host '{host}' without an API token: every run's source media, "
+        "manifests and the delete route would be open to the network. Pass --api-token (or set "
+        "MIRRORLAB_API_TOKEN), bind to 127.0.0.1, or pass --insecure-no-token to accept the risk."
+    )
+
+
 def main() -> None:
     global RUNS_DIR, JOB_SEMAPHORE, API_TOKEN, MAX_RUNS_GB, QUOTA_ACTION
     parser = argparse.ArgumentParser(description="MirrorLab Single-File Linux Forensic Backend")
@@ -6883,6 +6915,11 @@ def main() -> None:
         "--api-token",
         default=None,
         help="Optional shared-secret token required in X-MirrorLab-Token header for /api/* routes",
+    )
+    parser.add_argument(
+        "--insecure-no-token",
+        action="store_true",
+        help="Allow a non-loopback --host without --api-token (anyone on the network can read and delete evidence)",
     )
     parser.add_argument(
         "--max-concurrent-jobs",
@@ -6931,11 +6968,9 @@ def main() -> None:
         restrict_host=args.host in LOOPBACK_HOSTS,
     )
 
-    if args.host not in LOOPBACK_HOSTS and not API_TOKEN:
-        logger.warning(
-            "Binding to non-loopback host '%s' without --api-token. Consider setting --api-token!",
-            args.host,
-        )
+    bind_warning = check_bind_security(args.host, API_TOKEN, args.insecure_no_token)
+    if bind_warning:
+        logger.warning("%s", bind_warning)
 
     if GPU_MODE != "off":
         # Start the Vulkan helper and its self-test in the background so the first request is fast.

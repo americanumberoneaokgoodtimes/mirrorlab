@@ -9,6 +9,9 @@ uv run --with pytest --with httpx --with fastapi --with uvicorn --with python-mu
 node --test tests/js/
 ```
 
+On Android/Termux `uv run` cannot build Pillow (no `aarch64-linux-android-clang`). Use an interpreter that
+already has the dependencies, for example `OPENBLAS_CORETYPE=ARMV8 /usr/bin/python -m pytest tests -q`.
+
 ## Python (`conftest.py`)
 
 - `M`: the imported `MirrorLab` module (imported from a scratch directory, so `./runs` is not the repo's).

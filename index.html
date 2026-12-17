@@ -2270,7 +2270,7 @@
       }
 
       // Per-channel RPCA over the aligned stack. lowRankStack[t] is the pure low-rank frame L_t (no
-      // mixing, no stretch); sparseStack[t] is |S_t|. `darkest` (the mean of the darkest 45% of L per
+      // mixing, no stretch); sparseStack[t] is |S_t|. darkest (the mean of the darkest 45% of L per
       // pixel) exists only when wantDisplay: it is a rendering aid for b1_display, nothing else.
       function runB1Rpca(warpedStack, pixCount, T_n, lmbdaScale, maxIter, wantDisplay) {
         const lowRankStack = Array.from({ length: T_n }, () => new Float32Array(pixCount * 3));
@@ -4257,7 +4257,7 @@
             postLog('B10 complete: Eulerian temporal amplification (' + ampBand + ', gain=' + ampGain + 'x, energy=' + meanEnergy + ').', 'SUCCESS');
           }
 
-          let unverifiedFraction = 0;
+          let unverifiedFraction = null; // null = not computed (B6 not run); never a false 0
           const perFrameRatios = [];
           if (branches.includes('B6_UNCERTAINTY_MAP')) {
             const b6Low = b1BranchInput('B6_UNCERTAINTY_MAP', rawVideoFrames, rpcaVideoFrames);
@@ -7106,7 +7106,7 @@
         }
         if (m.candidate_count !== undefined) facts.push(`${m.candidate_count} candidate(s)`);
         if (m.texture_rejected_count) facts.push(`${m.texture_rejected_count} suppressed by texture/z gate`);
-        if (m.unverified_edge_fraction !== undefined) facts.push(`unverified edges ${(m.unverified_edge_fraction * 100).toFixed(1)}%`);
+        if (Number.isFinite(m.unverified_edge_fraction)) facts.push(`unverified edges ${(m.unverified_edge_fraction * 100).toFixed(1)}%`);
         if (facts.length) {
           const methodEl = document.createElement('div');
           methodEl.className = 'text-[10px] font-mono text-slate-400 truncate';

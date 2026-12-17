@@ -28,7 +28,7 @@ optional but recommended.
 | `--allow-file-origin` | | off; adds origin `null` so `index.html` opened as a file (or a sandboxed iframe) can use the API |
 | `--max-concurrent-jobs` | | `1` |
 
-Cross-origin requests from foreign or `null` origins get 403 (same-origin, including via a LAN address, always works), and on a loopback bind a non-loopback `Host` header gets 400. When binding to a non-loopback host the Host check is off, so `--api-token` is then required in practice.
+Cross-origin requests from foreign or `null` origins get 403 (same-origin, including via a LAN address, always works), and on a loopback bind a non-loopback `Host` header gets 400. When binding to a non-loopback host the Host check is off, so the server refuses to start there without `--api-token` (or `MIRRORLAB_API_TOKEN`); `--insecure-no-token` overrides that and exposes every run to the network.
 
 `runs/` holds uploaded evidence. Back it up and delete from it deliberately.
 
