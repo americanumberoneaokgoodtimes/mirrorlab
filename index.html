@@ -193,7 +193,7 @@
                   <span class="font-semibold text-slate-100">B1 · Homography + 32-bit RPCA</span>
                   <span class="text-[9px] font-mono px-1.5 py-0.5 rounded bg-emerald-500/15 text-emerald-300 border border-emerald-500/30">FORENSIC</span>
                 </div>
-                <p class="text-[11px] text-slate-400 mt-0.5">Rectifies window, separates low-rank transmission (L) &amp; glare residual (S) videos.</p>
+                <p class="text-[11px] text-slate-400 mt-0.5">Rectifies window, splits the clip into a low-rank frame (L) and a sparse residual (reflections and moving objects), plus an EXPLORATORY enhanced display.</p>
               </div>
             </label>
             <div class="grid grid-cols-2 gap-2 pt-1 border-t border-lab-800/80 text-[10px]">
@@ -213,7 +213,7 @@
                 <input id="param-b1-step" type="range" min="1" max="10" step="1" value="1" class="w-full h-1" />
               </div>
               <div>
-                <div class="flex justify-between text-slate-400"><span>CLAHE</span><span id="val-b1-clahe" class="font-mono text-cyan-300">3.2</span></div>
+                <div class="flex justify-between text-slate-400"><span>Display enhancement (b1_display only)</span><span id="val-b1-clahe" class="font-mono text-cyan-300">3.2</span></div>
                 <input id="param-b1-clahe" type="range" min="1.0" max="6.0" step="0.2" value="3.2" class="w-full h-1" />
               </div>
               <div>
@@ -2100,7 +2100,8 @@
         }
         const dNorm = Math.sqrt(froSq);
         if (!Number.isFinite(dNorm) || dNorm < 1e-3) {
-          return { L: Float32Array.from(M), S: new Float32Array(pixCount * T_n) };
+          // an all-zero matrix: L = M exactly, nothing to iterate
+          return { L: Float32Array.from(M), S: new Float32Array(pixCount * T_n), solve: { iterations: 0, finalResidual: 0, tolerance: B1_IALM_TOL, maxIter, converged: true } };
         }
 
         const lmbda = (1.0 / Math.sqrt(Math.max(pixCount, T_n))) * lmbdaScale;
@@ -2117,6 +2118,7 @@
         const gram = new Float64Array(T_n * T_n);
         const tempL = new Float32Array(pixCount * T_n);
         const shrinkFilter = new Float64Array(T_n * T_n);
+        const solve = { iterations: 0, finalResidual: null, tolerance: B1_IALM_TOL, maxIter, converged: false };
 
         for (let iter = 0; iter < maxIter; iter++) {
           const invMu = 1.0 / mu;
@@ -2175,23 +2177,28 @@
             const chPct = 20 + chIndex * 7 + Math.round(((iter + 1) / maxIter) * 6);
             postProgress('B1: IALM RPCA Ch ' + (chIndex + 1) + '/3 (iter ' + (iter + 1) + '/' + maxIter + ')...', chPct);
           }
-          if (Math.sqrt(zSq) / dNorm < 2e-3) break;
+          solve.iterations = iter + 1;
+          solve.finalResidual = Math.sqrt(zSq) / dNorm;
+          if (solve.finalResidual < B1_IALM_TOL) { solve.converged = true; break; }
         }
-        return { L, S };
+        return { L, S, solve };
       }
 
       // Scalable anchor-basis RPCA when T_n > 60 ("All Frames" mode) to avoid O(T^2) Jacobi stalls
       function rpcaChannelAdaptive(stack, pixCount, T_n, chOffset, lmbdaScale, maxIter, chIndex) {
         const anchorLimit = 60;
         if (T_n <= anchorLimit) {
-          return rpcaIalmChannel(stack, pixCount, T_n, chOffset, lmbdaScale, maxIter, chIndex);
+          const full = rpcaIalmChannel(stack, pixCount, T_n, chOffset, lmbdaScale, maxIter, chIndex);
+          full.mode = 'full-matrix IALM';
+          full.rank = null;  // not fixed: the singular-value threshold decides
+          return full;
         }
         const anchorStack = [];
         for (let k = 0; k < anchorLimit; k++) {
           const idx = Math.round((k / (anchorLimit - 1)) * (T_n - 1));
           anchorStack.push(stack[idx]);
         }
-        const { L: L_sub } = rpcaIalmChannel(anchorStack, pixCount, anchorLimit, chOffset, lmbdaScale, maxIter, chIndex);
+        const { L: L_sub, solve: anchorSolve } = rpcaIalmChannel(anchorStack, pixCount, anchorLimit, chOffset, lmbdaScale, maxIter, chIndex);
 
         const gram = new Float64Array(anchorLimit * anchorLimit);
         for (let p = 0; p < pixCount; p++) {
@@ -2239,7 +2246,130 @@
             S[p * T_n + t] = val - lp;
           }
         }
-        return { L, S };
+        // The IALM ran on the anchor frames only; the projection onto the rank-5 basis is a single
+        // pass with no convergence criterion of its own.
+        return { L, S, solve: anchorSolve, mode: 'anchor-basis IALM (' + anchorLimit + ' anchor frames) + rank-' + rankK + ' projection', rank: rankK };
+      }
+
+      // ---- B1 RPCA stage: pure low-rank frames, sparse residual, convergence report ----
+      const B1_IALM_TOL = 2e-3;
+      const B1_MIN_SEPARATION_FRAMES = 8;
+      const B1_RESIDUAL_LABEL = 'sparse residual (reflections and moving objects)';
+      // Which frames each analysis branch reads. B1's pure low-rank frames feed B3, B4, B5 and the B6
+      // reference; B7 and B9 (colour and glint evidence) and B2, B8, B10 read the stabilised frames.
+      // The enhanced b1_display output is read by nothing.
+      const B1_BRANCH_INPUT = {
+        B2_OPTICAL_FLOW: 'stabilised', B3_RETINEXFORMER: 'low-rank', B4_MULTIFRAME_SR: 'low-rank',
+        B5_WINDOWSEAT: 'low-rank', B6_UNCERTAINTY_MAP: 'low-rank', B7_SPECTRAL_CHROMA: 'stabilised',
+        B8_GHOST_DECONV: 'stabilised', B9_LENS_GLINT: 'stabilised', B10_TEMPORAL_AMP: 'stabilised',
+      };
+      function b1BranchInput(branch, stabilisedFrames, lowRankFrames) {
+        const which = B1_BRANCH_INPUT[branch];
+        if (!which) throw new Error('No B1 input rule for ' + branch);
+        return which === 'low-rank' ? lowRankFrames : stabilisedFrames;
+      }
+
+      // Per-channel RPCA over the aligned stack. lowRankStack[t] is the pure low-rank frame L_t (no
+      // mixing, no stretch); sparseStack[t] is |S_t|. `darkest` (the mean of the darkest 45% of L per
+      // pixel) exists only when wantDisplay: it is a rendering aid for b1_display, nothing else.
+      function runB1Rpca(warpedStack, pixCount, T_n, lmbdaScale, maxIter, wantDisplay) {
+        const lowRankStack = Array.from({ length: T_n }, () => new Float32Array(pixCount * 3));
+        const sparseStack = Array.from({ length: T_n }, () => new Float32Array(pixCount * 3));
+        let darkest = null;
+        const stats = {
+          iterations: 0, converged: false, finalResidual: null, tolerance: B1_IALM_TOL, maxIter,
+          perChannel: [], mode: null, rank: null,
+        };
+        if (T_n < 3) {
+          for (let t = 0; t < T_n; t++) lowRankStack[t].set(warpedStack[t]);
+          if (wantDisplay) darkest = Float32Array.from(warpedStack[0]);
+          stats.mode = 'identity (fewer than 3 frames: no decomposition)';
+          return { lowRankStack, sparseStack, darkest, stats };
+        }
+        const slice = new Float32Array(T_n);
+        const kKeep = Math.max(1, Math.round(T_n * 0.45));
+        if (wantDisplay) darkest = new Float32Array(pixCount * 3);
+        for (let ch = 0; ch < 3; ch++) {
+          postProgress('B1: IALM RPCA Channel ' + (ch + 1) + '/3...', 20 + ch * 7);
+          const { L, S, solve, mode, rank } = rpcaChannelAdaptive(warpedStack, pixCount, T_n, ch, lmbdaScale, maxIter, ch);
+          stats.perChannel.push(solve);
+          stats.mode = mode;
+          stats.rank = rank;
+          for (let p = 0; p < pixCount; p++) {
+            const row = p * T_n;
+            for (let t = 0; t < T_n; t++) {
+              lowRankStack[t][p * 3 + ch] = L[row + t];
+              sparseStack[t][p * 3 + ch] = Math.abs(S[row + t]);
+            }
+            if (wantDisplay) {
+              for (let t = 0; t < T_n; t++) slice[t] = L[row + t];
+              slice.sort();
+              let lowSum = 0;
+              for (let k = 0; k < kKeep; k++) lowSum += slice[k];
+              darkest[p * 3 + ch] = lowSum / kKeep;
+            }
+          }
+        }
+        stats.iterations = Math.max(...stats.perChannel.map(s => s.iterations));
+        stats.converged = stats.perChannel.every(s => s.converged);
+        stats.finalResidual = Math.max(...stats.perChannel.map(s => (s.finalResidual === null ? 0 : s.finalResidual)));
+        return { lowRankStack, sparseStack, darkest, stats };
+      }
+
+      // Gray level that maps to 255 in the sparse-residual video: the 99th percentile of |S| over EVERY
+      // value of every frame and channel (a quarter-level histogram, like the server), at least 1. The
+      // earlier maximum over every 4th float of the interleaved RGB data was a biased sub-sample of
+      // one extreme value, so a single bright pixel set the whole scale.
+      function b1ResidualScale(sparseStack) {
+        const BINS = 2048;
+        const hist = new Float64Array(BINS);
+        let total = 0;
+        for (let t = 0; t < sparseStack.length; t++) {
+          const sf = sparseStack[t];
+          for (let i = 0; i < sf.length; i++) hist[Math.min(BINS - 1, (sf[i] * 4) | 0)]++;
+          total += sf.length;
+        }
+        if (total === 0) return 1;
+        const target = 0.99 * total;
+        let acc = 0, bin = 0;
+        for (; bin < BINS; bin++) { acc += hist[bin]; if (acc >= target) break; }
+        return Math.max(bin / 4, 1);
+      }
+
+      // b1_display: 0.45 * L + 0.55 * (darkest-45% mean), then a per-channel percentile stretch. This
+      // alters contrast and colour; it is an EXPLORATORY rendering aid and never an input to a branch.
+      function renderB1Display(lowRankStack, darkest, w, h, clipStrength) {
+        const frames = [];
+        for (let t = 0; t < lowRankStack.length; t++) {
+          const mixed = new Float32Array(darkest.length);
+          const lf = lowRankStack[t];
+          for (let i = 0; i < mixed.length; i++) mixed[i] = 0.55 * darkest[i] + 0.45 * lf[i];
+          frames.push(float32ToRgba(applyLocalContrastLift(mixed, w, h, clipStrength), w, h));
+        }
+        return frames;
+      }
+
+      // Metrics stamped on b1_rpca and b1_sparse (the browser twin of the server's rpca_metrics).
+      function b1RpcaMetrics(stats, residualScale, T_n) {
+        const meaningful = T_n >= B1_MIN_SEPARATION_FRAMES && stats.perChannel.length === 3;
+        const m = {
+          iterations: stats.iterations,
+          converged: stats.converged,
+          final_residual: stats.finalResidual,
+          tolerance: stats.tolerance,
+          max_iter: stats.maxIter,
+          residual_scale: residualScale,
+          rank: stats.rank,
+          decomposition: stats.mode,
+          low_rank_frame: 'pure L_t: no transmission mix, no contrast stretch',
+          residual_label: B1_RESIDUAL_LABEL,
+          separation_meaningful: meaningful,
+        };
+        if (T_n < B1_MIN_SEPARATION_FRAMES) m.warning = b1SeparationWarning(T_n);
+        return m;
+      }
+      function b1SeparationWarning(T_n) {
+        return 'B1 has only ' + T_n + ' frame(s) (fewer than ' + B1_MIN_SEPARATION_FRAMES + '): the low-rank / sparse separation is not meaningful. A short clip cannot distinguish a static scene from a slowly changing one, so b1_rpca and b1_sparse must not be read as separated layers.';
       }
 
       // Two percentiles of a strided channel via a 4096-bin histogram: O(n) instead of an
@@ -3798,7 +3928,7 @@
           const rawVideoFrames = warpedStack.map(f => float32ToRgba(f, rectW, rectH));
 
           const emitB1 = branches.includes('B1_HOMOGRAPHY_RPCA');
-          const needRpca = emitB1 || branches.includes('B3_RETINEXFORMER') || branches.includes('B4_MULTIFRAME_SR') || branches.includes('B5_WINDOWSEAT') || branches.includes('B6_UNCERTAINTY_MAP') || branches.includes('B7_SPECTRAL_CHROMA') || branches.includes('B9_LENS_GLINT');
+          const needRpca = emitB1 || branches.includes('B3_RETINEXFORMER') || branches.includes('B4_MULTIFRAME_SR') || branches.includes('B5_WINDOWSEAT') || branches.includes('B6_UNCERTAINTY_MAP');
 
           const outputs = [];
           outputs.push({
@@ -3807,40 +3937,25 @@
             w: rectW, h: rectH, still: rawVideoFrames[0], videoFrames: rawVideoFrames, metrics: {},
           });
 
+          // B1's low-rank frames L_t, exactly as the decomposition produced them (no mixing, no stretch).
+          // Until the decomposition runs (and without it) they are the stabilised frames.
           let rpcaVideoFrames = rawVideoFrames;
           let rpcaLiftedStill = rawVideoFrames[Math.floor(T_n / 2)];
+          const warnings = [];
+          if (needRpca && T_n < B1_MIN_SEPARATION_FRAMES) {
+            const msg = b1SeparationWarning(T_n);
+            warnings.push(msg);
+            postLog('WARNING: ' + msg, 'WARN');
+          }
 
           if (needRpca) {
             postProgress('B1: Running 32-bit Float IALM RPCA Decomposition...', 18);
             const meanBuf = new Float32Array(pixCount * 3);
-            const rpcaLowRank = new Float32Array(pixCount * 3);
-            const lowRankStack = Array.from({ length: T_n }, () => new Float32Array(pixCount * 3));
-            const sparseStack = Array.from({ length: T_n }, () => new Float32Array(pixCount * 3));
             const varBuf = new Float32Array(pixCount);
-            const slice = new Float32Array(T_n);
-            const kKeepGlobal = Math.max(1, Math.round(T_n * 0.45));
-
+            const b1 = runB1Rpca(warpedStack, pixCount, T_n, params.b1_lambda, 10, emitB1);
+            const { lowRankStack, sparseStack, darkest, stats: rpcaStats } = b1;
             if (T_n >= 3) {
-              for (let ch = 0; ch < 3; ch++) {
-                postProgress('B1: IALM RPCA Channel ' + (ch + 1) + '/3...', 20 + ch * 7);
-                const { L, S } = rpcaChannelAdaptive(warpedStack, pixCount, T_n, ch, params.b1_lambda, 10, ch);
-                for (let p = 0; p < pixCount; p++) {
-                  const row = p * T_n;
-                  for (let t = 0; t < T_n; t++) {
-                    const lv = L[row + t];
-                    slice[t] = lv;
-                    lowRankStack[t][p * 3 + ch] = lv;
-                    sparseStack[t][p * 3 + ch] = Math.abs(S[row + t]);
-                  }
-                  slice.sort();
-                  let lowSum = 0;
-                  for (let k = 0; k < kKeepGlobal; k++) lowSum += slice[k];
-                  rpcaLowRank[p * 3 + ch] = lowSum / kKeepGlobal;
-                }
-              }
-            } else {
-              rpcaLowRank.set(warpedStack[0]);
-              for (let t = 0; t < T_n; t++) lowRankStack[t].set(warpedStack[t]);
+              postLog('B1 RPCA: ' + rpcaStats.mode + '; ' + rpcaStats.iterations + ' of max ' + rpcaStats.maxIter + ' iterations, final residual ' + (rpcaStats.finalResidual === null ? 'n/a' : rpcaStats.finalResidual.toExponential(2)) + ' vs tolerance ' + rpcaStats.tolerance + ': ' + (rpcaStats.converged ? 'converged.' : 'NOT converged (stopped at the iteration cap).'), rpcaStats.converged ? 'INFO' : 'WARN');
             }
 
             let maxVar = 1e-4;
@@ -3863,30 +3978,18 @@
               if (varBuf[p] > maxVar) maxVar = varBuf[p];
             }
 
-            rpcaVideoFrames = [];
-            for (let t = 0; t < T_n; t++) {
-              const localLow = new Float32Array(pixCount * 3);
-              const lFrame = lowRankStack[t];
-              for (let idx = 0; idx < localLow.length; idx++) {
-                localLow[idx] = 0.55 * rpcaLowRank[idx] + 0.45 * lFrame[idx];
-              }
-              const liftedFrame = applyLocalContrastLift(localLow, rectW, rectH, params.b1_clahe);
-              rpcaVideoFrames.push(float32ToRgba(liftedFrame, rectW, rectH));
-            }
+            rpcaVideoFrames = lowRankStack.map(f => float32ToRgba(f, rectW, rectH));
             rpcaLiftedStill = rpcaVideoFrames[Math.floor(rpcaVideoFrames.length / 2)];
 
             if (emitB1) {
-              let sMax = 1.0;
-              for (let t = 0; t < T_n; t++) {
-                for (let i = 0; i < sparseStack[t].length; i += 4) {
-                  if (sparseStack[t][i] > sMax) sMax = sparseStack[t][i];
-                }
-              }
+              const residualScale = b1ResidualScale(sparseStack);
+              const rpcaMetrics = b1RpcaMetrics(rpcaStats, residualScale, T_n);
               const sparseVideoFrames = sparseStack.map(sf => {
                 const scaled = new Float32Array(sf.length);
-                for (let i = 0; i < sf.length; i++) scaled[i] = Math.min(255, (sf[i] / (sMax * 0.65)) * 255);
+                for (let i = 0; i < sf.length; i++) scaled[i] = Math.min(255, (sf[i] / residualScale) * 255);
                 return float32ToRgba(scaled, rectW, rectH);
               });
+              const displayFrames = renderB1Display(lowRankStack, darkest, rectW, rectH, params.b1_clahe);
 
               const meanRgba = float32ToRgba(meanBuf, rectW, rectH);
               const varRgba = new Uint8ClampedArray(pixCount * 4);
@@ -3896,10 +3999,11 @@
               }
 
               outputs.push({ id: 'b1_mean', branch: 'B1_HOMOGRAPHY_RPCA', tier: 'FORENSIC', title: 'B1 · 32-bit Float Temporal Mean', w: rectW, h: rectH, still: meanRgba, videoFrames: null, metrics: {} });
-              outputs.push({ id: 'b1_rpca', branch: 'B1_HOMOGRAPHY_RPCA', tier: 'FORENSIC', title: 'B1 · RPCA Low-Rank Transmission (Video)', w: rectW, h: rectH, still: rpcaLiftedStill, videoFrames: rpcaVideoFrames, metrics: {} });
-              outputs.push({ id: 'b1_sparse', branch: 'B1_HOMOGRAPHY_RPCA', tier: 'FORENSIC', title: 'B1 · Separated Reflection Residual (Video)', w: rectW, h: rectH, still: sparseVideoFrames[Math.floor(T_n / 2)], videoFrames: sparseVideoFrames, metrics: {} });
+              outputs.push({ id: 'b1_rpca', branch: 'B1_HOMOGRAPHY_RPCA', tier: 'FORENSIC', title: 'B1 · RPCA Low-Rank Frame L (Video, no enhancement)', w: rectW, h: rectH, still: rpcaLiftedStill, videoFrames: rpcaVideoFrames, metrics: rpcaMetrics });
+              outputs.push({ id: 'b1_sparse', branch: 'B1_HOMOGRAPHY_RPCA', tier: 'FORENSIC', title: 'B1 · ' + B1_RESIDUAL_LABEL + ' (Video)', w: rectW, h: rectH, still: sparseVideoFrames[Math.floor(T_n / 2)], videoFrames: sparseVideoFrames, metrics: Object.assign({}, rpcaMetrics) });
+              outputs.push({ id: 'b1_display', branch: 'B1_HOMOGRAPHY_RPCA', tier: 'EXPLORATORY', title: 'B1 · Enhanced display [EXPLORATORY enhancement, not separation] (Video)', w: rectW, h: rectH, still: displayFrames[Math.floor(T_n / 2)], videoFrames: displayFrames, metrics: { enhancement: 'EXPLORATORY display enhancement of the low-rank frame: 0.45*L + 0.55*mean of the darkest 45% of L, then a per-channel percentile stretch (strength ' + params.b1_clahe + '). Contrast and colour are altered; not evidence of separation.', consumed_by: 'no analysis branch' } });
               outputs.push({ id: 'b1_var', branch: 'B1_HOMOGRAPHY_RPCA', tier: 'FORENSIC', title: 'B1 · Temporal Reflection Variance Heatmap', w: rectW, h: rectH, still: varRgba, videoFrames: null, metrics: {} });
-              postLog('B1 complete: Stabilized & RPCA-separated ' + T_n + ' frames (' + rangeLabel + ').', 'SUCCESS');
+              postLog('B1 complete: Stabilized & RPCA-decomposed ' + T_n + ' frames (' + rangeLabel + ').', 'SUCCESS');
             }
           }
 
@@ -3920,8 +4024,9 @@
           if (branches.includes('B3_RETINEXFORMER')) {
             postProgress('B3: Executing Retinex Illumination Decoupling (' + params.b3_ckpt + ')...', 60);
             retinexVideoFrames = [];
-            for (let i = 0; i < rpcaVideoFrames.length; i++) {
-              retinexVideoFrames.push(runMultiScaleRetinexRgba(rgbaToFloat32(rpcaVideoFrames[i], rectW, rectH), rectW, rectH, params.b3_gamma));
+            const b3Input = b1BranchInput('B3_RETINEXFORMER', rawVideoFrames, rpcaVideoFrames);
+            for (let i = 0; i < b3Input.length; i++) {
+              retinexVideoFrames.push(runMultiScaleRetinexRgba(rgbaToFloat32(b3Input[i], rectW, rectH), rectW, rectH, params.b3_gamma));
             }
             const retStill = retinexVideoFrames[Math.floor(retinexVideoFrames.length / 2)];
             outputs.push({ id: 'b3_retinex', branch: 'B3_RETINEXFORMER', tier: 'FORENSIC', title: 'B3 · Retinex Low-Light Video (' + params.b3_ckpt + ')', w: rectW, h: rectH, still: retStill, videoFrames: retinexVideoFrames, metrics: {} });
@@ -3948,7 +4053,7 @@
                   if (!st.ok) {
                     b4Compute = 'CPU (JavaScript; WebGPU parity check failed: ' + st.maxDiff + '/255)';
                   } else {
-                    srRes = await runB4WebGpu(rpcaVideoFrames, rectW, rectH, params.b4_sharp, b4Progress);
+                    srRes = await runB4WebGpu(b1BranchInput('B4_MULTIFRAME_SR', rawVideoFrames, rpcaVideoFrames), rectW, rectH, params.b4_sharp, b4Progress);
                     b4Compute = 'GPU: ' + g.label + ' (WebGPU)';
                   }
                 } catch (gpuErr) {
@@ -3957,7 +4062,7 @@
                 }
               }
             }
-            if (!srRes) srRes = runB4MultiFrameSRVideoPy(rpcaVideoFrames, rectW, rectH, params.b4_sharp, b4Progress);
+            if (!srRes) srRes = runB4MultiFrameSRVideoPy(b1BranchInput('B4_MULTIFRAME_SR', rawVideoFrames, rpcaVideoFrames), rectW, rectH, params.b4_sharp, b4Progress);
             postLog('B4 computed on ' + b4Compute + '.', b4Compute.indexOf('GPU') === 0 ? 'SUCCESS' : 'INFO');
             const srVideoFrames = srRes.frames;
             const srW = srRes.w, srH = srRes.h;
@@ -3973,7 +4078,7 @@
 
           if (branches.includes('B5_WINDOWSEAT')) {
             postProgress('B5: Running WindowSeat Exploratory Reflection Prior Video...', 82);
-            const wsCleanFrames = rpcaVideoFrames.map(vf => runExploratoryWindowSeatCore(vf, rectW, rectH, params.b5_strength));
+            const wsCleanFrames = b1BranchInput('B5_WINDOWSEAT', rawVideoFrames, rpcaVideoFrames).map(vf => runExploratoryWindowSeatCore(vf, rectW, rectH, params.b5_strength));
             const midI = Math.floor(wsCleanFrames.length / 2);
             outputs.push({ id: 'b5_windowseat', branch: 'B5_WINDOWSEAT', tier: 'EXPLORATORY', title: 'B5 · WindowSeat Dereflection Video [EXPLORATORY]', w: rectW, h: rectH, still: wsCleanFrames[midI], videoFrames: wsCleanFrames, needsExploratoryBanner: true, metrics: {} });
             candidateStill = wsCleanFrames[midI]; candidateW = rectW; candidateH = rectH;
@@ -3987,7 +4092,7 @@
             const b7Mode = params.b7_mode || 'dstretch';
             const b7Boost = Number(params.b7_boost || 2.2);
             postProgress('B7: Computing Spectral Chroma / D-Stretch (' + b7Mode + ')...', 84);
-            b7VideoFrames = rpcaVideoFrames.map(vf => runSpectralChromaFrame(vf, rectW, rectH, b7Mode, b7Boost));
+            b7VideoFrames = b1BranchInput('B7_SPECTRAL_CHROMA', rawVideoFrames, rpcaVideoFrames).map(vf => runSpectralChromaFrame(vf, rectW, rectH, b7Mode, b7Boost));
             outputs.push({
               id: 'b7_spectral',
               branch: 'B7_SPECTRAL_CHROMA',
@@ -4096,7 +4201,7 @@
               H[6], H[7], H[8],
             ];
             const { outFrames, candidates, textureRejected, limits, omitted, peaksTotal, peakScore, peakZ, thresholds, scoreMedian, scoreSigma, textureFloor } =
-              runLensGlintDetector(rpcaVideoFrames, rectW, rectH, sens, rectToSource);
+              runLensGlintDetector(b1BranchInput('B9_LENS_GLINT', rawVideoFrames, rpcaVideoFrames), rectW, rectH, sens, rectToSource);
             b9VideoFrames = outFrames;
             outputs.push({
               id: 'b9_lens_glint',
@@ -4155,8 +4260,9 @@
           let unverifiedFraction = 0;
           const perFrameRatios = [];
           if (branches.includes('B6_UNCERTAINTY_MAP')) {
-            const b6RefFrames = candidateStill ? rpcaVideoFrames : rawVideoFrames;
-            const b6CandFrames = candidateFrames || rpcaVideoFrames;
+            const b6Low = b1BranchInput('B6_UNCERTAINTY_MAP', rawVideoFrames, rpcaVideoFrames);
+            const b6RefFrames = candidateStill ? b6Low : rawVideoFrames;
+            const b6CandFrames = candidateFrames || b6Low;
             const b6RefStill = candidateStill ? rpcaLiftedStill : rawVideoFrames[Math.floor(T_n / 2)];
             const b6CandStill = candidateStill || rpcaLiftedStill;
             const b6CandW = candidateStill ? candidateW : rectW;
@@ -4205,7 +4311,7 @@
           }
 
           const BRANCH_METHODS_BROWSER = {
-            B1_HOMOGRAPHY_RPCA: 'translation-search stabilization, JS Robust PCA',
+            B1_HOMOGRAPHY_RPCA: 'translation-search stabilization, JS Robust PCA (IALM; anchor-basis rank 5 above 60 frames)',
             B2_OPTICAL_FLOW: 'block Lucas-Kanade flow (JS)',
             B3_RETINEXFORMER: 'multi-scale Retinex (MSRCR) approximation, no model',
             B4_MULTIFRAME_SR: 'shared: temporal medians, bilinear 2x, bilateral 5, unsharp sigma 1.4',
@@ -4225,6 +4331,7 @@
             perFrameRatios,
             compositeRightId,
             branchSkips,
+            warnings,
           }, transfers);
         } catch (err) {
           self.postMessage({ type: 'error', error: err && err.message ? err.message : String(err) });
@@ -6537,6 +6644,7 @@
           engine_notes: [
             'B4 and B8 use the same method in the browser and Python engines (parity-tested within 3/255).',
             'B1, B2, B3 and B5 use different algorithms per engine; compare outputs only within one engine.',
+            'B1 b1_rpca is the pure low-rank frame (no enhancement); b1_display is an EXPLORATORY contrast enhancement that no branch reads. B3, B4 and B5 read the low-rank frames; B2, B7, B8, B9 and B10 read the stabilised frames; B6 compares against the low-rank frames. The b1_sparse video is a sparse residual (reflections and moving objects), not a reflection layer.',
             'The pre-analysis ghost check is the same estimator in both engines but sees different pixels: the Python engine estimates on the rectified ROI (warped grayscale frames), the browser crops the ROI bounding box and masks it with the ROI quad, so its readout can differ. B8 uses the rectified frames in both. No evidence is not the same as no ghost: a faint or soft ghost can go undetected.',
           ],
           time_range_sec: {
@@ -6552,6 +6660,7 @@
           mask_outside_roi: maskOutside,
           selected_branches: branches,
           branch_skips: workerRes.branchSkips || [],
+          warnings: workerRes.warnings || [],
           parameters: params,
           metrics: {
             unverified_edge_fraction: workerRes.unverifiedFraction,
@@ -6736,6 +6845,7 @@
               assertSameSource(generation);
             }
             publishRunResults(runArtifacts, job.manifest, outputFps);
+            for (const wmsg of (job.manifest.warnings || [])) addLog(`Warning: ${wmsg}`, 'WARN');
             for (const sk of (job.manifest.branch_skips || [])) addLog(`${sk.branch} wrote no output: ${sk.reason_text || sk.reason} (auto_detected: false)`, 'WARN');
             const branchErrors = job.manifest.branch_errors || [];
             if (branchErrors.length) {

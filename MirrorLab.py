@@ -136,6 +136,7 @@ BRANCH_METHODS_PYTHON: dict[str, str] = {
 ENGINE_NOTES = [
     "B4 and B8 use the same method in the browser and Python engines (parity-tested within 3/255).",
     "B1, B2, B3 and B5 use different algorithms per engine; compare outputs only within one engine.",
+    "B1 b1_rpca is the pure low-rank frame (no enhancement); b1_display is an EXPLORATORY contrast enhancement that no branch reads. B3, B4 and B5 read the low-rank frames; B2, B7, B8, B9 and B10 read the stabilised frames; B6 compares against the low-rank frames. The b1_sparse video is a sparse residual (reflections and moving objects), not a reflection layer.",
     "The pre-analysis ghost check is the same estimator in both engines but sees different pixels: the Python engine estimates on the rectified ROI (warped grayscale frames), the browser crops the ROI bounding box and masks it with the ROI quad, so its readout can differ. B8 uses the rectified frames in both. No evidence is not the same as no ghost: a faint or soft ghost can go undetected.",
 ]
 
@@ -3234,14 +3235,22 @@ def rpca_ialm(
     max_iter: int = 24,
     tol: float = 1e-4,
     cancel_check: Callable[[], None] | None = None,
+    info: dict[str, Any] | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
+    """Inexact-ALM Robust PCA. `info`, when given, receives what the solver did: `iterations` run,
+    `final_residual` (||M - L - S||_F / ||M||_F after the last iteration), `tolerance`, `max_iter`
+    and `converged` (the residual fell below `tolerance` before the iteration cap)."""
     M_f32 = np.asarray(M, dtype=np.float32)
     m, n = M_f32.shape
     if lmbda is None:
         lmbda = 1.0 / np.sqrt(max(m, n))
+    if info is not None:
+        info.update({"iterations": 0, "final_residual": None, "tolerance": tol, "max_iter": max_iter, "converged": False})
 
     d_norm = float(np.linalg.norm(M_f32, "fro"))
     if not math.isfinite(d_norm) or d_norm < 1e-3:
+        if info is not None:
+            info.update({"final_residual": 0.0, "converged": True})  # an all-zero matrix: L = M exactly
         return M_f32.copy(), np.zeros_like(M_f32, dtype=np.float32)
 
     G0 = (M_f32.T @ M_f32).astype(np.float64)
@@ -3256,7 +3265,7 @@ def rpca_ialm(
     mu_bar = mu * 1e7
     rho = 1.5
 
-    for _ in range(max_iter):
+    for it in range(max_iter):
         if cancel_check is not None:
             cancel_check()
         inv_mu = np.float32(1.0 / mu)
@@ -3278,13 +3287,21 @@ def rpca_ialm(
         Z = M_f32 - L - S
         Y = Y + np.float32(mu) * Z
         mu = min(mu * rho, mu_bar)
-        if float(np.linalg.norm(Z, "fro")) / d_norm < tol:
+        rel = float(np.linalg.norm(Z, "fro")) / d_norm
+        if info is not None:
+            info.update({"iterations": it + 1, "final_residual": rel})
+        if rel < tol:
+            if info is not None:
+                info["converged"] = True
             break
 
     return L, S
 
 
 B1_MAX_RANK = 6
+B1_IRLS_ITERS = 8  # robust refit iterations (Huber weights) of the full-resolution spatial basis
+B1_MIN_SEPARATION_FRAMES = 8  # below this a low-rank / sparse split is not meaningful
+B1_RESIDUAL_LABEL = "sparse residual (reflections and moving objects)"
 B1_MAX_ANCHORS = 160
 B1_TRANSMISSION_ANCHORS = 64  # frames used for the per-pixel "darkest 45%" transmission estimate
 B1_SKETCH_MAX_PIXELS = 65536
@@ -3527,6 +3544,7 @@ def sketch_lift_rpca(
     sketch: np.ndarray,
     lambda_scale: float,
     cancel_check: Callable[[], None] | None = None,
+    want_display: bool = True,
 ) -> dict[str, Any]:
     """Sketch-and-lift Robust PCA with memory O(P*k) instead of O(P*T).
 
@@ -3545,13 +3563,16 @@ def sketch_lift_rpca(
     lmbda = (1.0 / math.sqrt(max(p, len(anchors)))) * lambda_scale
     Q: list[np.ndarray] = []
     ranks: list[int] = []
+    ialm_runs: list[dict[str, Any]] = []
     tm: dict[str, float] = {}
     t_s = time.monotonic()
     for c in range(3):
         if cancel_check is not None:
             cancel_check()
         Xc = np.ascontiguousarray(sketch[:, :, c])  # T x p
-        L_a, _ = rpca_ialm(Xc[anchors].T, lmbda=lmbda, max_iter=24, cancel_check=cancel_check)
+        run_info: dict[str, Any] = {}
+        L_a, _ = rpca_ialm(Xc[anchors].T, lmbda=lmbda, max_iter=24, cancel_check=cancel_check, info=run_info)
+        ialm_runs.append(run_info)
         G = (L_a.T @ L_a).astype(np.float64)
         ev, vec = np.linalg.eigh(G)
         order = np.argsort(ev)[::-1]
@@ -3596,21 +3617,43 @@ def sketch_lift_rpca(
     for c in range(3):
         R = Fm[:, c] - A[c] @ Q[c][mid]
         tau_full.append(2.5 * 1.4826 * float(np.median(np.abs(R))) * lambda_scale + 0.5)
+    # Robust refit, banded: Huber-weighted least squares (IRLS) of every pixel's time series on the
+    # temporal basis Q, started from the lifted A. A soft-threshold refit alone never moves away from
+    # a contaminated start (everything beyond the threshold is declared sparse, so the fit keeps its
+    # bias); the weights shrink the influence of the moving content on A itself.
     hists = [np.zeros(2048, dtype=np.int64) for _ in range(3)]  # |S| in quarter-level bins (display p99)
-    A2 = [np.zeros_like(a) for a in A]
-    for bi, (t0, t1, F) in enumerate(batches()):
-        def refit_c(c: int, F: np.ndarray = F, t0: int = t0, t1: int = t1, bi: int = bi) -> None:
-            Qb = Q[c][t0:t1]
-            Fc = F[:, :, c].astype(np.float32, order="C")
-            S = _shrink(Fc - Qb @ A[c].T, tau_full[c], inplace=True)
-            if bi % 4 == 0:  # the display scale only needs a 1-in-4 sample of the batches
-                hists[c] += np.bincount(
-                    np.minimum((np.abs(S) * 4.0).astype(np.int32).ravel(), 2047), minlength=2048
-                )
-            np.subtract(Fc, S, out=S)
-            A2[c] += S.T @ Qb
+    hist_lock = threading.Lock()
+    A2 = [np.empty_like(a) for a in A]
+    Wd = stab.frame_shape[1]
+    rows = max(1, min(h, (CHUNK_BYTES // CPU_WORKERS) // max(1, Wd * T * 24)))
+    Q2 = [
+        np.ascontiguousarray((Q[c][:, :, None] * Q[c][:, None, :]).reshape(T, -1), dtype=np.float32)
+        for c in range(3)
+    ]
 
-        list(pool.map(refit_c, range(3)))
+    def refit_band(y0: int) -> None:
+        y1 = min(h, y0 + rows)
+        p0, p1 = y0 * Wd, y1 * Wd
+        stack = stab.band(y0, y1)  # (T, rows, W, 3) uint8
+        for c in range(3):
+            k = Q[c].shape[1]
+            Fb = np.ascontiguousarray(stack[..., c].reshape(T, p1 - p0).T, dtype=np.float32)  # pixels x T
+            Ab = A[c][p0:p1].copy()
+            eye = np.eye(k, dtype=np.float32)
+            for _ in range(B1_IRLS_ITERS):
+                R = Fb - Ab @ Q[c].T
+                Wt = np.minimum(1.0, tau_full[c] / np.maximum(np.abs(R), 1e-3)).astype(np.float32)
+                G = (Wt @ Q2[c]).reshape(-1, k, k)
+                G += eye * (1e-4 * np.trace(G, axis1=1, axis2=2)[:, None, None] + 1e-6)
+                rhs = (Wt * Fb) @ Q[c]
+                Ab = np.linalg.solve(G, rhs[:, :, None])[:, :, 0].astype(np.float32)
+            A2[c][p0:p1] = Ab
+            S = _shrink(Fb - Ab @ Q[c].T, tau_full[c], inplace=True)
+            h_c = np.bincount(np.minimum((np.abs(S) * 4.0).astype(np.int32).ravel(), 2047), minlength=2048)
+            with hist_lock:
+                hists[c] += h_c
+
+    list(pool.map(refit_band, range(0, h, rows)))
     hist = hists[0] + hists[1] + hists[2]
     A = A2
     cum = np.cumsum(hist)
@@ -3618,27 +3661,32 @@ def sketch_lift_rpca(
 
     tm["robust_refit_s"] = round(time.monotonic() - t_s, 2)
     t_s = time.monotonic()
-    # Transmission estimate: mean of the darkest 45% of low-rank values over the anchors,
-    # evaluated in pixel bands straight from the factorisation (no frame reads).
-    t_anchor = list(
-        dict.fromkeys(int(i) for i in np.linspace(0, T - 1, min(T, B1_TRANSMISSION_ANCHORS), dtype=int))
-    )
-    k_keep = max(1, int(round(len(t_anchor) * 0.45)))
-    rpca = np.empty((P, 3), dtype=np.float32)
-    band = max(1, (CHUNK_BYTES // CPU_WORKERS) // max(1, len(t_anchor) * 4))
+    # DISPLAY ONLY (b1_display): mean of the darkest 45% of low-rank values over the anchors, evaluated
+    # in pixel bands straight from the factorisation (no frame reads). It is a rendering aid mixed
+    # into the enhanced display frames; no analysis branch reads it.
+    rpca = None
+    if want_display:
+        t_anchor = list(
+            dict.fromkeys(int(i) for i in np.linspace(0, T - 1, min(T, B1_TRANSMISSION_ANCHORS), dtype=int))
+        )
+        k_keep = max(1, int(round(len(t_anchor) * 0.45)))
+        rpca = np.empty((P, 3), dtype=np.float32)
+        band = max(1, (CHUNK_BYTES // CPU_WORKERS) // max(1, len(t_anchor) * 4))
 
-    def transmission_band(job: tuple[int, int]) -> None:
-        c, p0 = job
-        Lb = A[c][p0 : p0 + band] @ Q[c][t_anchor].T
-        rpca[p0 : p0 + band, c] = np.partition(Lb, k_keep - 1, axis=1)[:, :k_keep].mean(axis=1)
+        def transmission_band(job: tuple[int, int]) -> None:
+            c, p0 = job
+            Lb = A[c][p0 : p0 + band] @ Q[c][t_anchor].T
+            rpca[p0 : p0 + band, c] = np.partition(Lb, k_keep - 1, axis=1)[:, :k_keep].mean(axis=1)
 
-    list(pool.map(transmission_band, [(c, p0) for c in range(3) for p0 in range(0, P, band)]))
+        list(pool.map(transmission_band, [(c, p0) for c in range(3) for p0 in range(0, P, band)]))
+    ialm_iters = [int(r["iterations"]) for r in ialm_runs]
+    ialm_res = [r["final_residual"] for r in ialm_runs]
     return {
         "Q": Q,
         "A": A,
         "tau": tau_full,
         "p99": p99,
-        "rpca_u8": np.clip(rpca.reshape(h, w, 3), 0, 255).astype(np.uint8),
+        "rpca_u8": None if rpca is None else np.clip(rpca.reshape(h, w, 3), 0, 255).astype(np.uint8),
         "info": {
             "method": "sketch-and-lift RPCA",
             "sketch_px": [0, 0],
@@ -3647,6 +3695,15 @@ def sketch_lift_rpca(
             "lambda": round(lmbda, 6),
             "sparse_threshold": [round(t, 2) for t in tau_full],
             "batch_frames": tb,
+            # The IALM runs on the low-resolution sketch (one run per channel, B/G/R); the lift and the
+            # robust refit that follow are single passes, not iterations.
+            "ialm": {
+                "iterations_per_channel": ialm_iters,
+                "final_residual_per_channel": [None if r is None else round(float(r), 6) for r in ialm_res],
+                "tolerance": ialm_runs[0]["tolerance"],
+                "max_iter": ialm_runs[0]["max_iter"],
+                "converged_per_channel": [bool(r["converged"]) for r in ialm_runs],
+            },
             "timing": {**tm, "transmission_s": round(time.monotonic() - t_s, 2)},
         },
     }
@@ -3670,14 +3727,19 @@ def run_b1_homography_rpca(
     log: Callable[[str], None] | None = None,
     decode_report: dict[str, Any] | None = None,
     geometry: dict[str, Any] | None = None,
+    warnings: list[str] | None = None,
 ) -> tuple[list[dict[str, Any]], Path, FrameStore, float, FrameStore]:
     """Returns (artifacts, keyframe_dir, rpca_frames, out_fps, stabilized_frames).
 
     Both frame sequences are FrameStores (list-like, RAM or disk-backed). stabilized_frames are
     the exact uint8 frames encoded to stabilized_mirror.mp4; downstream branches read them
-    instead of re-decoding the lossy H.264 file. rpca_frames is empty unless need_rpca and
-    keep_rpca_frames. `decode_report`, when given, receives the source decode summary (decoder,
-    frame counts, decode_complete, missing frames, warning); an incomplete decode is also logged."""
+    instead of re-decoding the lossy H.264 file. rpca_frames holds the PURE low-rank frames L_t
+    (no transmission mix, no contrast enhancement; the same pixels as `b1_rpca`) and is empty unless
+    need_rpca and keep_rpca_frames. The enhanced display version (`b1_display`, EXPLORATORY) is
+    written as its own artifact and is never returned or consumed. `decode_report`, when given,
+    receives the source decode summary (decoder, frame counts, decode_complete, missing frames,
+    warning); an incomplete decode is also logged. `warnings`, when given, receives separation
+    warnings (fewer than B1_MIN_SEPARATION_FRAMES frames)."""
     out_dir.mkdir(parents=True, exist_ok=True)
     kf_dir = out_dir / "keyframes"
     kf_dir.mkdir(exist_ok=True)
@@ -3789,6 +3851,17 @@ def run_b1_homography_rpca(
         cv2.imwrite(str(kf_dir / "kf_00_rpca_lowrank.png"), stab[T_n // 2])
         return artifacts, kf_dir, FrameStore(frames=[]), out_fps, stab
 
+    sep_warning: str | None = None
+    if T_n < B1_MIN_SEPARATION_FRAMES:
+        sep_warning = (
+            f"B1 has only {T_n} frame(s) (fewer than {B1_MIN_SEPARATION_FRAMES}): the low-rank / sparse "
+            "separation is not meaningful. A short clip cannot distinguish a static scene from a "
+            "slowly changing one, so b1_rpca and b1_sparse must not be read as separated layers."
+        )
+        say(f"WARNING: {sep_warning}")
+        if warnings is not None:
+            warnings.append(sep_warning)
+
     median_img = None
     if emit_rpca_artifacts or T_n < 3:
         t_med = time.monotonic()
@@ -3797,7 +3870,9 @@ def run_b1_homography_rpca(
 
     model: dict[str, Any] | None = None
     if T_n >= 3:
-        model = sketch_lift_rpca(stab, aligner.sketch, lambda_scale, cancel_check)  # type: ignore[arg-type]
+        model = sketch_lift_rpca(
+            stab, aligner.sketch, lambda_scale, cancel_check, want_display=emit_rpca_artifacts  # type: ignore[arg-type]
+        )
         sw, sh = aligner.sketch_size
         model["info"]["sketch_px"] = [sw, sh]
         rpca_u8 = model["rpca_u8"]
@@ -3812,21 +3887,24 @@ def run_b1_homography_rpca(
     timings["median_rpca_s"] = round(time.monotonic() - t_phase, 1)
     t_phase = time.monotonic()
 
-    rpca_part = (0.55 * rpca_u8.astype(np.float32)).reshape(-1, 3)  # type: ignore[union-attr]
+    # b1_display only: 0.55 * (darkest-45% mean) + 0.45 * L, then CLAHE on lightness.
+    rpca_part = (0.55 * rpca_u8.astype(np.float32)).reshape(-1, 3) if emit_rpca_artifacts else None  # type: ignore[union-attr]
     rpca_out = StreamedOutput(
-        out_dir / "rpca_lowrank_lifted.mp4" if emit_rpca_artifacts else None,
+        out_dir / "rpca_lowrank.mp4" if emit_rpca_artifacts else None,
         out_fps,
         T_n,
         store=planner.new_store("rpca", T_n, rect_h, rect_w) if keep_rpca_frames else None,
     )
+    display_out = StreamedOutput(out_dir / "rpca_display_enhanced.mp4", out_fps, T_n) if emit_rpca_artifacts else None
     sparse_out = (
         StreamedOutput(out_dir / "rpca_reflection_residual.mp4", out_fps, T_n) if emit_rpca_artifacts else None
     )
     P = rect_w * rect_h
     tls = threading.local()
 
-    def render(t: int) -> tuple[np.ndarray, np.ndarray | None]:
-        """Transmission frame t and its sparse residual, straight from the factorised model."""
+    def render(t: int) -> tuple[np.ndarray, np.ndarray | None, np.ndarray | None]:
+        """(pure low-rank frame L_t, enhanced display frame or None, sparse residual or None), straight
+        from the factorised model. L_t is only rounded to uint8: nothing is mixed in or stretched."""
         if not hasattr(tls, "clahe"):
             tls.clahe = cv2.createCLAHE(clipLimit=clahe_clip, tileGridSize=(8, 8))
         # In-place arithmetic keeps each task at ~3 float frames.
@@ -3837,13 +3915,15 @@ def run_b1_homography_rpca(
                 Lt[:, c] = model["A"][c] @ model["Q"][c][t]
         else:
             Lt = F.copy()
-        blend = Lt * np.float32(0.45)
-        blend += rpca_part
-        np.clip(blend, 0, 255, out=blend)
-        f_lab = cv2.cvtColor(blend.astype(np.uint8).reshape(rect_h, rect_w, 3), cv2.COLOR_BGR2LAB)
-        del blend
-        f_lab[:, :, 0] = tls.clahe.apply(f_lab[:, :, 0])
-        lifted = cv2.cvtColor(f_lab, cv2.COLOR_LAB2BGR)
+        lifted = None
+        if display_out is not None:
+            blend = Lt * np.float32(0.45)
+            blend += rpca_part
+            np.clip(blend, 0, 255, out=blend)
+            f_lab = cv2.cvtColor(blend.astype(np.uint8).reshape(rect_h, rect_w, 3), cv2.COLOR_BGR2LAB)
+            del blend
+            f_lab[:, :, 0] = tls.clahe.apply(f_lab[:, :, 0])
+            lifted = cv2.cvtColor(f_lab, cv2.COLOR_LAB2BGR)
         vis = None
         if sparse_out is not None:
             if model is not None:
@@ -3856,12 +3936,16 @@ def run_b1_homography_rpca(
                 vis = F.astype(np.uint8).reshape(rect_h, rect_w, 3)
             else:
                 vis = np.zeros((rect_h, rect_w, 3), dtype=np.uint8)
-        return lifted, vis
+        Lt += np.float32(0.5)  # round to nearest
+        np.clip(Lt, 0, 255, out=Lt)
+        return Lt.astype(np.uint8).reshape(rect_h, rect_w, 3), lifted, vis
 
-    def emit(res: tuple[np.ndarray, np.ndarray | None]) -> None:
+    def emit(res: tuple[np.ndarray, np.ndarray | None, np.ndarray | None]) -> None:
         rpca_out.add(res[0])
+        if display_out is not None:
+            display_out.add(res[1])  # type: ignore[arg-type]
         if sparse_out is not None:
-            sparse_out.add(res[1])  # type: ignore[arg-type]
+            sparse_out.add(res[2])  # type: ignore[arg-type]
 
     out_pool = OrderedPool()
     try:
@@ -3872,10 +3956,13 @@ def run_b1_homography_rpca(
                 emit(res)
         for res in out_pool.drain():
             emit(res)
-        rpca_vid, rpca_lifted, rpca_store = rpca_out.finish()
+        rpca_vid, rpca_low, rpca_store = rpca_out.finish()
+        display_vid, display_mid, _ = display_out.finish() if display_out is not None else (None, None, None)
         sparse_vid, sparse_mid, _ = sparse_out.finish() if sparse_out is not None else (None, None, None)
     except BaseException:
         rpca_out.abort()
+        if display_out is not None:
+            display_out.abort()
         if sparse_out is not None:
             sparse_out.abort()
         raise
@@ -3887,16 +3974,44 @@ def run_b1_homography_rpca(
         f"B1 timing: decode+align+encode {timings['decode_align_encode_s']} s, median+RPCA "
         f"{timings['median_rpca_s']} s, output videos {timings['output_videos_s']} s."
     )
-    cv2.imwrite(str(kf_dir / "kf_00_rpca_lowrank.png"), rpca_lifted)
+    # kf_00 is what B3 and B5 take as their still: the pure low-rank frame, not the display version.
+    cv2.imwrite(str(kf_dir / "kf_00_rpca_lowrank.png"), rpca_low)
     for rank, (_, fi) in enumerate(sorted(aligner.sharpness, reverse=True)[:4], start=1):
         cv2.imwrite(str(kf_dir / f"kf_{rank:02d}_frame{fi:04d}.png"), stab[fi])
 
-    rpca_lifted_path = out_dir / "rpca_lowrank_lifted.png"
-    cv2.imwrite(str(rpca_lifted_path), rpca_lifted)
+    rpca_low_path = out_dir / "rpca_lowrank.png"
+    cv2.imwrite(str(rpca_low_path), rpca_low)
+    ialm = model["info"]["ialm"] if model is not None else None
     rpca_metrics = {
         "alignment": align_metrics,
         "rpca": model["info"] if model is not None else {"method": "median (fewer than 3 frames)"},
         "timing": timings,
+        # Gray level that maps to 255 in the sparse-residual video (99th percentile of |S|).
+        "residual_scale": round(float(model["p99"]), 3) if model is not None else None,
+        # Convergence of the IALM solve on the low-resolution sketch (worst channel). The full-resolution
+        # lift and robust refit are single passes and have no convergence criterion.
+        "iterations": max(ialm["iterations_per_channel"]) if ialm else 0,
+        "converged": all(ialm["converged_per_channel"]) if ialm else False,
+        "final_residual": (
+            max(r for r in ialm["final_residual_per_channel"] if r is not None) if ialm and any(
+                r is not None for r in ialm["final_residual_per_channel"]) else None
+        ),
+        "tolerance": ialm["tolerance"] if ialm else None,
+        "max_iter": ialm["max_iter"] if ialm else None,
+        "low_rank_frame": "pure L_t = A Q_t: no transmission mix, no CLAHE or contrast stretch",
+        "residual_label": B1_RESIDUAL_LABEL,
+        "separation_meaningful": sep_warning is None and model is not None,
+    }
+    if sep_warning is not None:
+        rpca_metrics["warning"] = sep_warning
+    display_metrics = {
+        "enhancement": (
+            "EXPLORATORY display enhancement of the low-rank frame: 0.45*L + 0.55*mean of the darkest 45% of "
+            f"L over the anchor frames, then CLAHE on lightness (clip {clahe_clip}). Contrast and colour are "
+            "altered; not evidence of separation."
+        ),
+        "consumed_by": "no analysis branch",
+        "alignment": align_metrics,
     }
 
     if emit_rpca_artifacts:
@@ -3905,24 +4020,27 @@ def run_b1_homography_rpca(
         aligner.sum = aligner.sumsq = None  # type: ignore[assignment]
         var_norm = cv2.normalize(var_map, None, 0, 255, cv2.NORM_MINMAX).astype(np.uint8)
         var_heat = cv2.applyColorMap(var_norm, cv2.COLORMAP_INFERNO)
-        for art_id, fname, arr, title, vid_path in [
-            ("b1_mean", "temporal_mean.png", mean_img, "B1 · Temporal Mean Stack (float64 accumulation)", None),
-            ("b1_median", "temporal_median.png", median_img, "B1 · Exact Temporal Median Stack", None),
-            ("b1_rpca", "rpca_lowrank_lifted.png", rpca_lifted, "B1 · RPCA Low-Rank Transmission (Video)", rpca_vid),
-            ("b1_sparse", "rpca_reflection_residual.png", sparse_mid, "B1 · Separated Reflection Residual (Video)", sparse_vid),
-            ("b1_var", "residual_variance_heatmap.png", var_heat, "B1 · Temporal Reflection Variance Heatmap", None),
+        for art_id, fname, arr, title, vid_path, tier in [
+            ("b1_mean", "temporal_mean.png", mean_img, "B1 · Temporal Mean Stack (float64 accumulation)", None, "FORENSIC"),
+            ("b1_median", "temporal_median.png", median_img, "B1 · Exact Temporal Median Stack", None, "FORENSIC"),
+            ("b1_rpca", "rpca_lowrank.png", rpca_low, "B1 · RPCA Low-Rank Frame L (Video, no enhancement)", rpca_vid, "FORENSIC"),
+            ("b1_sparse", "rpca_sparse_residual.png", sparse_mid, f"B1 · {B1_RESIDUAL_LABEL} (Video)", sparse_vid, "FORENSIC"),
+            ("b1_display", "rpca_display_enhanced.png", display_mid, "B1 · Enhanced display [EXPLORATORY enhancement, not separation] (Video)", display_vid, "EXPLORATORY"),
+            ("b1_var", "residual_variance_heatmap.png", var_heat, "B1 · Temporal Reflection Variance Heatmap", None, "FORENSIC"),
         ]:
             p = out_dir / fname
             cv2.imwrite(str(p), arr)
             item: dict[str, Any] = {
                 "id": art_id,
                 "branch": "B1_HOMOGRAPHY_RPCA",
-                "tier": "FORENSIC",
+                "tier": tier,
                 "title": title,
                 "path": p,
             }
             if art_id in ("b1_rpca", "b1_sparse"):
                 item["metrics"] = rpca_metrics
+            elif art_id == "b1_display":
+                item["metrics"] = display_metrics
             if vid_path is not None:
                 item["video_path"] = vid_path
             artifacts.append(item)
@@ -5608,20 +5726,18 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 "B4_MULTIFRAME_SR",
                 "B5_WINDOWSEAT",
                 "B6_UNCERTAINTY_MAP",
-                "B7_SPECTRAL_CHROMA",
-                "B9_LENS_GLINT",
             )
-        )
+        )  # B7 and B9 read the stabilised frames, not RPCA output
         keep_rpca = need_rpca and any(
             b in req.branches
-            for b in ("B3_RETINEXFORMER", "B4_MULTIFRAME_SR", "B5_WINDOWSEAT", "B6_UNCERTAINTY_MAP",
-                      "B7_SPECTRAL_CHROMA", "B9_LENS_GLINT")
+            for b in ("B3_RETINEXFORMER", "B4_MULTIFRAME_SR", "B5_WINDOWSEAT", "B6_UNCERTAINTY_MAP")
         )
         want_b6 = "B6_UNCERTAINTY_MAP" in req.branches
         log_step(f"Executing B1 Stabilization & RPCA {range_label} ({mask_label})...", 15)
         b1_dir = branches_root / "B1_homography_rpca"
         source_decode: dict[str, Any] = {}
         b1_geometry: dict[str, Any] = {}
+        b1_warnings: list[str] = []
         with stage("B1 stabilization + RPCA") as st:
             artifacts, kf_dir, rpca_vid_frames, out_fps, stab_frames = run_b1_homography_rpca(
                 video_path,
@@ -5641,10 +5757,11 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 log=log_note,
                 decode_report=source_decode,
                 geometry=b1_geometry,
+                warnings=b1_warnings,
             )
         log_note(st.summary())
         stab_vid = b1_dir / "stabilized_mirror.mp4"
-        rpca_lifted = b1_dir / "rpca_lowrank_lifted.png"
+        rpca_lifted = b1_dir / "rpca_lowrank.png"  # the pure low-rank frame (name kept for B6 below)
         raw_ref = b1_dir / "raw_reference.png"
 
         if "B2_OPTICAL_FLOW" in req.branches:
@@ -5744,7 +5861,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             with stage("B7 spectral chroma") as st:
                 artifacts.extend(
                     run_b7_spectral_chroma(
-                        rpca_vid_frames,
+                        stab_frames,
                         branches_root / "B7_spectral_chroma",
                         req.params,
                         fps=out_fps,
@@ -5774,7 +5891,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             with stage("B9 lens glint") as st:
                 artifacts.extend(
                     run_b9_lens_glint(
-                        rpca_vid_frames,
+                        stab_frames,
                         branches_root / "B9_lens_glint",
                         req.params,
                         fps=out_fps,
@@ -5838,7 +5955,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 artifacts.append(sheet_art)
 
         if "OUT_COMPOSITE_VID" in req.branches:
-            rpca_vid = b1_dir / "rpca_lowrank_lifted.mp4"
+            rpca_vid = b1_dir / "rpca_lowrank.mp4"
             ret_vid = branches_root / "B3_retinexformer" / "retinex_lifted.mp4"
             flow_vid = branches_root / "B2_optical_flow" / "optical_flow_h264.mp4"
             extra_vid = next(
@@ -5897,6 +6014,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             "source_decode": source_decode,
             "branch_errors": branch_errors,
             "branch_skips": branch_skips,
+            "warnings": b1_warnings,
             "time_range_sec": {
                 "start": req.start_sec,
                 "end": req.end_sec,
