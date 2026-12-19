@@ -115,7 +115,7 @@ test('an upload overtaken by a newer one writes nothing', async () => {
 });
 
 test('a backend analysis that arrives after a newer upload is dropped', async () => {
-  const ctx = page('uploadAndAnalyzeOnPythonBackend', 'applyPythonAnalyzeResponse');
+  const ctx = page('uploadAndAnalyzeOnPythonBackend', 'uploadAndAnalyzeOnPythonBackendInner', 'applyPythonAnalyzeResponse');
   const response = deferred();
   Object.assign(ctx, {
     URLSearchParams,
@@ -186,7 +186,7 @@ test('manifest framerate is synthetic only for the synthetic clip', () => {
 
 for (const outcome of ['reply', 'failure']) {
   test(`a late ROI re-scan ${outcome} is ignored after a new upload`, async () => {
-    const ctx = page('reanalyzeCurrentRoi');
+    const ctx = page('reanalyzeCurrentRoi', 'backendTrimRange');
     const response = deferred();
     const shown = [];
     Object.assign(ctx, {

@@ -38,7 +38,7 @@ def test_intact_bundle_matches_manifest_paths_and_hashes(M, client, tmp_path):
             assert art["video_rel_path"] in names
             assert _sha(zf.read(art["video_rel_path"])) == art["video_sha256"]
     sums = dict(line.split("  ", 1)[::-1] for line in zf.read("CHECKSUMS.sha256").decode().splitlines())
-    for name in names - {"CHECKSUMS.sha256", "manifest.sha256"}:
+    for name in names - {"CHECKSUMS.sha256", "manifest.sha256", "verify_bundle.py"}:
         assert sums[name] == _sha(zf.read(name))
     assert zf.read("manifest.sha256").decode().split()[0] == _sha(zf.read("manifest.json"))
     src = json.loads(zf.read("source_integrity.json"))
@@ -105,7 +105,8 @@ def test_earlier_job_manifests_stay_in_the_bundle(M, client, tmp_path):
         if client.get(f"/api/jobs/{job2}").json()["status"] not in ("queued", "running"):
             break
         time.sleep(0.05)
-    zf = zipfile.ZipFile(io.BytesIO(_bundle(client, manifest["run_id"]).content))
+    # T1.8: the default bundle covers the latest job only; scope=all archives every job.
+    zf = zipfile.ZipFile(io.BytesIO(_bundle(client, manifest["run_id"], scope="all").content))
     names = set(zf.namelist())
     assert {f"02_jobs/{manifest['job_id']}/manifest.json", f"02_jobs/{job2}/manifest.json"} <= names
     # Both jobs' artifacts are verified and bundled.

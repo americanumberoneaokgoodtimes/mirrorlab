@@ -165,8 +165,21 @@ def test_b8_automatic_applies_the_signed_offset_and_records_evidence(M, tmp_path
     assert (m["dx"], m["dy"]) == (-12, 6)
     assert m["source"] == "automatic" and m["auto_detected"] is True
     assert 0.0 < m["confidence"] < 1.0 and m["direction_ambiguous"] is False
-    # measured: the filter lowers levels by roughly a / (1 + a) = 0.18 at the default a = 0.22
-    assert -0.25 < m["mean_level_change"] < -0.10
+    # alpha is the amplitude measured from the autocorrelation peak ("Auto alpha"), not the 0.22 slider default
+    assert m["alpha_source"] == "estimated" and m["alpha"] == pytest.approx(m["estimate"]["alpha_est"], abs=1e-6)
+    # measured: the filter lowers levels by roughly a / (1 + a)
+    a = m["alpha"]
+    assert abs(m["mean_level_change"] + a / (1 + a)) < 0.06
+
+
+def test_b8_alpha_auto_off_keeps_the_slider_value(M, tmp_path):
+    items, skips, _ = run_b8(M, tmp_path, "ghost_m12_6", {"b8_alpha_auto": False, "b8_alpha": 0.3})
+    m = items[0]["metrics"]
+    assert m["alpha"] == 0.3 and m["alpha_source"] == "manual"
+
+
+def test_ring_grows_with_width_but_is_capped(M):
+    assert [M.ghost_ring_hi(w) for w in (96, 480, 560, 640, 2000)] == [24, 24, 28, 32, 48]
 
 
 @pytest.mark.parametrize("name", ["plain", "blur2_plain"])

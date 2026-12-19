@@ -27,7 +27,8 @@ const oldArtifact = () => ({ id: 'old', dataUrl: 'blob:old', isObjectUrl: true, 
 function page(...names) {
   const ctx = loadPage('resetUploadState', 'clearArtifactsAndRevokeUrls', 'revokeArtifactUrls',
     'snapshotSource', 'sourceFpsProvenance', 'isImageSource', 'assertSameSource', 'setRunActive',
-    'publishRunResults', ...names);
+    'publishRunResults', 'backendTrimRange', 'MANIFEST_SCHEMA', 'MANIFEST_COMMON_KEYS',
+    'B1_BEZEL_RING_PX', 'B1_ANCHOR_MIN_TEXTURE', 'resolveB1Anchor', 'anchorTexture', 'buildAnchorMaskUint8', ...names);
   const els = {};
   const revoked = [];
   const shown = [];
@@ -49,7 +50,7 @@ function page(...names) {
       frames: [frame(), frame()], frameTimes: [0, 0.04], fps: 25, width: 4, height: 4,
       nativeWidth: 4, nativeHeight: 4, trimStartIdx: 0, trimEndIdx: 1, totalDurationSec: 0.04,
       roiQuad: [[0, 0], [3, 0], [3, 3], [0, 3]], pythonRunId: null,
-      artifacts: [oldArtifact()], manifest: { run_id: 'previous' },
+      artifacts: [oldArtifact()], manifest: { run_id: 'previous' }, exportLog: [],
     },
   });
   return ctx;
@@ -70,7 +71,7 @@ function browserRun(stateExtra = {}) {
     roiCropBox: () => ({ x: 0, y: 0, w: 4, h: 4 }),
     fmtBytes: (n) => `${n}B`,
     RAM_WARN_FRACTION: 0.7,
-    APP_VERSION: 'test', SHA256_HASH_IMPL: 'test-impl',
+    APP_VERSION: 'test', SHA256_HASH_IMPL: 'test-impl', subtleSha256State: { used: false },
     navigator: {},
     window: {},
     ImageData: class { constructor(data, w, h) { Object.assign(this, { data, width: w, height: h }); } },
@@ -93,7 +94,7 @@ test('a source snapshot does not follow later changes to the state', () => {
   });
 
   assert.deepEqual({ ...snap }, {
-    sha256: SHA_A, fileName: 'a.avi', fps: 25, fpsOrigin: 'container', decode: null, sourceMode: 'upload', generation: 0,
+    sha256: SHA_A, fileName: 'a.avi', fps: 25, fpsOrigin: 'container', decode: null, capture: null, sourceMode: 'upload', generation: 0,
   });
 });
 
@@ -183,7 +184,7 @@ test('controls that load another source are disabled while a run is active', asy
 
 for (const when of ['polling', 'asset download']) {
   test(`a Python-engine run overtaken during ${when} publishes nothing`, async () => {
-    const ctx = page('runSelectedBranches', 'runPipelineOnPythonBackend');
+    const ctx = page('runSelectedBranches', 'runPipelineOnPythonBackend', 'buildPythonRunArtifacts');
     const gate = deferred();
     const job = {
       status: 'completed', logs: [], manifest: {
@@ -297,4 +298,27 @@ test('the synthetic clip has no frames to run on until its hash is known', async
   await run;
   assert.equal(ctx.state.frames.length, 28);
   assert.equal(ctx.state.uploadedSha, SHA_B);
+});
+
+test('the browser manifest carries every key of the shared manifest schema', async () => {
+  const { ctx, reply, run } = browserRun();
+  await flush();
+  reply();
+  await run;
+  const m = ctx.state.manifest;
+  const missing = [...ctx.MANIFEST_COMMON_KEYS].filter((k) => !(k in m));
+  assert.deepEqual(missing, []);
+  assert.equal(m.manifest_schema, ctx.MANIFEST_SCHEMA);
+  assert.deepEqual([...m.branch_errors], []);
+  assert.equal(m.source_integrity.status, 'not_rechecked');
+  assert.deepEqual([...m.export_audit_log], []);
+});
+
+test('exports made earlier for the same source are listed in the run manifest, others are not', async () => {
+  const { ctx, reply, run } = browserRun();
+  ctx.state.exportLog.push({ file_name: 'mine.webm', source_sha256: SHA_A }, { file_name: 'other.webm', source_sha256: SHA_B });
+  await flush();
+  reply();
+  await run;
+  assert.deepEqual([...ctx.state.manifest.export_audit_log].map((e) => e.file_name), ['mine.webm']);
 });

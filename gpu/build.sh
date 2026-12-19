@@ -24,6 +24,11 @@ done
 # libvulkan.so.1 would be picked up via RUNPATH). At run time the server also sets LD_LIBRARY_PATH=/system/lib64
 # so Android's loader (which finds the Adreno driver) is used; Termux's own loader only exposes
 # llvmpipe.
-clang -O2 -Wall -Wextra -Wno-unused-parameter -o mirrorlab-gpu mirrorlab_gpu.c \
-  -I"$T/include" /system/lib64/libvulkan.so
+if [ -f /system/lib64/libvulkan.so ]; then
+  clang -O2 -Wall -Wextra -Wno-unused-parameter -o mirrorlab-gpu mirrorlab_gpu.c \
+    -I"$T/include" /system/lib64/libvulkan.so
+else
+  # Desktop Linux (untested here): link the distribution's loader; needs libvulkan-dev and glslc.
+  ${CC:-cc} -O2 -Wall -Wextra -Wno-unused-parameter -o mirrorlab-gpu mirrorlab_gpu.c -lvulkan
+fi
 echo "built: $HERE/mirrorlab-gpu (+ b4post_0..2.spv)"

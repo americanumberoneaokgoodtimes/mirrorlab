@@ -25,6 +25,7 @@ optional but recommended.
 | `--api-token` | `MIRRORLAB_API_TOKEN` | none |
 | `--max-runs-gb` | `MIRRORLAB_MAX_RUNS_GB` | see `--help` |
 | `--cors-origins` | `MIRRORLAB_CORS_ORIGINS` | localhost and 127.0.0.1 on the bound port |
+| `--no-auto-install` | `MIRRORLAB_AUTO_INSTALL=0` | off; by default a missing core package is installed from PyPI when the script starts (into `.mirrorlab-venv` if the system Python is externally managed). With this flag the script exits and prints the pip command |
 | `--allow-file-origin` | | off; adds origin `null` so `index.html` opened as a file (or a sandboxed iframe) can use the API |
 | `--max-concurrent-jobs` | | `1` |
 

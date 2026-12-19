@@ -1,0 +1,35 @@
+"""T2.7: the pre-decode RAM estimate follows the trim range and no longer returns zero for raw MJPEG."""
+
+import numpy as np
+from conftest import write_video
+
+
+def test_time_range_limits_the_estimated_frames(M, tmp_path):
+    video = write_video(M, tmp_path / "clip.avi", n=60, fps=10, w=160, h=120)  # 6 s
+    full = M.estimate_decode_bytes(video, 0 or M.MAX_ANALYSIS_FRAMES, 1, None, None)
+    trimmed = M.estimate_decode_bytes(video, M.MAX_ANALYSIS_FRAMES, 1, None, None, start_sec=1.0, end_sec=2.0)
+    assert full[3] == 60
+    assert trimmed[3] == 11  # frames 10..20 inclusive
+    assert trimmed[0] < full[0]
+    assert (trimmed[1], trimmed[2]) == (160, 120)
+
+
+def test_end_beyond_the_clip_is_clamped(M, tmp_path):
+    video = write_video(M, tmp_path / "clip.avi", n=20, fps=10)
+    est = M.estimate_decode_bytes(video, M.MAX_ANALYSIS_FRAMES, 1, None, None, start_sec=0.0, end_sec=999.0)
+    assert est[3] == 20
+
+
+def test_raw_mjpeg_is_estimated_not_skipped(M, tmp_path):
+    rng = np.random.default_rng(1)
+    path = tmp_path / "clip.mjpg"
+    with open(path, "wb") as fh:
+        for i in range(12):
+            frame = rng.integers(0, 256, (96, 128, 3), dtype=np.uint8)
+            ok, buf = M.cv2.imencode(".jpg", frame)
+            assert ok
+            fh.write(buf.tobytes())
+    need, w, h, n = M.estimate_decode_bytes(path, M.MAX_ANALYSIS_FRAMES, 1, None, None)
+    assert (w, h) == (128, 96)
+    assert need > 0
+    assert 8 <= n <= 16  # extrapolated from the mean slice size

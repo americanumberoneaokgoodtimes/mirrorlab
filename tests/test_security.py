@@ -81,3 +81,22 @@ def test_foreign_origin_head_artifact_and_health_post(client):
 def test_host_header_forms(client):
     assert client.get("/api/health", headers={"Host": "localhost."}).status_code == 400
     assert client.get("/api/health", headers={"Host": "[::1]:8000"}).status_code == 200
+
+
+def test_chunked_oversize_upload_returns_413_not_500(M, client, monkeypatch):
+    """T1.1: a body over the limit with no honest Content-Length must give 413 JSON, not a 500."""
+    monkeypatch.setattr(M, "MAX_UPLOAD_BYTES", 1000)
+    monkeypatch.setattr(M, "UPLOAD_FORM_OVERHEAD_BYTES", 0)
+
+    boundary = "mlboundary"
+
+    def chunks():
+        yield (f'--{boundary}\r\nContent-Disposition: form-data; name="file"; filename="a.avi"\r\n'
+               "Content-Type: video/x-msvideo\r\n\r\n").encode()
+        for _ in range(5):
+            yield b"x" * 600
+        yield f"\r\n--{boundary}--\r\n".encode()
+
+    r = client.post("/api/analyze", content=chunks(), headers={"content-type": f"multipart/form-data; boundary={boundary}"})
+    assert r.status_code == 413
+    assert "exceeds" in r.json()["detail"]

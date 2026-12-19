@@ -271,3 +271,18 @@ def test_limits_state_arc_hits_and_the_report_cap(M, tmp_path):
     assert "several arc hits" in m["limits"] and "not a lens count" in m["limits"]
     assert "At most 8 candidates" in m["limits"]
     assert m["cap_reached"] is False and m["candidates_omitted"] == 0
+
+
+def test_cavity_not_masked_by_larger_colour_halo(M, tmp_path):
+    """T1.3: colour at a larger radius must not replace the luminance contrast of a real dark cavity."""
+    clip = noise_clip(sigma=2.0)
+    yy, xx = np.mgrid[0:H, 0:W]
+    d = np.hypot(xx - CX, yy - CY)
+    bgr = np.array([40.0, 160.0, 255.0])
+    bgr = bgr * (128.0 / (0.114 * bgr[0] + 0.587 * bgr[1] + 0.299 * bgr[2]))
+    clip[:, (d > 14) & (d <= 26), :] = np.clip(bgr, 0, 255)  # colourful, luminance-neutral halo
+    clip[:, d <= 6, :] = 100.0  # dark cavity
+    m = run(M, tmp_path, clip)
+    assert m["candidate_count"] >= 1, m
+    c = m["candidates"][0]
+    assert abs(c["x"] - CX) <= 4 and abs(c["y"] - CY) <= 4

@@ -139,7 +139,10 @@ test('browser B8 automatic: signed offset, evidence and the measured level chang
   const m = b8.metrics;
   assert.deepEqual([m.dx, m.dy, m.source, m.auto_detected], [-12, 6, 'automatic', true]);
   assert.ok(m.confidence > 0 && m.confidence < 1);
-  assert.ok(m.mean_level_change < -0.10 && m.mean_level_change > -0.25, m.mean_level_change);
+  // alpha is the measured amplitude ("Auto alpha"), and the level drops by about a / (1 + a)
+  assert.equal(m.alpha_source, 'estimated');
+  assert.equal(m.alpha, m.estimate.alpha_est);
+  assert.ok(Math.abs(m.mean_level_change + m.alpha / (1 + m.alpha)) < 0.06, m.mean_level_change);
   assert.equal(m.engine, 'browser');
 });
 

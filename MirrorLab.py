@@ -27,6 +27,7 @@ from __future__ import annotations
 import argparse
 import atexit
 import base64
+import concurrent.futures
 import contextlib
 import functools
 import hashlib
@@ -37,6 +38,7 @@ import inspect
 import json
 import logging
 import math
+import gc
 import mmap
 import os
 import platform
@@ -66,11 +68,124 @@ if (
     os.environ["OPENBLAS_CORETYPE"] = "ARMV8"
     _OPENBLAS_FORCED = True
 
+# ------------------------------------------------------------------------------
+# Dependency bootstrap. Run as a script (`python MirrorLab.py`), a missing core package is installed
+# from PyPI instead of failing with ImportError. Imports of this file as a module (tests, `uvicorn
+# MirrorLab:app`) never install anything. Opt out with --no-auto-install or MIRRORLAB_AUTO_INSTALL=0.
+# Heavy GPU extras (torch, torchvision, einops, huggingface-hub) are never installed automatically.
+# ------------------------------------------------------------------------------
+# (importable module name(s), pip requirement)
+_CORE_DEPS = (
+    (("cv2",), "opencv-python-headless"),
+    (("numpy",), "numpy"),
+    (("PIL",), "pillow"),
+    (("pydantic",), "pydantic"),
+    (("fastapi",), "fastapi"),
+    (("uvicorn",), "uvicorn"),
+    (("python_multipart", "multipart"), "python-multipart"),
+)
+_OPTIONAL_DEPS = ((("scipy",), "scipy"),)  # faster FFT for B8; the code falls back to NumPy without it
+_VENV_ENV = "MIRRORLAB_BOOTSTRAPPED"
+
+
+def _missing_deps(deps: tuple, python: str | None = None) -> list[str]:
+    """Pip requirements whose module cannot be found, in this interpreter or (with `python`) in another one."""
+    if python is None:
+        return [req for mods, req in deps if not any(importlib.util.find_spec(m) for m in mods)]
+    probe = (
+        "import importlib.util,sys\n"
+        "for mods, req in %r:\n"
+        "    if not any(importlib.util.find_spec(m) for m in mods): print(req)\n" % (tuple(deps),)
+    )
+    try:
+        res = subprocess.run([python, "-c", probe], capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError):
+        return [req for _, req in deps]
+    return res.stdout.split() if res.returncode == 0 else [req for _, req in deps]
+
+
+def _auto_install_enabled() -> bool:
+    if "--no-auto-install" in sys.argv[1:]:
+        return False
+    return os.environ.get("MIRRORLAB_AUTO_INSTALL", "1").strip().lower() not in ("0", "false", "no", "off")
+
+
+def _pip_install(python: str, reqs: list[str]) -> tuple[bool, str]:
+    cmd = [python, "-m", "pip", "install", "--disable-pip-version-check", "--no-input", *reqs]
+    print("MirrorLab: installing " + ", ".join(reqs) + " with: " + " ".join(cmd), file=sys.stderr, flush=True)
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    return res.returncode == 0, (res.stdout + res.stderr)[-1500:]
+
+
+def _bootstrap_dependencies() -> None:
+    missing = _missing_deps(_CORE_DEPS)
+    missing_opt = _missing_deps(_OPTIONAL_DEPS)
+    if not missing and not missing_opt:
+        return
+    manual = "pip install " + " ".join(missing + missing_opt)
+    if not missing:
+        # Only the optional package is absent: try quietly in this interpreter, never block startup on it.
+        if _auto_install_enabled() and os.environ.get(_VENV_ENV) != "1":
+            ok, _ = _pip_install(sys.executable, missing_opt)
+            if not ok:
+                print("MirrorLab: optional " + ", ".join(missing_opt) + " not installed; continuing without it.", file=sys.stderr)
+        return
+    if not _auto_install_enabled():
+        sys.exit("MirrorLab: missing packages: " + ", ".join(missing) + "\nInstall them with:  " + manual + "\n(auto-install is off)")
+    if os.environ.get(_VENV_ENV) == "1":
+        sys.exit("MirrorLab: still missing after the automatic install: " + ", ".join(missing) + "\nInstall them with:  " + manual)
+    print("MirrorLab: missing packages: " + ", ".join(missing) + ". Installing from PyPI (use --no-auto-install to refuse).", file=sys.stderr, flush=True)
+    in_venv = sys.prefix != getattr(sys, "base_prefix", sys.prefix)
+    if in_venv:
+        ok, tail = _pip_install(sys.executable, missing + missing_opt)
+        if not ok:  # the optional package may be the one that failed: retry without it
+            ok, tail = _pip_install(sys.executable, missing)
+        if not ok:
+            sys.exit("MirrorLab: automatic install failed:\n" + tail + "\nInstall them yourself:  " + manual)
+        os.environ[_VENV_ENV] = "1"
+        os.execv(sys.executable, [sys.executable, os.path.abspath(__file__), *sys.argv[1:]])
+    # A system interpreter is usually "externally managed" (PEP 668): install into a private venv that can still
+    # see the system packages, then restart inside it. The venv is reused on the next start.
+    here = Path(__file__).resolve().parent
+    candidates = [here / ".mirrorlab-venv", Path.home() / ".cache" / "mirrorlab" / "venv"]
+    venv_dir = None
+    for cand in candidates:
+        try:
+            cand.parent.mkdir(parents=True, exist_ok=True)
+            if os.access(cand.parent, os.W_OK):
+                venv_dir = cand
+                break
+        except OSError:
+            continue
+    if venv_dir is None:
+        sys.exit("MirrorLab: no writable place for a virtual environment.\nInstall them yourself:  " + manual)
+    vpy = str(venv_dir / "bin" / "python")
+    if not os.path.exists(vpy):
+        print("MirrorLab: creating a virtual environment in " + str(venv_dir), file=sys.stderr, flush=True)
+        res = subprocess.run([sys.executable, "-m", "venv", "--system-site-packages", str(venv_dir)], capture_output=True, text=True)
+        if res.returncode != 0:
+            sys.exit("MirrorLab: could not create a virtual environment:\n" + (res.stdout + res.stderr)[-800:] + "\nInstall them yourself:  " + manual)
+    need = _missing_deps(_CORE_DEPS, vpy)
+    need_opt = _missing_deps(_OPTIONAL_DEPS, vpy)
+    if need or need_opt:
+        ok, tail = _pip_install(vpy, need + need_opt)
+        if not ok and need_opt:
+            ok, tail = _pip_install(vpy, need) if need else (True, "")
+        if not ok:
+            sys.exit("MirrorLab: automatic install failed:\n" + tail + "\nInstall them yourself:  " + manual)
+    os.environ[_VENV_ENV] = "1"
+    print("MirrorLab: restarting inside " + str(venv_dir), file=sys.stderr, flush=True)
+    os.execv(vpy, [vpy, os.path.abspath(__file__), *sys.argv[1:]])
+
+
+if __name__ == "__main__":
+    _bootstrap_dependencies()
+
 import cv2
 import numpy as np
 import PIL
 import uvicorn
-from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Request, UploadFile
+from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
@@ -87,6 +202,8 @@ except ImportError:
 # Global Configuration, Security State & Logging
 # ==============================================================================
 APP_VERSION = "0.9.3"
+# Version of the manifest layout shared with the browser engine (index.html MANIFEST_SCHEMA); bump on a key change.
+MANIFEST_SCHEMA = 2
 IMAGE_EXTENSIONS = {".png", ".jpg", ".jpeg", ".bmp", ".tif", ".tiff", ".webp"}
 MJPEG_EXTENSIONS = {".mjpg", ".mjpeg"}
 KNOWN_BRANCHES = {
@@ -100,6 +217,8 @@ KNOWN_BRANCHES = {
     "B8_GHOST_DECONV",
     "B9_LENS_GLINT",
     "B10_TEMPORAL_AMP",
+    "B11_DARK_ENVELOPE",
+    "B12_IR_CHANNEL_ISO",
     "OUT_CONTACT_SHEET",
     "OUT_COMPOSITE_VID",
 }
@@ -128,13 +247,17 @@ BRANCH_METHODS_PYTHON: dict[str, str] = {
         "(IALM on a low-res sketch, streamed full-res robust low-rank fit)"
     ),
     "B2_OPTICAL_FLOW": "RAFT optical flow when torch is available, else Farneback",
-    "B3_RETINEXFORMER": "Retinexformer model when installed, else float32 MSRCR",
+    "B3_RETINEXFORMER": "Retinexformer model when installed, else float32 luminance multi-scale Retinex",
     "B4_MULTIFRAME_SR": "shared: temporal medians, bilinear 2x, bilateral 5, unsharp sigma 1.4",
     "B5_WINDOWSEAT": "WindowSeat model subprocess (exploratory)",
     "B8_GHOST_DECONV": "shared: Laplacian-autocorrelation signed 2-D offset with sparsity sign test, Wiener deconvolution (reg 0.015)",
+    "B11_DARK_ENVELOPE": "shared: per-pixel, per-channel nearest-rank low percentile over the stabilised 8-bit frames",
+    "B12_IR_CHANNEL_ISO": "shared: (R+B)/2-G magenta excess, raw R/G/B planes, BT.601 Cr/Cb, temporal std heat-map of the excess",
 }
 ENGINE_NOTES = [
     "B4 and B8 use the same method in the browser and Python engines (parity-tested within 3/255).",
+    "B12 uses the same per-pixel formulas in both engines (half rounds up); only the stabilised input differs.",
+    "B11 uses the same nearest-rank percentile in both engines, so equal stabilised frames give identical output (the engines still stabilise differently).",
     "B1, B2, B3 and B5 use different algorithms per engine; compare outputs only within one engine.",
     "B1 b1_rpca is the pure low-rank frame (no enhancement); b1_display is an EXPLORATORY contrast enhancement that no branch reads. B3, B4 and B5 read the low-rank frames; B2, B7, B8, B9 and B10 read the stabilised frames; B6 compares against the low-rank frames. The b1_sparse video is a sparse residual (reflections and moving objects), not a reflection layer.",
     "The pre-analysis ghost check is the same estimator in both engines but sees different pixels: the Python engine estimates on the rectified ROI (warped grayscale frames), the browser crops the ROI bounding box and masks it with the ROI quad, so its readout can differ. B8 uses the rectified frames in both. No evidence is not the same as no ghost: a faint or soft ghost can go undetected.",
@@ -175,6 +298,21 @@ if QUOTA_ACTION not in {"refuse", "prune"}:
 JOBS: dict[str, dict[str, Any]] = {}
 JOBS_LOCK = threading.Lock()
 JOB_SEMAPHORE = threading.Semaphore(1)
+JOB_SLOTS = 1  # worker threads of the job executor (= --max-concurrent-jobs); queued jobs wait in its queue
+_JOB_EXECUTOR: concurrent.futures.ThreadPoolExecutor | None = None
+_JOB_EXECUTOR_LOCK = threading.Lock()
+
+
+def _job_executor() -> concurrent.futures.ThreadPoolExecutor:
+    """Dedicated job threads. Queued jobs used to park on the web server's shared request threadpool, polling the
+    semaphore, so enough of them starved /api/health and /api/jobs/{id}; here they sit in an executor queue."""
+    global _JOB_EXECUTOR
+    with _JOB_EXECUTOR_LOCK:
+        if _JOB_EXECUTOR is None:
+            _JOB_EXECUTOR = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, JOB_SLOTS), thread_name_prefix="mirrorlab-job"
+            )
+        return _JOB_EXECUTOR
 _CACHED_FFMPEG_VERSION: str | None = None
 _HAS_FFMPEG: bool = shutil.which("ffmpeg") is not None
 _HAS_FFPROBE: bool = shutil.which("ffprobe") is not None
@@ -255,7 +393,7 @@ class RunRequest(BaseModel):
     @classmethod
     def validate_params(cls, v: dict[str, Any]) -> dict[str, Any]:
         # Reject bad numbers now rather than after the branches have run. null means "default".
-        integer_keys = {"frame_step", "b1_frames", "b8_dx", "b8_dy"}
+        integer_keys = {"frame_step", "b1_frames", "b5_max_frames", "b8_dx", "b8_dy"}
         numeric_keys = integer_keys | {
             "b1_clahe", "b1_lambda", "b2_gain", "b3_gamma", "b4_sharp", "b5_strength",
             "b7_boost", "b8_alpha", "b9_sensitivity", "b10_gain",
@@ -549,21 +687,82 @@ def ram_gate(need_bytes: float, what: str, suggestion: str) -> None:
         )
 
 
+def _probe_dims_fallback(path: Path) -> tuple[int, int, int, float | None]:
+    """(width, height, frame count, fps) for media OpenCV cannot open (raw MJPEG, HEVC...); zeros when unknown.
+    Raw MJPEG: decode the first JPEG of the file's head and extrapolate the count from the mean slice size.
+    Everything else: ffprobe."""
+    try:
+        if path.suffix.lower() in MJPEG_EXTENSIONS:
+            with open(path, "rb") as fh:
+                head = fh.read(16 << 20)
+            spans = index_mjpeg_slices(head, max_index=64)
+            if not spans:
+                return 0, 0, 0, None
+            im = cv2.imdecode(np.frombuffer(head[spans[0][0]:spans[0][1]], np.uint8), cv2.IMREAD_COLOR)
+            if im is None:
+                return 0, 0, 0, None
+            mean_slice = sum(e - s for s, e in spans) / len(spans)
+            total = int(path.stat().st_size / max(1.0, mean_slice))
+            return int(im.shape[1]), int(im.shape[0]), max(1, total), None
+        if not _HAS_FFPROBE:
+            return 0, 0, 0, None
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height,r_frame_rate,nb_frames,duration", "-of", "json", str(path)],
+            capture_output=True, text=True, check=False, timeout=20,
+        )
+        st = (json.loads(res.stdout).get("streams") or [{}])[0] if res.returncode == 0 else {}
+        w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+        num, _, den = str(st.get("r_frame_rate") or "").partition("/")
+        fps = float(num) / float(den or 1) if num and float(den or 1) > 0 else None
+        total = int(st.get("nb_frames") or 0)
+        if total <= 0 and fps and st.get("duration"):
+            total = int(float(st["duration"]) * fps)
+        return w, h, total, fps
+    except Exception as exc:
+        logger.info("RAM estimate probe failed for %s: %s", path.name, exc)
+        return 0, 0, 0, None
+
+
 def estimate_decode_bytes(
-    path: Path, max_frames: int, frame_step: int, start_frame: int | None, end_frame: int | None
+    path: Path,
+    max_frames: int,
+    frame_step: int,
+    start_frame: int | None,
+    end_frame: int | None,
+    start_sec: float | None = None,
+    end_sec: float | None = None,
+    source_fps: float | None = None,
 ) -> tuple[float, int, int, int]:
-    """Cheap pre-decode RAM estimate: (bytes, width, height, frames). Uses container metadata only."""
+    """Cheap pre-decode RAM estimate: (bytes, width, height, frames). Uses container metadata, then a probe
+    (ffprobe / first MJPEG slice) when OpenCV cannot open the file; a time range is converted to frames."""
     cap = cv2.VideoCapture(str(path))
     try:
         w = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0)
         h = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
         total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+        cap_fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
     finally:
         cap.release()
-    if w <= 0 or h <= 0:
-        return 0.0, 0, 0, 0
+    fps: float | None = cap_fps if cap_fps > 0 else None
+    if w <= 0 or h <= 0 or (total <= 0 and path.suffix.lower() in MJPEG_EXTENSIONS):
+        # OpenCV could not open the file, or opened a raw MJPEG stream without a frame count (it would be
+        # assumed to be MAX_ANALYSIS_FRAMES long): probe instead.
+        pw, ph, ptotal, probe_fps = _probe_dims_fallback(path)
+        if pw > 0 and ph > 0:
+            w, h, total = pw, ph, ptotal
+        fps = probe_fps or fps
+        if w <= 0 or h <= 0:
+            return 0.0, 0, 0, 0
+    fps = fps or (float(source_fps) if source_fps else None) or DEFAULT_ASSUMED_FPS
+    if start_frame is None and start_sec is not None:
+        start_frame = max(0, int(round(float(start_sec) * fps)))
+    if end_frame is None and end_sec is not None:
+        end_frame = max(0, int(round(float(end_sec) * fps)))
     s_f = start_frame or 0
     e_f = end_frame if end_frame is not None else (total - 1 if total > 0 else s_f + MAX_ANALYSIS_FRAMES)
+    if total > 0:
+        e_f = min(e_f, total - 1)
     n = max(1, (max(0, e_f - s_f) // max(1, frame_step)) + 1)
     n = min(n, max_frames if max_frames > 0 else MAX_ANALYSIS_FRAMES, MAX_ANALYSIS_FRAMES)
     # Streaming decode: frames in flight (prefetch queue + decoder + consumer), <=48 grayscale
@@ -596,6 +795,22 @@ ANALYSIS_RES_CAPS = {"native": (1920, 1080), "1280": (1280, 960), "960": (960, 7
 DEFAULT_ANALYSIS_RES = "native"  # rectified ROI keeps source resolution up to 1920x1080
 B4_MAX_W, B4_MAX_H = 2560, 1440  # B4 output cap; same constants in the browser engine
 
+# Preview mode (params["preview"] = true): a faster, NON-FORENSIC profile. The rectified ROI is capped at 960x720 and the
+# B1 ECC sub-pixel refinement is skipped. Every artifact is labelled EXPLORATORY and the job never replaces the run
+# manifest, so a preview can neither be bundled as evidence nor take the place of a sealed forensic result.
+PREVIEW_PROFILE = {"analysis_res": "960", "b1_subpixel": False}
+PREVIEW_NOTE = (
+    "NON-FORENSIC PREVIEW: rectified ROI capped at 960x720, B1 ECC sub-pixel refinement skipped. Not for evidence; "
+    "run again in Forensic mode before relying on any result."
+)
+
+
+def is_preview_manifest(path: Path) -> bool:
+    try:
+        return json.loads(path.read_text(encoding="utf-8")).get("mode") == "preview"
+    except (OSError, ValueError, AttributeError):
+        return False
+
 
 CPU_WORKERS = max(2, min(6, (os.cpu_count() or 4) - 1))  # OpenCV/numpy/BLAS release the GIL
 FRAME_WORKERS = max(2, min(4, CPU_WORKERS))  # per-frame pools: each task holds several frame buffers
@@ -614,15 +829,31 @@ def numeric_pool() -> Any:
         return _NUMERIC_POOL
 
 
+_FRAME_POOL: concurrent.futures.ThreadPoolExecutor | None = None
+_FRAME_POOL_LOCK = threading.Lock()
+
+
+def frame_pool() -> concurrent.futures.ThreadPoolExecutor:
+    """One process-wide thread pool for per-frame work. Every branch used to build and tear down its own executor
+    (and a job runs a dozen branches), spawning and joining OS threads each time. Work submitted here must not
+    itself wait on this pool (no nested OrderedPool use inside a frame function)."""
+    global _FRAME_POOL
+    with _FRAME_POOL_LOCK:
+        if _FRAME_POOL is None:
+            _FRAME_POOL = concurrent.futures.ThreadPoolExecutor(
+                max_workers=max(1, FRAME_WORKERS), thread_name_prefix="mirrorlab-frame"
+            )
+        return _FRAME_POOL
+
+
 class OrderedPool:
-    """Runs per-frame work on a thread pool but hands results back in submission order, with at
-    most workers+2 frames in flight (bounded memory, ordered output for encoders/stores)."""
+    """Runs per-frame work on the shared frame pool but hands results back in submission order, with at
+    most workers+2 frames in flight per OrderedPool (bounded memory, ordered output for encoders/stores)."""
 
     def __init__(self, workers: int = FRAME_WORKERS) -> None:
         from collections import deque
-        from concurrent.futures import ThreadPoolExecutor
 
-        self._ex = ThreadPoolExecutor(max_workers=max(1, workers), thread_name_prefix="mirrorlab-frame")
+        self._ex = frame_pool()
         self._pending: Any = deque()
         self._limit = max(2, workers + 2)
 
@@ -642,10 +873,11 @@ class OrderedPool:
         return out
 
     def shutdown(self) -> None:
-        for f in self._pending:
-            f.cancel()
+        # the pool is shared and stays up: drop what has not started, and wait for what has, so nothing of
+        # this branch is still running when its stores are closed
+        started = [f for f in self._pending if not f.cancel()]
         self._pending.clear()
-        self._ex.shutdown(wait=True)
+        concurrent.futures.wait(started)
 
 
 def release_heap_to_os() -> None:
@@ -870,18 +1102,48 @@ class FrameStore:
         idx = range(len(self)) if indices is None else indices
         return np.stack([self[i][y0:y1] for i in idx])
 
+    def close(self) -> bool:
+        """Unmap a disk store and drop the frame list, so the scratch file's descriptor and its blocks are
+        released now instead of when the last reference goes. The store is empty afterwards. Returns False when
+        a frame view handed out earlier is still alive (the mapping then closes when that view is collected)."""
+        mm, self._mm, self._list = self._mm, None, None
+        if mm is None:
+            return True
+        try:
+            mm._mmap.close()  # type: ignore[attr-defined]
+        except BufferError:
+            return False
+        except Exception:
+            pass
+        return True
+
+    def __enter__(self) -> "FrameStore":
+        return self
+
+    def __exit__(self, *exc: Any) -> None:
+        self.close()
+
 
 class FrameStoreWriter:
     """Appends frames in order; finish() returns the FrameStore. Disk mode writes sequentially to
     a raw file (page cache absorbs the writes) and memmaps it read-only afterwards."""
 
-    def __init__(self, label: str, path: Path | None) -> None:
+    def __init__(self, label: str, path: Path | None, planner: "MemoryPlanner | None" = None) -> None:
         self.label = label
         self.path = path
         self.count = 0
         self.shape: tuple[int, ...] | None = None
         self._frames: list[np.ndarray] = []
         self._fh = open(path, "wb") if path is not None else None
+        self._planner = planner
+        self._finished = False
+
+    def __enter__(self) -> "FrameStoreWriter":
+        return self
+
+    def __exit__(self, exc_type: Any, *_exc: Any) -> None:
+        if exc_type is not None or not self._finished:
+            self.abort()
 
     def append(self, frame: np.ndarray) -> None:
         f = np.ascontiguousarray(frame, dtype=np.uint8)
@@ -896,6 +1158,13 @@ class FrameStoreWriter:
         self.count += 1
 
     def finish(self) -> FrameStore:
+        self._finished = True
+        store = self._finish()
+        if self._planner is not None:
+            self._planner.register(store)
+        return store
+
+    def _finish(self) -> FrameStore:
         if self._fh is None:
             return FrameStore(frames=self._frames)
         self._fh.close()
@@ -921,6 +1190,16 @@ class MemoryPlanner:
         self.log = log or (lambda m: logger.info("%s", m))
         self.ram_committed = 0
         self.decisions: list[dict[str, Any]] = []
+        self._stores: list[FrameStore] = []
+        self._stores_lock = threading.Lock()
+
+    def register(self, store: FrameStore) -> None:
+        with self._stores_lock:
+            self._stores.append(store)
+
+    def open_store_count(self) -> int:
+        with self._stores_lock:
+            return sum(1 for s in self._stores if s._mm is not None)
 
     def new_store(self, label: str, n_frames: int, height: int, width: int) -> FrameStoreWriter:
         need = max(1, int(n_frames)) * int(height) * int(width) * 3
@@ -955,10 +1234,36 @@ class MemoryPlanner:
             f"Frame store '{label}': ~{max(1, int(n_frames))} x {width}x{height} = "
             f"{need / 1024**2:.0f} MB {where} ({reason})."
         )
-        return FrameStoreWriter(label, path)
+        return FrameStoreWriter(label, path, planner=self)
 
     def cleanup(self) -> None:
+        # unmap every store first: a mapping that outlives rmtree keeps a deleted file's blocks and descriptor
+        with self._stores_lock:
+            stores, self._stores = self._stores, []
+        for s in stores:
+            s.close()
         shutil.rmtree(self.scratch_dir, ignore_errors=True)
+
+
+class _ModelRelease:
+    """Context manager for GPU models kept in a dict: leaving it drops them and returns their VRAM to the driver,
+    so B2 + B3 + B5 in one job do not stack three models on the card."""
+
+    def __init__(self, holder: dict[str, Any]) -> None:
+        self.holder = holder
+
+    def __enter__(self) -> "_ModelRelease":
+        return self
+
+    def __exit__(self, *_exc: Any) -> None:
+        self.holder.clear()
+        gc.collect()
+        torch_mod = sys.modules.get("torch")
+        try:
+            if torch_mod is not None and torch_mod.cuda.is_available():
+                torch_mod.cuda.empty_cache()
+        except Exception:
+            pass
 
 
 class _FrameEmitter:
@@ -977,13 +1282,14 @@ class _FrameEmitter:
         self.count = 0
         self.shape: tuple[int, ...] | None = None
         self.out_fps: float | None = None
-        self._begun = False
 
     def begin(self, n: int, fps: float | None = None, eff_step: float | None = None,
               out_fps: float | None = None) -> None:
-        if self._begun or self.count:
+        # A decoder that opened the file but produced no frames may hand over to a fallback decoder with
+        # different n/fps, so begin() stays re-callable until the first frame has been emitted. Every sink's
+        # begin() only records planning values, so repeating it is safe.
+        if self.count:
             return
-        self._begun = True
         if out_fps is None and fps is not None and self.adjust_fps is not None:
             step = max(1.0, float(eff_step or 1.0))
             out_fps = round(max(1.0, fps / step), 2) if self.adjust_fps else round(float(fps), 2)
@@ -1123,7 +1429,7 @@ class H264Writer:
                 "ffmpeg", "-y", "-hide_banner", "-loglevel", "error",
                 "-f", "rawvideo", "-pix_fmt", "bgr24", "-s", f"{w}x{h}",
                 "-r", f"{self.fps:.6g}", "-i", "-",
-                "-c:v", "libx264", "-preset", "fast", "-crf", "18", "-pix_fmt", "yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "18", "-pix_fmt", "yuv420p",
                 "-movflags", "+faststart", str(self.out_path),
             ]
             try:
@@ -1312,12 +1618,117 @@ def _temporal_median_banded(frames: Any, indices: list[int] | None = None) -> np
     return out
 
 
+B11_PCT_MIN, B11_PCT_MAX, B11_PCT_DEFAULT = 2.0, 30.0, 10.0
+
+
+def b11_rank(n: int, pct: float) -> int:
+    """Nearest-rank index (0-based, ascending) of the pct-th percentile among n values; half rounds up, like
+    Math.floor(x + 0.5) in the browser engine, so both engines pick the same element."""
+    return int(min(n - 1, max(0, math.floor(pct / 100.0 * (n - 1) + 0.5))))
+
+
+def _temporal_percentile_banded(frames: Any, pct: float) -> np.ndarray:
+    """Per-pixel, per-channel uint8 value at the nearest rank of the pct-th percentile over all frames, in row
+    bands like _temporal_median_banded (the exact element, not an interpolation)."""
+    n = len(frames)
+    h, w = frames[0].shape[:2]
+    k = b11_rank(n, pct)
+    rows = max(1, min(h, (CHUNK_BYTES // CPU_WORKERS) // max(1, n * w * 3)))
+    out = np.empty((h, w, 3), dtype=np.uint8)
+
+    def do_band(y0: int) -> None:
+        y1 = min(h, y0 + rows)
+        if isinstance(frames, FrameStore):
+            stack = frames.band(y0, y1, None)
+        else:
+            stack = np.stack([frames[i][y0:y1] for i in range(n)])
+        out[y0:y1] = np.partition(stack, k, axis=0)[k]
+
+    list(numeric_pool().map(do_band, range(0, h, rows)))
+    return out
+
+
+def run_b11_dark_envelope(
+    source_frames: Any,
+    out_dir: Path,
+    params: dict[str, Any],
+    cancel_check: Callable[[], None] | None = None,
+) -> list[dict[str, Any]]:
+    """B11: low-percentile projection over the stabilised frames. A reflection only ever ADDS light
+    (I = T + R with R >= 0), so a low percentile of each pixel over time keeps the transmitted scene wherever
+    the glare moves away for at least that share of the frames. No model, no prior; a still image."""
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = len(source_frames) if source_frames else 0
+    if n < 2:
+        return []
+    try:
+        pct = float(params.get("b11_percentile", B11_PCT_DEFAULT))
+    except (TypeError, ValueError):
+        pct = B11_PCT_DEFAULT
+    if not math.isfinite(pct):
+        pct = B11_PCT_DEFAULT
+    pct = max(B11_PCT_MIN, min(B11_PCT_MAX, pct))
+    if cancel_check:
+        cancel_check()
+    env = _temporal_percentile_banded(source_frames, pct)
+    if cancel_check:
+        cancel_check()
+    clip_mean = float(np.mean([float(np.mean(source_frames[i])) for i in range(n)]))
+    env_mean = float(np.mean(env))
+    name = f"dark_envelope_p{pct:g}"
+    out_path = out_dir / f"{name}.png"
+    cv2.imwrite(str(out_path), env)
+    return [{
+        "id": "b11_dark_envelope",
+        "branch": "B11_DARK_ENVELOPE",
+        "tier": "FORENSIC",
+        "title": f"B11 · Dark Envelope (P{pct:g} of {n} frames)",
+        "path": out_path,
+        "metrics": {
+            "percentile": pct,
+            "rank": b11_rank(n, pct),
+            "frames": n,
+            "mean_level_clip": round(clip_mean, 3),
+            "mean_level_envelope": round(env_mean, 3),
+            "mean_level_drop": round(clip_mean - env_mean, 3),
+            "method_note": (
+                "Nearest-rank percentile per pixel and channel. Sensor noise is also pushed down, so absolute levels "
+                "are biased low: compare structure, not brightness. A reflection that stays put for more than the "
+                "chosen share of frames is NOT removed; a pixel that is never free of glare keeps the dimmest glare."
+            ),
+        },
+    }]
+
+
 # ==============================================================================
 # Optional GPU compute: Vulkan helper running in native Termux (see GPU_PLAN.md, gpu/)
 # ==============================================================================
 GPU_MODE = (os.environ.get("MIRRORLAB_GPU") or "auto").strip().lower()  # auto | on | off
 GPU_PARITY_MAX_DIFF = 3  # same tolerance as the browser/Python B4/B8 parity tests (of 255)
 ANDROID_VULKAN_LOADER = Path("/system/lib64/libvulkan.so")
+DESKTOP_VULKAN_LOADERS = (
+    Path("/usr/lib/x86_64-linux-gnu/libvulkan.so.1"),
+    Path("/usr/lib/aarch64-linux-gnu/libvulkan.so.1"),
+    Path("/usr/lib64/libvulkan.so.1"),
+    Path("/usr/lib/libvulkan.so.1"),
+)
+
+
+def find_vulkan_loader() -> tuple[Path | None, bool]:
+    """(loader, is_android). Android's loader is preferred because it is the one that finds the vendor GPU
+    driver there; on a desktop Linux the distribution's libvulkan.so.1 is used and the library path is left alone."""
+    if ANDROID_VULKAN_LOADER.is_file():
+        return ANDROID_VULKAN_LOADER, True
+    for cand in DESKTOP_VULKAN_LOADERS:
+        if cand.is_file():
+            return cand, False
+    try:
+        import ctypes.util
+
+        found = ctypes.util.find_library("vulkan")
+    except Exception:
+        found = None
+    return (Path(found), False) if found else (None, False)
 
 
 def _temporal_median(frames: list[np.ndarray]) -> np.ndarray:
@@ -1373,7 +1784,12 @@ class VulkanHelper:
         self._lock = threading.RLock()  # re-entrant: a shm request holds it across write/request/read
         self._helper_dir: Path | None = None
         self._proc: subprocess.Popen[bytes] | None = None
-        self._started = False
+        # Startup: _init_lock serialises the whole start + self-test; _ready is set only once it has
+        # finished, so a concurrent caller waits for the real answer instead of seeing "not enabled".
+        # _state_lock guards _state, which status()/health read while the self-test writes it.
+        self._init_lock = threading.RLock()
+        self._ready = threading.Event()
+        self._state_lock = threading.RLock()
         # Shared file both processes mmap, so frames don't have to be copied through the pipe.
         self._shm_path: Path | None = None
         self._shm_fd: int | None = None
@@ -1389,14 +1805,17 @@ class VulkanHelper:
     # ---------- public ----------
     def status(self) -> dict[str, Any]:
         self.ensure_started()
-        return json.loads(json.dumps(self._state))
+        with self._state_lock:
+            return json.loads(json.dumps(self._state))
 
     def kernel_enabled(self, name: str) -> bool:
         self.ensure_started()
-        return bool(self._state["kernels"].get(name, {}).get("enabled"))
+        with self._state_lock:
+            return bool(self._state["kernels"].get(name, {}).get("enabled"))
 
     def label(self) -> str:
-        dev = self._state.get("device") or "GPU"
+        with self._state_lock:
+            dev = self._state.get("device") or "GPU"
         return f"GPU: {dev} (Vulkan)"
 
     def b4post(self, blended: np.ndarray, dst_w: int, dst_h: int, sharp_amt: float) -> np.ndarray:
@@ -1428,9 +1847,10 @@ class VulkanHelper:
         return np.ascontiguousarray(out[:, :, :3])
 
     def disable_kernel(self, name: str, reason: str) -> None:
-        k = self._state["kernels"].setdefault(name, {})
-        k["enabled"] = False
-        k["reason"] = reason
+        with self._state_lock:
+            k = self._state["kernels"].setdefault(name, {})
+            k["enabled"] = False
+            k["reason"] = reason
 
     def _shm_reserve(self, need: int) -> mmap.mmap:
         """Grow the shared file (and our mapping) to at least `need` bytes. Caller holds the lock."""
@@ -1488,7 +1908,8 @@ class VulkanHelper:
 
     # ---------- internals ----------
     def _set(self, **kw: Any) -> None:
-        self._state.update(kw)
+        with self._state_lock:
+            self._state.update(kw)
 
     def _helper_path(self) -> Path:
         env_bin = os.environ.get("MIRRORLAB_GPU_HELPER")
@@ -1524,38 +1945,45 @@ class VulkanHelper:
         return bytes(buf)
 
     def ensure_started(self) -> None:
-        if self._started:
+        if self._ready.is_set():
             return
-        run_test = False
-        with self._lock:
-            if self._started:
+        with self._init_lock:  # other callers block here until the self-test has finished
+            if self._ready.is_set():
                 return
             try:
-                self._start_locked()
-                run_test = self._proc is not None and self._state.get("backend") == "vulkan-termux"
-            except Exception as exc:  # never let GPU problems break the server
-                self.close()
-                self._set(backend="none", status=f"GPU unavailable: {exc}")
-                logger.info("GPU compute unavailable: %s", exc)
+                run_test = False
+                with self._lock:
+                    try:
+                        self._start_locked()
+                        run_test = self._proc is not None and self._state.get("backend") == "vulkan-termux"
+                    except Exception as exc:  # never let GPU problems break the server
+                        self.close()
+                        self._set(backend="none", status=f"GPU unavailable: {exc}")
+                        logger.info("GPU compute unavailable: %s", exc)
+                if run_test:  # kernels stay disabled until the self-test has passed
+                    if self._helper_dir is not None:
+                        self._shm_setup(self._helper_dir)
+                    self._self_test()
             finally:
-                self._started = True
-        if run_test:  # kernels stay disabled until the self-test has passed
-            if self._helper_dir is not None:
-                self._shm_setup(self._helper_dir)
-            self._self_test()
+                self._ready.set()
 
     def _start_locked(self) -> None:
         if GPU_MODE == "off":
             self._set(status="disabled by MIRRORLAB_GPU=off")
             return
-        if not ANDROID_VULKAN_LOADER.is_file():
-            self._set(status="no Android Vulkan loader (/system/lib64/libvulkan.so); CPU only")
+        loader, is_android = find_vulkan_loader()
+        if loader is None:
+            self._set(status="no Vulkan loader found (/system/lib64/libvulkan.so, libvulkan.so.1); CPU only")
             return
         helper = self._helper_path()
         if not helper.is_file():
             self._set(status=f"GPU helper not built ({helper}); run: sh gpu/build.sh")
             return
-        env = {"LD_LIBRARY_PATH": "/system/lib64", "PATH": "/system/bin", "HOME": str(Path.home())}
+        if is_android:
+            env = {"LD_LIBRARY_PATH": "/system/lib64", "PATH": "/system/bin", "HOME": str(Path.home())}
+        else:  # desktop Linux: the distribution's own loader and driver search path
+            env = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "LD_LIBRARY_PATH", "VK_ICD_FILENAMES", "XDG_RUNTIME_DIR", "DISPLAY")}
+            self._set(loader=str(loader))
         self._proc = subprocess.Popen(
             [str(helper), str(helper.parent)],
             stdin=subprocess.PIPE,
@@ -1613,7 +2041,8 @@ class VulkanHelper:
                         else ("forced on by MIRRORLAB_GPU=on" if GPU_MODE == "on" else "CPU was faster; GPU not used")
                     ),
                 )
-            self._state["kernels"]["b4post"] = entry
+            with self._state_lock:
+                self._state["kernels"]["b4post"] = entry
             self._set(status="ready")
             logger.info("GPU %s: b4post %s", self._state.get("device"), entry)
         except Exception as exc:
@@ -1719,17 +2148,55 @@ def _load_font(size: int = 13) -> ImageFont.ImageFont:
 RUN_USE_COUNTS: dict[str, int] = {}
 
 
-@contextlib.contextmanager
-def run_in_use(run_id: str) -> Any:
+INTERNAL_ARTIFACT_DIRS = frozenset({"_scratch", "raw_ws", "seq_in"})
+
+
+def _acquire_run_use(run_id: str) -> None:
     with JOBS_LOCK:
         RUN_USE_COUNTS[run_id] = RUN_USE_COUNTS.get(run_id, 0) + 1
+
+
+def _release_run_use(run_id: str) -> None:
+    with JOBS_LOCK:
+        RUN_USE_COUNTS[run_id] = RUN_USE_COUNTS.get(run_id, 1) - 1
+        if RUN_USE_COUNTS[run_id] <= 0:
+            del RUN_USE_COUNTS[run_id]
+
+
+@contextlib.contextmanager
+def run_in_use(run_id: str) -> Any:
+    _acquire_run_use(run_id)
     try:
         yield
     finally:
-        with JOBS_LOCK:
-            RUN_USE_COUNTS[run_id] -= 1
-            if not RUN_USE_COUNTS[run_id]:
-                del RUN_USE_COUNTS[run_id]
+        _release_run_use(run_id)
+
+
+class HeldFileResponse(FileResponse):
+    """A FileResponse that keeps its run workspace marked in use until the body has been streamed or the
+    client has gone, so DELETE / quota pruning cannot remove the file mid-download. The caller acquires
+    the use count; this releases it exactly once, even if the transfer is cancelled."""
+
+    def __init__(self, *args: Any, run_id: str, **kwargs: Any) -> None:
+        super().__init__(*args, **kwargs)
+        self._held_run_id: str | None = run_id
+
+    def _release(self) -> None:
+        run_id, self._held_run_id = self._held_run_id, None
+        if run_id is not None:
+            _release_run_use(run_id)
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        try:
+            await super().__call__(scope, receive, send)
+        finally:
+            self._release()
+
+    def __del__(self) -> None:  # the response was built but never sent
+        try:
+            self._release()
+        except Exception:
+            pass
 
 
 def _holds_run(fn: Callable[..., Any]) -> Callable[..., Any]:
@@ -2191,8 +2658,9 @@ def _extract_mjpeg_from_buffer(
     reasons: dict[int, str] = {}
     for idx in indices:
         soi, eoi = spans[idx]
-        buf = np.frombuffer(data[soi:eoi], dtype=np.uint8)
+        buf = np.frombuffer(memoryview(data)[soi:eoi], dtype=np.uint8)  # a view of the mapping, not a bytes copy
         img = cv2.imdecode(buf, cv2.IMREAD_COLOR)
+        del buf  # drop the exported buffer so the mmap can be closed
         if img is None:
             reasons[idx] = "undecodable"
         elif img.shape[0] < 32 or img.shape[1] < 32:
@@ -2239,6 +2707,30 @@ def _ffprobe_video(path: Path) -> tuple[float | None, float]:
     return fps, duration
 
 
+def _ffprobe_display_dims(path: Path) -> tuple[int, int] | None:
+    """Width and height of the frames ffmpeg will output (after its automatic rotation), or None."""
+    if not _HAS_FFPROBE:
+        return None
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             "stream=width,height:stream_tags=rotate:stream_side_data=rotation", "-of", "json", str(path)],
+            capture_output=True, text=True, check=False, timeout=20,
+        )
+        st = (json.loads(res.stdout).get("streams") or [{}])[0] if res.returncode == 0 else {}
+        w, h = int(st.get("width") or 0), int(st.get("height") or 0)
+        rot = st.get("tags", {}).get("rotate")
+        for sd in st.get("side_data_list") or []:
+            if "rotation" in sd:
+                rot = sd["rotation"]
+        if rot is not None and int(round(float(rot))) % 180 != 0:
+            w, h = h, w
+        return (w, h) if w > 0 and h > 0 else None
+    except Exception as exc:
+        logger.info("ffprobe size probe failed for %s: %s", path.name, exc)
+        return None
+
+
 def extract_frames_via_ffmpeg(
     path: Path,
     max_frames: int = 300,
@@ -2264,8 +2756,13 @@ def extract_frames_via_ffmpeg(
     frame_step = max(1, min(30, int(frame_step)))
     eff_step = float(frame_step) if sampling_mode == "step" else 1.0
     emit = _FrameEmitter(sink, adjust_fps=None)
-    with tempfile.TemporaryDirectory(prefix="mirrorlab_ff_") as tmpdir:
-        out_pattern = str(Path(tmpdir) / "frame_%05d.png")
+    dims = _ffprobe_display_dims(path)
+    if dims is None:
+        logger.warning("FFmpeg frame extraction: could not probe the frame size of %s", path.name)
+        return [], eff_step
+    fw, fh = dims
+    frame_bytes = fw * fh * 3
+    if True:  # raw BGR frames are piped from ffmpeg's stdout: no temporary files at all
         cmd = ["ffmpeg", "-y", "-hide_banner", "-loglevel", "error"]
         eff_start = max(0.0, float(start_sec or 0.0))
         if input_rate is not None:
@@ -2293,28 +2790,50 @@ def extract_frames_via_ffmpeg(
                 eff_step = max(1.0, fps / sample_fps)
                 cmd.extend(["-vf", f"fps={sample_fps:.4f}"])
         elif frame_step > 1:
-            cmd.extend(["-vf", f"select='not(mod(n\\,{frame_step}))'", "-vsync", "vfr"])
+            cmd.extend(["-vf", f"select='not(mod(n\\,{frame_step}))'", "-fps_mode", "vfr"])
 
-        cmd.extend(["-frames:v", str(max_frames), out_pattern])
+        expected: int | None = None
+        if eff_dur is not None:
+            span = eff_dur if duration <= 0 else min(eff_dur, max(0.0, duration - eff_start))
+            expected = min(int(max_frames), int(round(span * fps / max(1.0, eff_step))))
+        # the sink is told the plan before the first frame; never read past it (a store was sized for it)
+        plan = max(1, min(int(max_frames), expected + 2 if expected is not None else int(max_frames)))
+        cmd.extend(["-frames:v", str(plan), "-f", "rawvideo", "-pix_fmt", "bgr24", "-"])
+        emit.begin(plan, fps=round(fps, 2), eff_step=eff_step)
 
-        res = subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=180)
-        if res.returncode != 0:
-            logger.warning("FFmpeg frame extraction failed: %s", res.stderr.strip())
+        got = 0
+        deadline = time.monotonic() + 180.0
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        try:
+            assert proc.stdout is not None
+            while got < plan:
+                buf = bytearray(frame_bytes)
+                view, filled = memoryview(buf), 0
+                while filled < frame_bytes:
+                    n = proc.stdout.readinto(view[filled:])
+                    if not n:
+                        break
+                    filled += n
+                if filled < frame_bytes:  # end of stream (a partial last frame is dropped)
+                    break
+                emit(np.frombuffer(buf, dtype=np.uint8).reshape(fh, fw, 3))
+                got += 1
+                if time.monotonic() > deadline:
+                    logger.warning("FFmpeg frame extraction timed out after %d frames", got)
+                    break
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+            err = proc.stderr.read().decode("utf-8", "replace").strip() if proc.stderr else ""
+            proc.wait()
+            for stream in (proc.stdout, proc.stderr):
+                if stream:
+                    stream.close()
+        if err and got == 0:
+            logger.warning("FFmpeg frame extraction failed: %s", err)
             return [], eff_step
-        pngs = sorted(Path(tmpdir).glob("frame_*.png"))
-        emit.begin(len(pngs), fps=round(fps, 2), eff_step=eff_step)
-        ok_ordinals: list[int] = []
-        for k, p in enumerate(pngs):  # one frame in memory at a time; the PNGs wait on disk
-            img = cv2.imread(str(p), cv2.IMREAD_COLOR)
-            if img is not None:
-                emit(img)
-                ok_ordinals.append(k)
         if report is not None:
-            expected: int | None = None
-            if eff_dur is not None:
-                span = eff_dur if duration <= 0 else min(eff_dur, max(0.0, duration - eff_start))
-                expected = min(int(max_frames), int(round(span * fps / max(1.0, eff_step))))
-            report.update(png_count=len(pngs), decoded_ordinals=ok_ordinals, expected=expected)
+            report.update(png_count=got, decoded_ordinals=list(range(got)), expected=expected)
     return emit.frames, eff_step
 
 
@@ -2785,7 +3304,12 @@ def probe_media(
     bit_rate = 0
     frame_count = int(decoded_meta.get("frame_count", 1))
 
-    if _HAS_FFPROBE:
+    # Raw MJPEG and stills were decoded by us with an exact frame count: ffprobe adds nothing and its
+    # nb_frames (absent or a guess for raw streams) must not override that count.
+    own_decoder = decoded_meta.get("decoder") in ("mjpeg_segment_parser", "opencv_image")
+    if decoded_meta.get("decoder") == "mjpeg_segment_parser":
+        codec = "mjpeg"
+    if _HAS_FFPROBE and not own_decoder:
         cmd = [
             "ffprobe", "-v", "error", "-select_streams", "v:0",
             "-show_entries", "stream=codec_name,pix_fmt,bit_rate,nb_frames",
@@ -2843,11 +3367,25 @@ def probe_media(
 # ==============================================================================
 # Optical Pre-Analysis (Mirror ROI, Parallax, Ghosting, Spectral Skew)
 # ==============================================================================
-def detect_mirror_quad(frame_bgr: np.ndarray) -> list[list[int]]:
+def canny_thresholds(gray: np.ndarray) -> tuple[int, int]:
+    """Median-adaptive Canny thresholds (lo = max(15, 0.66 med), hi = min(220, 1.33 med), at least 10 apart).
+    The old fixed (40, 140) found no edge on a dark bezel against a dark wall (a step of 15-20 levels)."""
+    med = float(np.median(gray))
+    lo = max(15.0, 0.66 * med)
+    hi = min(220.0, max(1.33 * med, lo + 10.0))
+    return int(round(lo)), int(round(hi))
+
+
+def detect_mirror_quad(frame_bgr: np.ndarray, info: dict[str, Any] | None = None) -> list[list[int]]:
+    """The largest convex four-sided outline in the frame (the mirror bezel), or the 8% inset default when none
+    is found. `info`, when given, receives `found`, `canny` and `clahe` so callers can say which it was."""
     h, w = frame_bgr.shape[:2]
     gray = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY)
+    # CLAHE lifts the local contrast of a dim scene so a bezel a few levels brighter than the wall has a gradient
+    gray = cv2.createCLAHE(clipLimit=3.0, tileGridSize=(8, 8)).apply(gray)
     blur = cv2.GaussianBlur(gray, (5, 5), 0)
-    edges = cv2.Canny(blur, 40, 140)
+    lo_t, hi_t = canny_thresholds(blur)
+    edges = cv2.Canny(blur, lo_t, hi_t)
     kernel = cv2.getStructuringElement(cv2.MORPH_RECT, (5, 5))
     closed = cv2.morphologyEx(edges, cv2.MORPH_CLOSE, kernel)
 
@@ -2863,15 +3401,19 @@ def detect_mirror_quad(frame_bgr: np.ndarray) -> list[list[int]]:
         peri = cv2.arcLength(cnt, True)
         if peri <= 0:
             continue
-        approx = cv2.approxPolyDP(cnt, 0.03 * peri, True)
-        if len(approx) == 4 and cv2.isContourConvex(approx):
-            rect_area = max(1.0, cv2.boundingRect(approx)[2] * cv2.boundingRect(approx)[3])
-            rectangularity = area / rect_area
-            score = area * (0.5 + 0.5 * rectangularity)
-            if score > best_score:
-                best_score = score
-                best_quad = approx.reshape(4, 2)
+        for eps in (0.03, 0.05):  # a noisy outline needs a looser polygon to come down to four corners
+            approx = cv2.approxPolyDP(cnt, eps * peri, True)
+            if len(approx) == 4 and cv2.isContourConvex(approx):
+                rect_area = max(1.0, cv2.boundingRect(approx)[2] * cv2.boundingRect(approx)[3])
+                rectangularity = area / rect_area
+                score = area * (0.5 + 0.5 * rectangularity)
+                if score > best_score:
+                    best_score = score
+                    best_quad = approx.reshape(4, 2)
+                break
 
+    if info is not None:
+        info.update({"found": best_quad is not None, "canny": [lo_t, hi_t], "clahe": True})
     if best_quad is None:
         px, py = int(w * 0.08), int(h * 0.08)
         return [[px, py], [w - px, py], [w - px, h - py], [px, h - py]]
@@ -3167,6 +3709,9 @@ def export_selected_window_video(
         frame_step,
         start_frame,
         end_frame,
+        start_sec,
+        end_sec,
+        source_fps,
     )
     ram_gate(
         need,
@@ -3261,6 +3806,8 @@ def rpca_ialm(
 
     L = np.zeros_like(M_f32, dtype=np.float32)
     S = np.zeros_like(M_f32, dtype=np.float32)
+    scratch = np.empty_like(M_f32)
+    scratch2 = np.empty_like(M_f32)
     mu = 1.25 / max(norm_two, 1e-6)
     mu_bar = mu * 1e7
     rho = 1.5
@@ -3269,7 +3816,9 @@ def rpca_ialm(
         if cancel_check is not None:
             cancel_check()
         inv_mu = np.float32(1.0 / mu)
-        temp_L = M_f32 - S + inv_mu * Y
+        temp_L = M_f32 - S  # in-place updates below keep the operation order, so the result is identical
+        np.multiply(Y, inv_mu, out=scratch)
+        temp_L += scratch
         G = (temp_L.T @ temp_L).astype(np.float64)
         eigvals, V = np.linalg.eigh(G)
         sigma = np.sqrt(np.maximum(eigvals, 0.0))
@@ -3282,10 +3831,15 @@ def rpca_ialm(
         else:
             L.fill(0.0)
 
-        S = _shrink(M_f32 - L + inv_mu * Y, lmbda / mu, inplace=True)
+        np.subtract(M_f32, L, out=scratch2)
+        np.multiply(Y, inv_mu, out=scratch)
+        scratch2 += scratch
+        S = _shrink(scratch2, lmbda / mu, inplace=True)
 
-        Z = M_f32 - L - S
-        Y = Y + np.float32(mu) * Z
+        Z = M_f32 - L
+        Z -= S
+        np.multiply(Z, np.float32(mu), out=scratch)
+        Y += scratch
         mu = min(mu * rho, mu_bar)
         rel = float(np.linalg.norm(Z, "fro")) / d_norm
         if info is not None:
@@ -3296,6 +3850,57 @@ def rpca_ialm(
             break
 
     return L, S
+
+
+def _packed_index(k: int) -> list[list[int]]:
+    """Position of entry (i, j), i <= j, in the row-major packed upper triangle of a k x k matrix."""
+    idx = [[0] * k for _ in range(k)]
+    n = 0
+    for i in range(k):
+        for j in range(i, k):
+            idx[i][j] = n
+            n += 1
+    return idx
+
+
+def _spd_solve_packed(gram: np.ndarray, reg: np.ndarray, rhs: np.ndarray, k: int) -> np.ndarray:
+    """Solve G x = rhs for a batch of small symmetric positive-definite matrices.
+
+    `gram` is (n, k(k+1)/2): each row the packed upper triangle of one G (see _packed_index); `reg` (n,)
+    is added to its diagonal; `rhs` is (n, k). Cholesky, vectorised over the batch (k is at most 6), which
+    is several times faster than n separate LAPACK calls. Returns (n, k) float32."""
+    pi = _packed_index(k)
+    cols = np.ascontiguousarray(gram.T)  # packed x n
+    floor = np.float32(1e-9)
+    L: list[list[np.ndarray | None]] = [[None] * k for _ in range(k)]
+    inv_d: list[np.ndarray] = []
+    for j in range(k):
+        s = cols[pi[j][j]] + reg
+        for m in range(j):
+            s -= L[j][m] * L[j][m]
+        d = np.sqrt(np.maximum(s, floor))
+        L[j][j] = d
+        inv = np.float32(1.0) / d
+        inv_d.append(inv)
+        for i in range(j + 1, k):
+            t = cols[pi[j][i]].copy()  # G[i][j] == G[j][i]
+            for m in range(j):
+                t -= L[i][m] * L[j][m]
+            L[i][j] = t * inv
+    b = np.ascontiguousarray(rhs.T)  # k x n
+    y: list[np.ndarray] = []
+    for i in range(k):
+        t = b[i].copy()
+        for m in range(i):
+            t -= L[i][m] * y[m]
+        y.append(t * inv_d[i])
+    x: list[np.ndarray | None] = [None] * k
+    for i in range(k - 1, -1, -1):
+        t = y[i].copy()
+        for m in range(i + 1, k):
+            t -= L[m][i] * x[m]
+        x[i] = t * inv_d[i]
+    return np.ascontiguousarray(np.stack(x, axis=1), dtype=np.float32)
 
 
 B1_MAX_RANK = 6
@@ -3340,6 +3945,40 @@ def estimate_b1_bytes(src_w: int, src_h: int, rect_w: int, rect_h: int, n: int, 
     return float(work + stats + model + max(CHUNK_BYTES * 5, sketch))
 
 
+B1_ANCHORS = ("interior", "bezel_ring", "exterior")
+B1_BEZEL_RING_PX = 28  # how far the ring reaches outside the glass edge (native pixels)
+
+
+def build_anchor_mask(height: int, width: int, roi_quad: list[list[int]], mode: str) -> np.ndarray:
+    """Where ORB may look for stabilisation anchors. The glass interior is mostly the moving reflection, so a
+    homography fitted there locks onto the reflection plane and RPCA then inverts the separation. 'bezel_ring'
+    is a band around the glass edge (4 px inside to 28 px outside: the mirror frame and the wall at its plane);
+    'exterior' is everything outside the glass (4 px margin). Falls back to the whole frame if the band is empty."""
+    glass = build_quad_mask(height, width, roi_quad)
+    inner = cv2.erode(glass, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))  # 4 px inside the edge
+    if mode == "exterior":
+        grown = cv2.dilate(glass, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (9, 9)))
+        mask = cv2.bitwise_and(cv2.bitwise_not(grown), np.full_like(glass, 255))
+    else:
+        r = B1_BEZEL_RING_PX
+        outer = cv2.dilate(glass, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * r + 1, 2 * r + 1)))
+        mask = cv2.bitwise_and(outer, cv2.bitwise_not(inner))
+    return mask if int(np.count_nonzero(mask)) >= 2000 else np.full_like(glass, 255)
+
+
+def b1_resolve_anchor(requested: Any, roi_quad: list[list[int]], width: int, height: int) -> str:
+    """The anchor mode to use. Unset/'auto' picks 'bezel_ring' when the glass sits clear of the frame border
+    (there is a bezel to lock onto) and 'interior' when it touches it (there is nothing outside)."""
+    req = str(requested or "auto").lower()
+    if req in B1_ANCHORS:
+        return req
+    q = np.array(clamp_quad_to_frame(roi_quad, width, height), dtype=np.float64)
+    margin = 2 * B1_BEZEL_RING_PX // 3
+    clear = (q[:, 0].min() >= margin and q[:, 1].min() >= margin
+             and q[:, 0].max() <= width - 1 - margin and q[:, 1].max() <= height - 1 - margin)
+    return "bezel_ring" if clear else "interior"
+
+
 class _B1Aligner:
     """B1 pass A, fed frame by frame by the decoder: ORB+RANSAC homography (keypoints at <= 1280
     px), ECC sub-pixel refinement in rectified space, one warp from the source into the ROI, then
@@ -3348,8 +3987,15 @@ class _B1Aligner:
 
     def __init__(self, roi_quad: list[list[int]], rect_caps: tuple[int, int], mask_outside: bool,
                  subpixel: bool, need_sketch: bool, need_stats: bool, planner: "MemoryPlanner",
-                 out_dir: Path, n_hint: int, cancel_check: Callable[[], None] | None) -> None:
+                 out_dir: Path, n_hint: int, cancel_check: Callable[[], None] | None,
+                 anchor: str = "interior") -> None:
         self.roi_quad, self.rect_caps, self.mask_outside = roi_quad, rect_caps, mask_outside
+        self.anchor = anchor if anchor in B1_ANCHORS else "interior"
+        # ECC refines on the rectified interior, i.e. back onto the moving reflection the bezel/exterior
+        # anchor was chosen to avoid, so it is not used with those anchors.
+        self._subpixel_requested = subpixel
+        self.anchor_fallback: str | None = None
+        subpixel = subpixel and self.anchor == "interior"
         self.subpixel, self.need_sketch, self.need_stats = subpixel, need_sketch, need_stats
         self.planner, self.out_dir, self.cancel_check = planner, out_dir, cancel_check
         self.n_planned = max(1, int(n_hint))
@@ -3382,10 +4028,22 @@ class _B1Aligner:
         self.orb = cv2.ORB_create(nfeatures=800)
         self.bf = cv2.BFMatcher(cv2.NORM_HAMMING, crossCheck=True)
         gray = self._orb_gray(frame)
-        mask = build_quad_mask(fh, fw, quad, erode_px=4) if self.mask_outside else None
+        if self.anchor != "interior":
+            mask = build_anchor_mask(fh, fw, quad, self.anchor)
+        else:
+            mask = build_quad_mask(fh, fw, quad, erode_px=4) if self.mask_outside else None
         if mask is not None and mask.shape[:2] != gray.shape[:2]:
             mask = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST)
         self.ref_kp, self.ref_des = self.orb.detectAndCompute(gray, mask)
+        if self.anchor != "interior" and len(self.ref_kp) < 10:
+            # Nothing to hold on to around the glass (a flat wall): fall back to the glass interior, as before.
+            self.anchor_fallback = f"{self.anchor}: only {len(self.ref_kp)} keypoints"
+            self.anchor = "interior"
+            self.subpixel = self._subpixel_requested
+            mask = build_quad_mask(fh, fw, quad, erode_px=4) if self.mask_outside else None
+            if mask is not None and mask.shape[:2] != gray.shape[:2]:
+                mask = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST)
+            self.ref_kp, self.ref_des = self.orb.detectAndCompute(gray, mask)
         es = min(1.0, ECC_MAX_SIDE / float(max(rw, rh)))
         self.ecc_size = (max(16, int(round(rw * es))), max(16, int(round(rh * es))))
         self.stab_writer = self.planner.new_store("stabilized", self.n_planned, rh, rw)
@@ -3585,9 +4243,15 @@ def sketch_lift_rpca(
             R = Xc - C @ U.T
             tau = 2.5 * 1.4826 * float(np.median(np.abs(R))) * lambda_scale + 1e-3
             C = (Xc - _shrink(R, tau)) @ U
-        Qc, _ = np.linalg.qr(C.astype(np.float64))
-        Q.append(np.ascontiguousarray(Qc[:, :k], dtype=np.float32))
-        ranks.append(k)
+        Qc, Rq = np.linalg.qr(C.astype(np.float64))
+        # QR of a rank-deficient C (a static clip is rank 1) returns arbitrary unit columns for the
+        # near-zero directions; keep only columns whose R diagonal is real signal.
+        diag = np.abs(np.diag(Rq))[:k]
+        keep_cols = np.flatnonzero(diag >= 1e-4 * max(float(diag[0]), 1e-12)) if diag.size else np.array([0])
+        if keep_cols.size == 0:
+            keep_cols = np.array([0])
+        Q.append(np.ascontiguousarray(Qc[:, keep_cols], dtype=np.float32))
+        ranks.append(int(keep_cols.size))
 
     tb = max(1, min(T, CHUNK_BYTES // max(1, P * 3 * 4)))
 
@@ -3611,12 +4275,18 @@ def sketch_lift_rpca(
 
     tm["lift_s"] = round(time.monotonic() - t_s, 2)
     t_s = time.monotonic()
-    mid = T // 2
-    Fm = stab[mid].reshape(P, 3).astype(np.float32)
-    tau_full = []
-    for c in range(3):
-        R = Fm[:, c] - A[c] @ Q[c][mid]
-        tau_full.append(2.5 * 1.4826 * float(np.median(np.abs(R))) * lambda_scale + 0.5)
+    # The robust threshold comes from the median over several evenly spaced frames, so one atypical
+    # frame (a flash, strong glare) in the middle cannot skew it for the whole clip.
+    tau_frames = list(dict.fromkeys(int(i) for i in np.linspace(0, T - 1, min(T, 7), dtype=int)))
+    med_by_c: list[list[float]] = [[], [], []]
+    for ti in tau_frames:
+        Ft = stab[ti].reshape(P, 3).astype(np.float32)
+        for c in range(3):
+            R = Ft[:, c] - A[c] @ Q[c][ti]
+            med_by_c[c].append(float(np.median(np.abs(R))))
+    tau_full = [
+        2.5 * 1.4826 * float(np.median(med_by_c[c])) * lambda_scale + 0.5 for c in range(3)
+    ]
     # Robust refit, banded: Huber-weighted least squares (IRLS) of every pixel's time series on the
     # temporal basis Q, started from the lifted A. A soft-threshold refit alone never moves away from
     # a contaminated start (everything beyond the threshold is declared sparse, so the fit keeps its
@@ -3625,9 +4295,14 @@ def sketch_lift_rpca(
     hist_lock = threading.Lock()
     A2 = [np.empty_like(a) for a in A]
     Wd = stab.frame_shape[1]
-    rows = max(1, min(h, (CHUNK_BYTES // CPU_WORKERS) // max(1, Wd * T * 24)))
+    # Per pixel: the T-long work arrays plus the k x k Gram matrix (and its solve copy) of every channel.
+    k_max = max(q.shape[1] for q in Q)
+    rows = max(1, min(h, (CHUNK_BYTES // CPU_WORKERS) // max(1, Wd * (T * 24 + k_max * k_max * 8))))
+    # Only the upper triangle of the symmetric Gram matrix is accumulated (k(k+1)/2 columns, not k*k).
+    tri = [[(i, j) for i in range(Q[c].shape[1]) for j in range(i, Q[c].shape[1])] for c in range(3)]
+    diag_cols = [[n for n, (i, j) in enumerate(tri[c]) if i == j] for c in range(3)]
     Q2 = [
-        np.ascontiguousarray((Q[c][:, :, None] * Q[c][:, None, :]).reshape(T, -1), dtype=np.float32)
+        np.ascontiguousarray(np.stack([Q[c][:, i] * Q[c][:, j] for i, j in tri[c]], axis=1), dtype=np.float32)
         for c in range(3)
     ]
 
@@ -3639,14 +4314,13 @@ def sketch_lift_rpca(
             k = Q[c].shape[1]
             Fb = np.ascontiguousarray(stack[..., c].reshape(T, p1 - p0).T, dtype=np.float32)  # pixels x T
             Ab = A[c][p0:p1].copy()
-            eye = np.eye(k, dtype=np.float32)
             for _ in range(B1_IRLS_ITERS):
                 R = Fb - Ab @ Q[c].T
                 Wt = np.minimum(1.0, tau_full[c] / np.maximum(np.abs(R), 1e-3)).astype(np.float32)
-                G = (Wt @ Q2[c]).reshape(-1, k, k)
-                G += eye * (1e-4 * np.trace(G, axis1=1, axis2=2)[:, None, None] + 1e-6)
+                G = Wt @ Q2[c]  # pixels x packed upper triangle
+                reg = (1e-4 * G[:, diag_cols[c]].sum(axis=1) + 1e-6).astype(np.float32)
                 rhs = (Wt * Fb) @ Q[c]
-                Ab = np.linalg.solve(G, rhs[:, :, None])[:, :, 0].astype(np.float32)
+                Ab = _spd_solve_packed(G, reg, rhs, k)
             A2[c][p0:p1] = Ab
             S = _shrink(Fb - Ab @ Q[c].T, tau_full[c], inplace=True)
             h_c = np.bincount(np.minimum((np.abs(S) * 4.0).astype(np.int32).ravel(), 2047), minlength=2048)
@@ -3756,7 +4430,9 @@ def run_b1_homography_rpca(
     subpixel = bool(params.get("b1_subpixel", True))
     rect_caps = _analysis_caps(params)
 
-    _, est_w, est_h, est_n = estimate_decode_bytes(video_path, max_frames, frame_step, start_frame, end_frame)
+    _, est_w, est_h, est_n = estimate_decode_bytes(
+        video_path, max_frames, frame_step, start_frame, end_frame, start_sec, end_sec
+    )
     if est_n:
         rw0, rh0 = compute_rectified_size(clamp_quad_to_frame(roi_quad, est_w, est_h), *rect_caps)
         need = estimate_b1_bytes(est_w, est_h, rw0, rh0, est_n, need_rpca)
@@ -3772,9 +4448,14 @@ def run_b1_homography_rpca(
         )
 
     t_phase = time.monotonic()
+    req_anchor = params.get("b1_anchor")
+    if est_w and est_h:
+        anchor = b1_resolve_anchor(req_anchor, roi_quad, est_w, est_h)
+    else:  # frame size unknown before decoding: only an explicit choice can be honoured
+        anchor = str(req_anchor) if str(req_anchor) in B1_ANCHORS else "interior"
     aligner = _B1Aligner(
         roi_quad, rect_caps, mask_outside, subpixel, need_rpca, need_rpca and emit_rpca_artifacts,
-        planner, out_dir, est_n or 1, cancel_check,
+        planner, out_dir, est_n or 1, cancel_check, anchor=anchor,
     )
     sink = PrefetchSink(aligner)
     try:
@@ -3818,6 +4499,8 @@ def run_b1_homography_rpca(
         "frames": T_n,
         "rectified_size": [rect_w, rect_h],
         "orb_registered_frames": aligner.orb_ok,
+        "anchor": aligner.anchor,
+        "anchor_fallback": aligner.anchor_fallback,
         "subpixel_refined_frames": aligner.ecc_ok,
         "mean_subpixel_correction_px": round(aligner.ecc_corr_px / max(1, aligner.ecc_ok), 3),
         "frame_store": stab.backend,
@@ -3827,8 +4510,9 @@ def run_b1_homography_rpca(
         + (
             f"ECC sub-pixel refinement accepted for {aligner.ecc_ok} (mean correction "
             f"{align_metrics['mean_subpixel_correction_px']:.2f} px)."
-            if subpixel else "sub-pixel refinement off."
+            if aligner.subpixel else "sub-pixel refinement off."
         )
+        + f" Anchor: {aligner.anchor}."
     )
 
     stab_vid = out_dir / "stabilized_mirror.mp4"
@@ -4063,6 +4747,210 @@ def _read_all_frames(vid_path: Path) -> list[np.ndarray]:
     return out
 
 
+def flow_strain_magnitude(flow: np.ndarray) -> np.ndarray:
+    """Frobenius norm of the flow's Jacobian: sqrt((du/dx)^2 + (dv/dy)^2 + (du/dy)^2 + (dv/dx)^2).
+    The cross terms matter: horizontal parallax changing across a horizontal boundary is pure du/dy shear,
+    which hypot(du/dx, dv/dy) does not see at all."""
+    u, v = flow[:, :, 0], flow[:, :, 1]
+    du_dx = cv2.Sobel(u, cv2.CV_32F, 1, 0, ksize=3)
+    du_dy = cv2.Sobel(u, cv2.CV_32F, 0, 1, ksize=3)
+    dv_dx = cv2.Sobel(v, cv2.CV_32F, 1, 0, ksize=3)
+    dv_dy = cv2.Sobel(v, cv2.CV_32F, 0, 1, ksize=3)
+    return np.sqrt(du_dx * du_dx + dv_dy * dv_dy + du_dy * du_dy + dv_dx * dv_dx)
+
+
+# ---- B2 two-plane motion segmentation (sequential RANSAC over homographies of the flow field) ----
+# The browser engine has the same algorithm (segmentPlanes in CV_WORKER_SOURCE): same grid, same seeded sampler, same
+# normalised DLT, same thresholds. The flow fields themselves differ per engine, so the masks do too.
+PLANE_GRID_MAX = 480  # the flow is sampled on a grid of at most this many px on the long side
+PLANE_MAX_POINTS = 3000  # RANSAC works on a deterministic subset of the grid
+PLANE_ITERS = 120
+PLANE_MIN_FRAC = 0.10  # a plane needs this share of the points
+PLANE_SEP_FACTOR = 2.0  # two planes must differ by at least this many thresholds, on average
+PLANE_THRESH_MIN, PLANE_THRESH_MAX, PLANE_THRESH_DEFAULT = 0.25, 4.0, 1.0
+PLANE_BORDER = 4  # the flow is not defined this close to the frame edge
+
+
+class _Mulberry32:
+    """The same 32-bit generator as the browser engine (mulberry32), so both draw the same samples from a seed."""
+
+    M = 0xFFFFFFFF
+
+    def __init__(self, seed: int) -> None:
+        self.a = seed & self.M
+
+    def next(self) -> float:
+        M = self.M
+        self.a = (self.a + 0x6D2B79F5) & M
+        t = self.a
+        t = ((t ^ (t >> 15)) * (t | 1)) & M
+        t ^= (t + (((t ^ (t >> 7)) * (t | 61)) & M)) & M
+        return ((t ^ (t >> 14)) & M) / 4294967296.0
+
+
+def _plane_h_from_points(P: np.ndarray, Q: np.ndarray) -> np.ndarray | None:
+    """Homography Q ~ H P by the normalised direct linear transform, least squares over all given points
+    (exact for four). None when the points are degenerate."""
+    k = len(P)
+    if k < 4:
+        return None
+
+    def norm_t(X: np.ndarray) -> np.ndarray:
+        c = X.mean(axis=0)
+        d = float(np.mean(np.hypot(X[:, 0] - c[0], X[:, 1] - c[1])))
+        sc = math.sqrt(2.0) / max(d, 1e-9)
+        return np.array([[sc, 0.0, -sc * c[0]], [0.0, sc, -sc * c[1]], [0.0, 0.0, 1.0]])
+
+    Tp, Tq = norm_t(P), norm_t(Q)
+    Pn = (P - np.array([-Tp[0, 2] / Tp[0, 0], -Tp[1, 2] / Tp[1, 1]])) * Tp[0, 0]
+    Qn = (Q - np.array([-Tq[0, 2] / Tq[0, 0], -Tq[1, 2] / Tq[1, 1]])) * Tq[0, 0]
+    x, y, u, v = Pn[:, 0], Pn[:, 1], Qn[:, 0], Qn[:, 1]
+    z, o = np.zeros(k), np.ones(k)
+    A = np.concatenate([np.stack([x, y, o, z, z, z, -u * x, -u * y], axis=1), np.stack([z, z, z, x, y, o, -v * x, -v * y], axis=1)])
+    b = np.concatenate([u, v])
+    try:
+        h = np.linalg.solve(A.T @ A, A.T @ b)
+    except np.linalg.LinAlgError:
+        return None
+    if not np.all(np.isfinite(h)):
+        return None
+    Hn = np.array([[h[0], h[1], h[2]], [h[3], h[4], h[5]], [h[6], h[7], 1.0]])
+    H = np.linalg.inv(Tq) @ Hn @ Tp
+    if abs(H[2, 2]) < 1e-12:
+        return None
+    return H / H[2, 2]
+
+
+def _plane_apply(H: np.ndarray, X: np.ndarray, Y: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    w = H[2, 0] * X + H[2, 1] * Y + H[2, 2]
+    w = np.where(np.abs(w) < 1e-9, 1e-9, w)
+    return (H[0, 0] * X + H[0, 1] * Y + H[0, 2]) / w, (H[1, 0] * X + H[1, 1] * Y + H[1, 2]) / w
+
+
+def _plane_ransac(P: np.ndarray, Q: np.ndarray, thresh: float, rng: _Mulberry32) -> tuple[np.ndarray, np.ndarray] | None:
+    n = len(P)
+    if n < 8:
+        return None
+
+    def residual(H: np.ndarray) -> np.ndarray:
+        px, py = _plane_apply(H, P[:, 0], P[:, 1])
+        return np.hypot(px - Q[:, 0], py - Q[:, 1])
+
+    def cost(res: np.ndarray) -> float:  # truncated quadratic (MSAC): a model that merely threads between two clusters loses
+        return float(np.minimum(res * res, thresh * thresh).sum())
+
+    best_H, best_mask, best_n, best_cost = None, None, 0, math.inf
+    for _ in range(PLANE_ITERS):
+        pick: list[int] = []
+        guard = 0
+        while len(pick) < 4 and guard < 64:
+            guard += 1
+            i = min(n - 1, int(rng.next() * n))
+            if i not in pick:
+                pick.append(i)
+        if len(pick) < 4:
+            continue
+        H = _plane_h_from_points(P[pick], Q[pick])
+        if H is None:
+            continue
+        res = residual(H)
+        c = cost(res)
+        if c < best_cost:
+            mask = res < thresh
+            best_H, best_mask, best_n, best_cost = H, mask, int(mask.sum()), c
+    if best_H is None or best_mask is None or best_n < 4:
+        return None
+    for _ in range(2):  # refit on the inliers, keep the refit only if its cost does not rise
+        H = _plane_h_from_points(P[best_mask], Q[best_mask])
+        if H is None:
+            break
+        res = residual(H)
+        c = cost(res)
+        if c > best_cost:
+            break
+        best_H, best_mask, best_n, best_cost = H, res < thresh, int((res < thresh).sum()), c
+    return best_H, best_mask
+
+
+def segment_planes(flow: np.ndarray, thresh: float, seed: int) -> dict[str, Any]:
+    """Two competing homographies fitted to a dense flow field by sequential RANSAC.
+
+    The flow is sampled on a coarse grid; plane 1 is the dominant motion, plane 2 is fitted to what plane 1 does not
+    explain. Returns the soft inlier maps on that grid (exp(-r^2 / 2 sigma^2), sigma = thresh / 2, in 0..1) and the
+    statistics. Plane 1 is simply the larger one: which plane is the glass is for the examiner to judge."""
+    h, w = flow.shape[:2]
+    d = max(1, math.ceil(max(w, h) / PLANE_GRID_MAX))
+    xs = np.arange(PLANE_BORDER, w - PLANE_BORDER, d)
+    ys = np.arange(PLANE_BORDER, h - PLANE_BORDER, d)
+    out: dict[str, Any] = {"step": d, "xs": xs, "ys": ys, "p1": None, "p2": None, "H1": None, "H2": None}
+    if len(xs) < 3 or len(ys) < 3:
+        out.update(points=0, frac1=0.0, frac2=0.0, separation_px=0.0, two_planes=False)
+        return out
+    gx, gy = np.meshgrid(xs, ys)
+    u = flow[gy, gx, 0].astype(np.float64)
+    v = flow[gy, gx, 1].astype(np.float64)
+    GX, GY = gx.astype(np.float64), gy.astype(np.float64)
+    n_all = GX.size
+    r = max(1, math.ceil(math.sqrt(n_all / PLANE_MAX_POINTS)))
+    sub = np.zeros(GX.shape, dtype=bool)
+    sub[::r, ::r] = True
+    Px, Py = GX[sub], GY[sub]
+    P = np.stack([Px, Py], axis=1)
+    Q = np.stack([Px + u[sub], Py + v[sub]], axis=1)
+    N = len(P)
+    rng = _Mulberry32(seed)
+    first = _plane_ransac(P, Q, thresh, rng)
+    H1 = H2 = None
+    frac1 = frac2 = 0.0
+    sep = 0.0
+    if first is not None and first[1].sum() >= PLANE_MIN_FRAC * N:
+        H1, m1 = first
+        frac1 = float(m1.sum()) / N
+        rest = ~m1
+        if rest.sum() >= max(8, PLANE_MIN_FRAC * N):
+            second = _plane_ransac(P[rest], Q[rest], thresh, rng)
+            if second is not None and second[1].sum() >= PLANE_MIN_FRAC * N:
+                H2 = second[0]
+                frac2 = float(second[1].sum()) / N
+        if H2 is not None:
+            a = _plane_apply(H1, Px, Py)
+            b = _plane_apply(H2, Px, Py)
+            sep = float(np.mean(np.hypot(a[0] - b[0], a[1] - b[1])))
+            if sep < PLANE_SEP_FACTOR * thresh:
+                H2, frac2 = None, 0.0  # the two fits predict the same motion: one plane
+    two = H2 is not None
+    sigma2 = 2.0 * (thresh / 2.0) ** 2
+    tx, ty = GX + u, GY + v
+
+    def prob(H: np.ndarray | None) -> np.ndarray:
+        if H is None:
+            return np.zeros(GX.shape, dtype=np.float32)
+        px, py = _plane_apply(H, GX, GY)
+        return np.exp(-((px - tx) ** 2 + (py - ty) ** 2) / sigma2).astype(np.float32)
+
+    out.update(p1=prob(H1), p2=prob(H2), H1=H1, H2=H2, points=N, frac1=frac1, frac2=frac2,
+               separation_px=sep, two_planes=two)
+    return out
+
+
+def _plane_frame(seg: dict[str, Any], w: int, h: int) -> np.ndarray:
+    """BGR frame of one pair: blue = plane 1 probability, red = plane 2 probability (both = purple, neither = black),
+    each grid sample replicated over its step x step block."""
+    d = seg["step"]
+    img = np.zeros((h, w, 3), dtype=np.uint8)
+    if seg["p1"] is None:
+        return img
+    gh, gw = seg["p1"].shape
+    small = np.zeros((gh, gw, 3), dtype=np.uint8)
+    small[:, :, 0] = np.floor(seg["p1"] * 255.0 + 0.5).astype(np.uint8)
+    small[:, :, 2] = np.floor(seg["p2"] * 255.0 + 0.5).astype(np.uint8)
+    big = np.repeat(np.repeat(small, d, axis=0), d, axis=1)
+    y0, x0 = int(seg["ys"][0]), int(seg["xs"][0])
+    hh, ww = min(h - y0, big.shape[0]), min(w - x0, big.shape[1])
+    img[y0:y0 + hh, x0:x0 + ww] = big[:hh, :ww]
+    return img
+
+
 def run_b2_optical_flow(
     stabilized: Any,
     out_dir: Path,
@@ -4077,9 +4965,18 @@ def run_b2_optical_flow(
         return []
 
     gain = max(0.1, min(6.0, float(params.get("b2_gain", 1.8))))
+    want_planes = bool(params.get("b2_planes", False))
+    try:
+        plane_thresh = float(params.get("b2_plane_thresh", PLANE_THRESH_DEFAULT))
+    except (TypeError, ValueError):
+        plane_thresh = PLANE_THRESH_DEFAULT
+    if not math.isfinite(plane_thresh):
+        plane_thresh = PLANE_THRESH_DEFAULT
+    plane_thresh = max(PLANE_THRESH_MIN, min(PLANE_THRESH_MAX, plane_thresh))
     h, w = frames[0].shape[:2]
     use_raft = False
-    raft_model = None
+    models: dict[str, Any] = {}  # released when B2 is done (see _ModelRelease)
+    raft_note: list[str] = []
 
     if hw.get("cuda_available") and importlib.util.find_spec("torchvision") is not None:
         try:
@@ -4087,16 +4984,17 @@ def run_b2_optical_flow(
             from torchvision.models.optical_flow import Raft_Small_Weights, raft_small
 
             weights = Raft_Small_Weights.DEFAULT
-            raft_model = raft_small(weights=weights).cuda().eval()
+            models["raft"] = raft_small(weights=weights).cuda().eval()
             use_raft = True
         except Exception as exc:
             logger.info("RAFT unavailable (%s); using Farneback dense optical flow.", exc)
 
     div_accum = np.zeros((h, w), dtype=np.float32)
     last_vis: np.ndarray | None = None
-    def pair_flow(idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
-        """Flow from frame idx-1 to idx -> (magnitude, angle, divergence contribution)."""
-        if use_raft and raft_model is not None:
+    def pair_flow(idx: int) -> tuple[np.ndarray, np.ndarray, np.ndarray, Any]:
+        """Flow from frame idx-1 to idx -> (magnitude, angle, divergence contribution, plane segmentation or None)."""
+        flow = None
+        if models.get("raft") is not None:
             import torch
             import torch.nn.functional as F
 
@@ -4109,18 +5007,29 @@ def run_b2_optical_flow(
                     t = F.pad(t, (0, pw, 0, ph), mode="reflect")
                 return t
 
-            with torch.inference_mode():
-                flow_t = raft_model(to_raft(frames[idx - 1]), to_raft(frames[idx]))[-1][0, :, :h, :w]
-                flow = flow_t.permute(1, 2, 0).cpu().numpy().astype(np.float32)
-        else:
+            try:
+                with torch.inference_mode():
+                    flow_t = models["raft"](to_raft(frames[idx - 1]), to_raft(frames[idx]))[-1][0, :, :h, :w]
+                    flow = flow_t.permute(1, 2, 0).cpu().numpy().astype(np.float32)
+            except RuntimeError as exc:  # torch.cuda.OutOfMemoryError is a RuntimeError
+                if "out of memory" not in str(exc).lower():
+                    raise
+                models.clear()
+                gc.collect()
+                torch.cuda.empty_cache()
+                raft_note.append(f"RAFT ran out of GPU memory at pair {idx}; the rest used Farneback")
+                logger.warning("%s", raft_note[-1])
+        if flow is None:
             flow = cv2.calcOpticalFlowFarneback(
                 cv2.cvtColor(frames[idx - 1], cv2.COLOR_BGR2GRAY), cv2.cvtColor(frames[idx], cv2.COLOR_BGR2GRAY),
                 None, pyr_scale=0.5, levels=3, winsize=15, iterations=3, poly_n=5, poly_sigma=1.2, flags=0,
             )
         mag, ang = cv2.cartToPolar(flow[:, :, 0], flow[:, :, 1])
-        dfx_dx = cv2.Sobel(flow[:, :, 0], cv2.CV_32F, 1, 0, ksize=3)
-        dfy_dy = cv2.Sobel(flow[:, :, 1], cv2.CV_32F, 0, 1, ksize=3)
-        return mag, ang, np.hypot(dfx_dx, dfy_dy) + 0.25 * mag
+        plane = None
+        if want_planes:
+            seg = segment_planes(flow, plane_thresh, 1000 + idx)
+            plane = (_plane_frame(seg, w, h), {k: seg[k] for k in ("points", "frac1", "frac2", "separation_px", "two_planes", "H1", "H2")})
+        return mag, ang, flow_strain_magnitude(flow) + 0.25 * mag, plane
 
     n_pairs = len(frames) - 1
     # Farneback pairs are independent: compute them on the frame pool. RAFT stays sequential
@@ -4130,11 +5039,23 @@ def run_b2_optical_flow(
         if use_raft
         else parallel_frames(lambda i: pair_flow(i + 1), n_pairs, cancel_check)
     )
-    with StreamedOutput(out_dir / "optical_flow_h264.mp4", fps, total=len(frames)) as flow_out:
+    plane_out_cm: Any = (
+        StreamedOutput(out_dir / "depth_plane_mask.mp4", fps, total=len(frames)) if want_planes else contextlib.nullcontext()
+    )
+    plane_stats: list[dict[str, Any]] = []
+    plane_acc = np.zeros((h, w, 3), dtype=np.float64) if want_planes else None
+    plane_last: np.ndarray | None = None
+    plane_vid: Path | None = None
+    with StreamedOutput(out_dir / "optical_flow_h264.mp4", fps, total=len(frames)) as flow_out, plane_out_cm as plane_out, _ModelRelease(models):
         mag_scale: float | None = None
-        for mag, ang, div_c in results:
+        for mag, ang, div_c, plane in results:
             if cancel_check is not None:
                 cancel_check()
+            if plane is not None and plane_out is not None and plane_acc is not None:
+                plane_out.add(plane[0])
+                plane_acc += plane[0]
+                plane_last = plane[0]
+                plane_stats.append(plane[1])
             # Temporally smoothed robust scale (EMA of the 99th percentile) instead of per-frame
             # min-max: brightness then reflects real motion strength and the video does not flicker.
             p99 = max(float(np.percentile(mag, 99)), 1e-3)
@@ -4150,15 +5071,19 @@ def run_b2_optical_flow(
         if last_vis is not None:
             flow_out.add(last_vis)  # keep the input frame count
         h264_flow_vid, _, _ = flow_out.finish()
+        if plane_out is not None:
+            if plane_last is not None:
+                plane_out.add(plane_last)  # keep the input frame count
+            plane_vid, _, _ = plane_out.finish()
 
     div_norm = cv2.normalize(div_accum / max(len(frames) - 1, 1), None, 0, 255, cv2.NORM_MINMAX)
     div_u8 = np.clip(div_norm * gain * 0.7, 0, 255).astype(np.uint8)
     div_path = out_dir / "parallax_divergence_map.png"
     cv2.imwrite(str(div_path), cv2.applyColorMap(div_u8, cv2.COLORMAP_TURBO))
 
-    solver_tag = "RAFT-GPU" if use_raft else "Farneback"
+    solver_tag = "RAFT-GPU" if use_raft and not raft_note else ("RAFT-GPU/Farneback (GPU out of memory)" if use_raft else "Farneback")
 
-    return [
+    items: list[dict[str, Any]] = [
         {
             "id": "b2_flow",
             "branch": "B2_OPTICAL_FLOW",
@@ -4168,11 +5093,113 @@ def run_b2_optical_flow(
             "video_path": h264_flow_vid,
         }
     ]
+    if want_planes and plane_acc is not None and plane_stats:
+        mean_img = np.clip(np.floor(plane_acc / len(plane_stats) + 0.5), 0, 255).astype(np.uint8)
+        plane_path = out_dir / "depth_plane_mask.png"
+        cv2.imwrite(str(plane_path), mean_img)
+        two_count = sum(1 for st in plane_stats if st["two_planes"])
+
+        def med(key: str) -> list[list[float]] | None:
+            mats = [np.asarray(st[key]) for st in plane_stats if st[key] is not None]
+            return np.round(np.median(np.stack(mats), axis=0), 6).tolist() if mats else None
+
+        item: dict[str, Any] = {
+            "id": "b2_planes",
+            "branch": "B2_OPTICAL_FLOW",
+            "tier": "FORENSIC",
+            "title": "B2 · Two-plane motion segmentation (blue = plane 1, red = plane 2)",
+            "path": plane_path,
+            "metrics": {
+                "threshold_px": plane_thresh,
+                "pairs": len(plane_stats),
+                "pairs_with_two_planes": two_count,
+                "per_pair": {
+                    "inlier_fraction_plane1": [round(float(st["frac1"]), 4) for st in plane_stats],
+                    "inlier_fraction_plane2": [round(float(st["frac2"]), 4) for st in plane_stats],
+                    "separation_px": [round(float(st["separation_px"]), 3) for st in plane_stats],
+                    "two_planes": [bool(st["two_planes"]) for st in plane_stats],
+                },
+                "median_H1": med("H1"),
+                "median_H2": med("H2"),
+                "flow_solver": solver_tag,
+                "method_note": (
+                    "Sequential RANSAC over homographies of the dense flow (normalised DLT, seeded sampler, "
+                    f"{PLANE_ITERS} draws, flow sampled on a grid of at most {PLANE_GRID_MAX} px). Plane 1 is the "
+                    "dominant motion and plane 2 what it does not explain; a second plane is reported only if it holds "
+                    f"at least {int(PLANE_MIN_FRAC * 100)}% of the points and differs from plane 1 by at least "
+                    f"{PLANE_SEP_FACTOR:g} thresholds on average. Which plane is the glass is for the examiner to decide: "
+                    "after stabilisation the plane whose flow is near zero is the surface the alignment locked onto. "
+                    "Pixel colour = inlier probability exp(-r^2 / 2 sigma^2), sigma = threshold / 2."
+                ),
+            },
+        }
+        if plane_vid is not None:
+            item["video_path"] = plane_vid
+        items.append(item)
+    return items
 
 
 # ==============================================================================
 # Branch B3: Retinexformer Low-Light Signal Lift
 # ==============================================================================
+B3_SIGMAS = (15, 60, 180)  # Retinex illumination scales (px); the browser engine uses the same ones
+B3_ENV_KEEP = 0.85  # envelope = 0.85 * previous + 0.15 * current (per-frame percentile flicker)
+B3_MAX_GAIN = 8.0  # largest per-pixel luminance gain: past this a black pixel is just amplified noise
+# Retinexformer hyper-parameters per checkpoint, tried in order with strict loading; the first that fits wins
+# and is reported (metrics.retinex_arch). The published SDSD/SID/LOL checkpoints use the first entry; the
+# alternatives exist so a checkpoint trained with a deeper stack loads instead of silently dropping to MSR.
+_RETINEX_ARCH_DEFAULT = {"n_feat": 40, "stage": 1, "num_blocks": [1, 2, 2]}
+CKPT_ARCH_CONFIGS: dict[str, list[dict[str, Any]]] = {
+    name: [_RETINEX_ARCH_DEFAULT,
+           {"n_feat": 40, "stage": 3, "num_blocks": [1, 2, 2]},
+           {"n_feat": 40, "stage": 2, "num_blocks": [1, 2, 2]}]
+    for name in sorted(ALLOWED_RETINEX_CKPTS)
+}
+
+
+def build_retinexformer(rf_mod: Any, state_dict: dict[str, Any], ckpt_name: str) -> tuple[Any, dict[str, Any]]:
+    """Instantiate RetinexFormer for `ckpt_name` with the first architecture in CKPT_ARCH_CONFIGS that loads
+    the weights strictly. Raises RuntimeError naming every attempt when none does."""
+    errors: list[str] = []
+    for cfg in CKPT_ARCH_CONFIGS.get(ckpt_name, [_RETINEX_ARCH_DEFAULT]):
+        try:
+            model = rf_mod.RetinexFormer(in_channels=3, out_channels=3, **cfg)
+            model.load_state_dict(state_dict, strict=True)
+            return model, dict(cfg)
+        except Exception as exc:  # shape/key mismatch
+            errors.append(f"n_feat={cfg['n_feat']} stage={cfg['stage']}: {str(exc).splitlines()[0][:120]}")
+    raise RuntimeError(f"no architecture fits {ckpt_name} ({'; '.join(errors)})")
+
+
+def b3_luma_retinex(frame_bgr: np.ndarray) -> np.ndarray:
+    """Multi-scale Retinex of the luminance only (float32, H x W). Working on Y and re-applying it as a gain
+    keeps the scene's own chromaticity; per-channel Retinex shifts colour and, with per-frame percentile
+    stretching, flickers."""
+    y = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) + 1.0
+    log_y = np.log10(y)
+    ret = np.zeros_like(y)
+    for sigma in B3_SIGMAS:
+        ret += log_y - np.log10(_large_sigma_blur(y, sigma) + 1.0)
+    return ret / float(len(B3_SIGMAS))
+
+
+def b3_limits(ret: np.ndarray) -> tuple[float, float]:
+    return float(np.percentile(ret, 1.0)), float(np.percentile(ret, 99.0))
+
+
+def b3_smooth_limits(env: list[float] | None, lo: float, hi: float) -> list[float]:
+    if env is None:
+        return [lo, hi]
+    return [B3_ENV_KEEP * env[0] + (1.0 - B3_ENV_KEEP) * lo, B3_ENV_KEEP * env[1] + (1.0 - B3_ENV_KEEP) * hi]
+
+
+def b3_render(frame_bgr: np.ndarray, ret: np.ndarray, lo: float, hi: float, gamma: float) -> np.ndarray:
+    norm = np.clip((ret - lo) / max(hi - lo, 1e-5), 0.0, 1.0) ** (1.0 / gamma)
+    y_old = cv2.cvtColor(frame_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) + 1.0
+    gain = np.clip(norm * 255.0 / y_old, 0.0, B3_MAX_GAIN)
+    return np.clip(frame_bgr.astype(np.float32) * gain[:, :, None] + 0.5, 0, 255).astype(np.uint8)
+
+
 def run_b3_retinex(
     kf_dir: Path,
     out_dir: Path,
@@ -4199,8 +5226,12 @@ def run_b3_retinex(
     if ckpt_name not in ALLOWED_RETINEX_CKPTS:
         ckpt_name = "SDSD_indoor.pth"
     gamma = max(0.2, min(4.0, float(params.get("b3_gamma", 1.35))))
-    used_backend = "MSRCR-Float32"
+    used_backend = "MSR-Luma-Float32"
     infer_rf: Callable[[np.ndarray], np.ndarray] | None = None
+    models: dict[str, Any] = {}  # released when B3 is done (see _ModelRelease)
+    rf_arch_cfg: dict[str, Any] | None = None
+    rf_error: str | None = None
+    gamma_applied = False
 
     rf_arch = _resolve_retinexformer_arch()
     if hw.get("has_vision_extra") and rf_arch.is_file():
@@ -4214,15 +5245,13 @@ def run_b3_retinex(
                 rf_mod = importlib.util.module_from_spec(spec)
                 spec.loader.exec_module(rf_mod)
                 ckpt_path = hf_hub_download(repo_id="CaiYuanhao/Retinexformer", filename=ckpt_name)
-                model = rf_mod.RetinexFormer(
-                    in_channels=3, out_channels=3, n_feat=40, stage=1, num_blocks=[1, 2, 2]
-                )
                 state = torch.load(ckpt_path, map_location="cpu", weights_only=True)
                 sd = state["params"] if isinstance(state, dict) and "params" in state else state
                 sd = {k.replace("module.", "", 1): v for k, v in sd.items()}
-                model.load_state_dict(sd, strict=True)
+                model, rf_arch_cfg = build_retinexformer(rf_mod, sd, ckpt_name)
                 device = "cuda" if hw.get("cuda_available") else "cpu"
-                rf_model = model.to(device).eval()
+                models["rf"] = model.to(device).eval()
+                del model  # the dict is the only reference, so _ModelRelease can free it
 
                 def _run_rf(img_bgr: np.ndarray) -> np.ndarray:
                     rgb = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2RGB).astype(np.float32) / 255.0
@@ -4232,7 +5261,9 @@ def run_b3_retinex(
                     if ph or pw:
                         t = F.pad(t, (0, pw, 0, ph), mode="reflect")
                     with torch.inference_mode():
-                        pred = rf_model(t)[:, :, :h, :w].clamp(0.0, 1.0)
+                        pred = models["rf"](t)[:, :, :h, :w].clamp(0.0, 1.0)
+                    if abs(gamma - 1.0) > 1e-3:  # the slider is not model-only: it brightens the model output too
+                        pred = pred ** (1.0 / gamma)
                     out_rgb = (
                         (pred.squeeze(0).permute(1, 2, 0).cpu().numpy() * 255.0)
                         .round()
@@ -4241,30 +5272,14 @@ def run_b3_retinex(
                     return cv2.cvtColor(out_rgb, cv2.COLOR_RGB2BGR)
 
                 infer_rf = _run_rf
+                gamma_applied = abs(gamma - 1.0) > 1e-3
                 used_backend = f"Retinexformer-{ckpt_name}"
         except Exception as exc:
-            logger.info("PyTorch Retinexformer skipped (%s); falling back to float32 MSRCR.", exc)
+            rf_error = str(exc).splitlines()[0][:300] if str(exc) else type(exc).__name__
+            logger.warning("PyTorch Retinexformer skipped (%s); using the luminance Retinex fallback.", rf_error)
             infer_rf = None
+            rf_arch_cfg = None
 
-    def apply_msrcr(frame_bgr: np.ndarray) -> np.ndarray:
-        img_f = frame_bgr.astype(np.float32) + 1.0
-        log_img = np.log10(img_f)
-        retinex = np.zeros_like(img_f)
-        for sigma in (15, 60, 180):
-            illum = _large_sigma_blur(img_f, sigma)
-            illum += 1.0
-            retinex += log_img - np.log10(illum)
-        retinex /= 3.0
-
-        res = np.zeros_like(frame_bgr)
-        for c in range(3):
-            ch = retinex[:, :, c]
-            lo, hi = np.percentile(ch, 1.0), np.percentile(ch, 99.0)
-            norm = np.clip((ch - lo) / max(hi - lo, 1e-5), 0.0, 1.0) ** (1.0 / gamma)
-            res[:, :, c] = (norm * 255.0).astype(np.uint8)
-        return res
-
-    lift_fn = infer_rf if infer_rf is not None else apply_msrcr
     n_src = len(src_frames)
     sh, sw = src_frames[0].shape[:2]
     out_path = out_dir / "retinex_lifted.png"
@@ -4273,30 +5288,40 @@ def run_b3_retinex(
         fps,
         n_src,
         store=keep_store(n_src, sh, sw) if keep_store is not None else None,
-    ) as out:
+    ) as out, _ModelRelease(models):
         fell_back: list[int] = []  # frames the model failed on
 
-        def lift_one(i: int) -> np.ndarray:
-            try:
-                return lift_fn(src_frames[i])
-            except Exception as exc:
-                logger.warning("B3 lift failed on frame %d, using MSRCR: %s", i, exc)
-                fell_back.append(i)
-                return apply_msrcr(src_frames[i])
+        def lift_one(i: int) -> tuple[np.ndarray | None, tuple[np.ndarray, float, float] | None]:
+            # (model image, None) or (None, (retinex map, lo, hi)): the map is normalised in order below so
+            # the percentile envelope can be smoothed across frames.
+            if infer_rf is not None:
+                try:
+                    return infer_rf(src_frames[i]), None
+                except Exception as exc:
+                    logger.warning("B3 lift failed on frame %d, using the luminance Retinex: %s", i, exc)
+                    fell_back.append(i)
+            ret = b3_luma_retinex(src_frames[i])
+            lo, hi = b3_limits(ret)
+            return None, (ret, lo, hi)
 
         lifted_iter = (
             (lift_one(i) for i in range(n_src)) if infer_rf is not None
             else parallel_frames(lift_one, n_src, cancel_check)
         )
-        for lifted in lifted_iter:
+        env: list[float] | None = None
+        for i, (lifted, msr) in enumerate(lifted_iter):
             if cancel_check is not None:
                 cancel_check()
+            if lifted is None:
+                assert msr is not None
+                env = b3_smooth_limits(env, msr[1], msr[2])
+                lifted = b3_render(src_frames[i], msr[0], env[0], env[1], gamma)
             out.add(lifted)
         fallback_frames = sorted(fell_back) if infer_rf is not None else []
         if fallback_frames and len(fallback_frames) == n_src:
-            used_backend = "MSRCR-Float32"
+            used_backend = "MSR-Luma-Float32"
         elif fallback_frames:
-            used_backend += f"; MSRCR fallback on {len(fallback_frames)}/{n_src} frames"
+            used_backend += f"; luminance-Retinex fallback on {len(fallback_frames)}/{n_src} frames"
         vid_path, out_bgr, ret_store = out.finish()
     cv2.imwrite(str(out_path), out_bgr)
 
@@ -4306,7 +5331,15 @@ def run_b3_retinex(
         "tier": "FORENSIC",
         "title": f"B3 · Retinex Low-Light Lift ({used_backend})",
         "path": out_path,
-        "metrics": {"retinex_backend": used_backend, "msrcr_fallback_frames": fallback_frames},
+        "metrics": {
+            "retinex_backend": used_backend,
+            "msrcr_fallback_frames": fallback_frames,
+            "retinex_arch": rf_arch_cfg,
+            "retinex_model_error": rf_error,
+            "gamma": gamma,
+            "gamma_applied_to_model": gamma_applied,
+            "percentile_envelope": B3_ENV_KEEP,
+        },
     }
     if vid_path is not None:
         item["video_path"] = vid_path
@@ -4456,9 +5489,15 @@ def run_b5_windowseat(
     seq_in = out_dir / "seq_in"
     seq_in.mkdir(exist_ok=True)
     src_map: list[np.ndarray] = []
+    # The model is slow, so at most b5_max_frames go through it; they are spread evenly over the whole clip
+    # (not the first N) and the chosen indices are recorded so the output can be lined up with B1/B6.
+    b5_cap = max(1, min(120, int(params.get("b5_max_frames") or 24)))
+    source_total = len(video_frames) if video_frames else len(list(kf_dir.glob("*.png")))
+    sampled_idx = _sample_indices(source_total, min(b5_cap, source_total)) if source_total else []
     if video_frames:
-        for i, vf in enumerate(video_frames[:24]):
-            cv2.imwrite(str(seq_in / f"frame_{i:04d}.png"), vf)
+        for k, src_i in enumerate(sampled_idx):
+            vf = video_frames[src_i]
+            cv2.imwrite(str(seq_in / f"frame_{k:04d}.png"), vf)
             src_map.append(vf)
         input_dir = seq_in
     else:
@@ -4467,6 +5506,12 @@ def run_b5_windowseat(
             im = cv2.imread(str(p), cv2.IMREAD_COLOR)
             if im is not None:
                 src_map.append(im)
+    subsampled = bool(video_frames) and len(sampled_idx) < source_total
+    if subsampled:
+        logger.warning(
+            "B5: %d of %d frames sampled evenly (b5_max_frames=%d); the output video is shorter than the source.",
+            len(sampled_idx), source_total, b5_cap,
+        )
 
     raw_out = out_dir / "raw_ws"
     raw_out.mkdir(exist_ok=True)
@@ -4550,6 +5595,11 @@ def run_b5_windowseat(
     if len(stamped_frames) > 1:
         vid_path = encode_h264_mp4(stamped_frames, out_dir / "windowseat_exploratory.mp4", fps=fps)
 
+    # The unstamped model outputs and the PNG copies fed to it are large and internal; the mid-frame
+    # clean image (hashed in the manifest) is the record that stays.
+    shutil.rmtree(seq_in, ignore_errors=True)
+    shutil.rmtree(raw_out, ignore_errors=True)
+
     item: dict[str, Any] = {
         "id": "b5_windowseat",
         "branch": "B5_WINDOWSEAT",
@@ -4557,6 +5607,13 @@ def run_b5_windowseat(
         "title": "B5 · WindowSeat DiT Dereflection [EXPLORATORY]",
         "path": out_path,
         "clean_path": clean_path,
+        "metrics": {
+            "source_frames": source_total,
+            "frames_processed": len(stamped_frames),
+            "b5_max_frames": b5_cap,
+            "subsampled": subsampled,
+            "sampled_indices": sampled_idx if video_frames else None,
+        },
     }
     if vid_path is not None:
         item["video_path"] = vid_path
@@ -4576,11 +5633,54 @@ def _normalized_sobel(img_bgr: np.ndarray) -> np.ndarray:
     return np.clip(mag / max(p99, 1e-5), 0.0, 1.0)
 
 
+B6_SSIM_BLOCK = 8
+B6_EDGE_LEVEL = 0.25  # normalised edge strength above which a pixel counts as an edge (same level as "invented")
+
+
+def _block_ssim_psnr(ref_bgr: np.ndarray, cand_bgr: np.ndarray) -> tuple[float, float]:
+    """Structural similarity and PSNR of the luminance of two same-size frames.
+
+    SSIM is the standard formula evaluated on non-overlapping 8x8 blocks (mean of the block values) rather than a
+    sliding Gaussian window: it is the same measure at a coarser window, cheap, and implemented identically in the
+    browser worker. PSNR is on luminance, capped at 100 dB for identical frames."""
+    a = cv2.cvtColor(ref_bgr, cv2.COLOR_BGR2GRAY).astype(np.float64)
+    b = cv2.cvtColor(cand_bgr, cv2.COLOR_BGR2GRAY).astype(np.float64)
+    mse = float(np.mean((a - b) ** 2))
+    psnr = 100.0 if mse < 1e-10 else min(100.0, 10.0 * math.log10(255.0 * 255.0 / mse))
+    k = B6_SSIM_BLOCK
+    h, w = (a.shape[0] // k) * k, (a.shape[1] // k) * k
+    if h == 0 or w == 0:
+        return 1.0, psnr
+    ba = a[:h, :w].reshape(h // k, k, w // k, k).transpose(0, 2, 1, 3).reshape(-1, k * k)
+    bb = b[:h, :w].reshape(h // k, k, w // k, k).transpose(0, 2, 1, 3).reshape(-1, k * k)
+    mx, my = ba.mean(axis=1), bb.mean(axis=1)
+    vx, vy = ba.var(axis=1), bb.var(axis=1)
+    cxy = ((ba - mx[:, None]) * (bb - my[:, None])).mean(axis=1)
+    c1, c2 = (0.01 * 255.0) ** 2, (0.03 * 255.0) ** 2
+    ssim = ((2 * mx * my + c1) * (2 * cxy + c2)) / ((mx * mx + my * my + c1) * (vx + vy + c2))
+    return float(np.mean(ssim)), psnr
+
+
+B6_CANDIDATES = ("auto", "b1_rpca", "b3", "b4", "b5")
+
+
 def _coherence_frame(ref_bgr: np.ndarray, cand_bgr: np.ndarray) -> tuple[np.ndarray, float]:
+    blended, ratio, _ = _coherence_frame_ex(ref_bgr, cand_bgr)
+    return blended, ratio
+
+
+def _coherence_frame_ex(ref_bgr: np.ndarray, cand_bgr: np.ndarray) -> tuple[np.ndarray, float, dict[str, float]]:
+    """Coherence image and unverified-edge ratio, plus the frame's similarity numbers
+    ({ssim, psnr_db, edge_recall}): edge_recall is the share of the reference's edge pixels that are also edges in
+    the candidate (1.0 = nothing lost; a candidate that smooths or erases structure scores lower)."""
     if cand_bgr.shape[:2] != ref_bgr.shape[:2]:
         cand_bgr = cv2.resize(cand_bgr, (ref_bgr.shape[1], ref_bgr.shape[0]), interpolation=cv2.INTER_AREA)
     e_ref = _normalized_sobel(ref_bgr)
     e_cand = _normalized_sobel(cand_bgr)
+    ref_edges = e_ref > B6_EDGE_LEVEL
+    n_ref = int(ref_edges.sum())
+    recall = float((ref_edges & (e_cand > B6_EDGE_LEVEL)).sum() / n_ref) if n_ref else 1.0
+    ssim, psnr = _block_ssim_psnr(ref_bgr, cand_bgr)
     confirmed = np.sqrt(e_ref * e_cand)
     invented = np.clip(e_cand - 1.25 * e_ref, 0.0, 1.0)
 
@@ -4591,7 +5691,7 @@ def _coherence_frame(ref_bgr: np.ndarray, cand_bgr: np.ndarray) -> tuple[np.ndar
 
     blended = cv2.addWeighted(cand_bgr, 0.35, vis, 0.85, 0)
     ratio = float(np.mean(invented > 0.25))
-    return blended, ratio
+    return blended, ratio, {"ssim": ssim, "psnr_db": psnr, "edge_recall": recall}
 
 
 def run_b6_uncertainty(
@@ -4615,15 +5715,22 @@ def run_b6_uncertainty(
     cv2.imwrite(str(out_path), blended_still)
 
     per_frame_ratios: list[float] = []
+    sim_series: dict[str, list[float]] = {"ssim": [], "psnr_db": [], "edge_recall": []}
     vid_path: Path | None = None
     if ref_frames and cand_frames and len(ref_frames) > 1 and len(cand_frames) > 1:
         n = min(len(ref_frames), len(cand_frames))
         with StreamedOutput(out_dir / f"coherence_vs_{label}.mp4", fps, n) as out:
-            for cf, r_i in parallel_frames(lambda i: _coherence_frame(ref_frames[i], cand_frames[i]), n, cancel_check):
+            for cf, r_i, sim in parallel_frames(lambda i: _coherence_frame_ex(ref_frames[i], cand_frames[i]), n, cancel_check):
                 out.add(cf)
                 per_frame_ratios.append(round(r_i, 4))
+                for k in sim_series:
+                    sim_series[k].append(round(float(sim[k]), 4))
             vid_path, _, _ = out.finish()
         hallucination_ratio = round(float(np.mean(per_frame_ratios)), 4)
+    else:
+        _, _, sim = _coherence_frame_ex(ref_bgr, cand_bgr)
+        for k in sim_series:
+            sim_series[k].append(round(float(sim[k]), 4))
 
     item: dict[str, Any] = {
         "id": "b6_uncertainty",
@@ -4631,6 +5738,15 @@ def run_b6_uncertainty(
         "tier": "REPORT",
         "title": f"B6 · Coherence vs Hallucination ({label})",
         "path": out_path,
+        "metrics": {
+            "candidate": label,
+            "per_frame": {"unverified_edge_fraction": per_frame_ratios, **sim_series},
+            "similarity_method": (
+                "luminance SSIM on non-overlapping 8x8 blocks, PSNR on luminance (capped at 100 dB), "
+                "edge_recall = share of reference edge pixels (normalised Sobel > 0.25) that are also candidate edges; "
+                "the candidate is resized to the reference size (area interpolation) when they differ"
+            ),
+        },
     }
     if vid_path is not None:
         item["video_path"] = vid_path
@@ -4710,10 +5826,137 @@ def run_b7_spectral_chroma(
 
 
 # ==============================================================================
+# Branch B12: Near-IR leakage / per-channel chromatic isolation
+# ==============================================================================
+B12_VIEWS = ("ir_magenta", "r", "g", "b", "cr", "cb", "flicker")
+B12_BOOST_MIN, B12_BOOST_MAX, B12_BOOST_DEFAULT = 1.0, 8.0, 3.0
+B12_FLICKER_SCALE = 8.0  # heat-map level per level of temporal standard deviation, times the boost
+B12_NOTE = (
+    "A screening view, not proof. Magenta excess also comes from ordinary red or blue scene content and from white "
+    "balance; only a pulse over time (the flicker view and per_frame_mean_excess) or a source that vanishes with an "
+    "IR-cut filter points at an infrared illuminator. Levels are 8-bit sensor values after in-camera processing."
+)
+
+
+def _b12_floor(x: np.ndarray) -> np.ndarray:
+    return np.floor(x + 0.5)  # half rounds up, like Math.floor(x + 0.5) in the browser engine
+
+
+def _b12_excess(frame_bgr: np.ndarray) -> np.ndarray:
+    """(R + B) / 2 - G per pixel, float64 (like the browser engine), range -255..255."""
+    f = frame_bgr.astype(np.float64)
+    return (f[:, :, 2] + f[:, :, 0]) * 0.5 - f[:, :, 1]
+
+
+def _b12_frame(frame_bgr: np.ndarray, view: str, boost: float) -> tuple[np.ndarray, float]:
+    """One frame of a per-frame view (BGR uint8) and the frame's mean magenta excess."""
+    e = _b12_excess(frame_bgr)
+    mean_e = float(e.mean())
+    f = frame_bgr.astype(np.float64)
+    if view == "ir_magenta":
+        g = _b12_floor(128.0 + boost * e)
+    elif view == "r":
+        g = f[:, :, 2]
+    elif view == "g":
+        g = f[:, :, 1]
+    elif view == "b":
+        g = f[:, :, 0]
+    elif view == "cr":
+        g = _b12_floor(128.0 + boost * (0.5 * f[:, :, 2] - 0.418688 * f[:, :, 1] - 0.081312 * f[:, :, 0]))
+    else:  # cb
+        g = _b12_floor(128.0 + boost * (-0.168736 * f[:, :, 2] - 0.331264 * f[:, :, 1] + 0.5 * f[:, :, 0]))
+    g8 = np.clip(g, 0, 255).astype(np.uint8)
+    return cv2.merge([g8, g8, g8]), mean_e
+
+
+def _b12_heat(level: np.ndarray) -> np.ndarray:
+    """Black -> red -> yellow -> white ramp on 0..255 levels (integer arithmetic, same in the browser engine)."""
+    v = level.astype(np.int32) * 3
+    r = np.clip(v, 0, 255)
+    g = np.clip(v - 255, 0, 255)
+    b = np.clip(v - 510, 0, 255)
+    return cv2.merge([b.astype(np.uint8), g.astype(np.uint8), r.astype(np.uint8)])
+
+
+def run_b12_ir_channel(
+    source_frames: Any,
+    out_dir: Path,
+    params: dict[str, Any],
+    fps: float = 15.0,
+    cancel_check: Callable[[], None] | None = None,
+) -> list[dict[str, Any]]:
+    out_dir.mkdir(parents=True, exist_ok=True)
+    n = len(source_frames) if source_frames else 0
+    if n < 1:
+        return []
+    view = str(params.get("b12_view", "ir_magenta"))
+    if view not in B12_VIEWS:
+        view = "ir_magenta"
+    try:
+        boost = float(params.get("b12_boost", B12_BOOST_DEFAULT))
+    except (TypeError, ValueError):
+        boost = B12_BOOST_DEFAULT
+    if not math.isfinite(boost):
+        boost = B12_BOOST_DEFAULT
+    boost = max(B12_BOOST_MIN, min(B12_BOOST_MAX, boost))
+
+    means: list[float] = []
+    metrics: dict[str, Any] = {"view": view, "boost": boost, "frames": n, "note": B12_NOTE}
+    item: dict[str, Any] = {"id": "b12_ir_channel", "branch": "B12_IR_CHANNEL_ISO", "tier": "FORENSIC"}
+    if view == "flicker":
+        if n < 2:
+            return []
+        s1: np.ndarray | None = None
+        s2: np.ndarray | None = None
+        for i in range(n):
+            if cancel_check:
+                cancel_check()
+            e = _b12_excess(source_frames[i])
+            means.append(float(e.mean()))
+            s1 = e if s1 is None else s1 + e
+            s2 = e * e if s2 is None else s2 + e * e
+        mu = s1 / n
+        std = np.sqrt(np.maximum(0.0, s2 / n - mu * mu))
+        level = np.clip(_b12_floor(std * boost * B12_FLICKER_SCALE), 0, 255)
+        img = _b12_heat(level)
+        out_path = out_dir / "ir_flicker_heatmap.png"
+        cv2.imwrite(str(out_path), img)
+        metrics["max_pixel_flicker_std"] = round(float(std.max()), 3)
+        metrics["mean_pixel_flicker_std"] = round(float(std.mean()), 3)
+        item.update({"title": "B12 · Chroma flicker heat-map (std of magenta excess)", "path": out_path})
+    else:
+        with StreamedOutput(out_dir / f"ir_channel_{view}.mp4", fps, n) as out:
+            for fr, mean_e in parallel_frames(lambda i: _b12_frame(source_frames[i], view, boost), n, cancel_check):
+                out.add(fr)
+                means.append(mean_e)
+            vid_path, mid, _ = out.finish()
+        out_path = out_dir / f"ir_channel_{view}.png"
+        cv2.imwrite(str(out_path), mid)
+        item.update({"title": f"B12 · IR / channel isolation ({view})", "path": out_path})
+        if vid_path is not None:
+            item["video_path"] = vid_path
+    mean_arr = np.asarray(means, dtype=np.float64)
+    metrics.update({
+        "mean_excess": round(float(mean_arr.mean()), 3),
+        "per_frame_mean_excess": [round(float(v), 3) for v in mean_arr],
+        "excess_std_across_frames": round(float(mean_arr.std()), 4),
+    })
+    item["metrics"] = metrics
+    return [item]
+
+
+# ==============================================================================
 # Branch B8: Secondary Glass Ghosting Auto-Detection & Wiener Deconvolution
 # ==============================================================================
 # One estimator serves the pre-analysis and B8 (the browser engine has the same function, estimateGhost).
-GHOST_RING = (4, 24)  # search ring in analysed pixels (the sliders cap |dx|, |dy| at 20)
+GHOST_RING = (4, 24)  # search ring in analysed pixels; the outer radius grows with the frame (ghost_ring_hi)
+GHOST_OFFSET_MAX = 48  # |dx|, |dy| limit of a manual offset (the sliders have the same range)
+
+
+def ghost_ring_hi(cw: int) -> int:
+    """Outer search radius: 24 px up to ~480 px wide, then 5% of the analysed width, at most 48 px. A thick
+    double pane photographed at 1080p puts the ghost well beyond 24 px. Half rounds up, like Math.round."""
+    return int(min(GHOST_OFFSET_MAX, max(GHOST_RING[1], math.floor(cw * 0.05 + 0.5))))
 GHOST_MAX_W, GHOST_MAX_H = 640, 384  # centred crop (not a resample, so pixel offsets stay exact)
 GHOST_MAX_FRAMES = 12  # frames sampled evenly from the clip (all of them when fewer)
 GHOST_SIGN_FRAMES = 4  # frames deconvolved for the +d / -d sparsity comparison
@@ -4829,7 +6072,7 @@ def estimate_ghost(frames: Any, mask: np.ndarray | None = None, details: dict[st
     picks = _sample_indices(n, m)
     planes = [_ghost_luma(seq[i])[y0 : y0 + ch, x0 : x0 + cw] for i in picks]
 
-    ring_hi = GHOST_RING[1]
+    ring_hi = ghost_ring_hi(cw)
     ph, pw = _next_pow2(ch + ring_hi + 1), _next_pow2(cw + ring_hi + 1)
     cnt = float(mk.sum()) if mk is not None else float(ch * cw)
 
@@ -5023,17 +6266,12 @@ def _ghost_wiener_filter(ph: int, pw: int, dx: int, dy: int, alpha: float) -> np
 
 
 def _deconvolve_ghost_wiener(frame_bgr: np.ndarray, dx: int, dy: int, alpha: float) -> np.ndarray:
-    pad = max(24, abs(dx) * 2, abs(dy) * 2)
-    padded = cv2.copyMakeBorder(frame_bgr, pad, pad, pad, pad, cv2.BORDER_REFLECT101).astype(np.float32)
-    ph, pw = padded.shape[:2]
-    W = _ghost_wiener_filter(ph, pw, dx, dy, alpha)
-
-    out_pad = np.empty_like(padded)
+    # Same padding (power of two, reflect, pad leading) and same rounding (half up) as the browser engine's
+    # deconvolveGhostWienerPy, so the two engines agree to the level and not just to the 3/255 budget.
+    out = np.empty(frame_bgr.shape[:3], dtype=np.float32)
     for c in range(3):
-        spec = np.fft.rfft2(padded[:, :, c])
-        out_pad[:, :, c] = _irfft2(spec * W, s=(ph, pw))
-    cropped = out_pad[pad : ph - pad, pad : pw - pad]
-    return np.clip(cropped, 0, 255).astype(np.uint8)
+        out[:, :, c] = _ghost_wiener_plane(frame_bgr[:, :, c].astype(np.float32), dx, dy, alpha)
+    return np.floor(np.clip(out, 0, 255) + 0.5).astype(np.uint8)
 
 
 _GHOST_REASONS = {
@@ -5073,9 +6311,13 @@ def run_b8_ghost_deconv(
     if not source_frames:
         return []
 
-    dx = max(-20, min(20, int(params.get("b8_dx", 0))))  # same range as the UI sliders
-    dy = max(-20, min(20, int(params.get("b8_dy", 0))))
+    dx = max(-GHOST_OFFSET_MAX, min(GHOST_OFFSET_MAX, int(params.get("b8_dx", 0))))  # same range as the UI sliders
+    dy = max(-GHOST_OFFSET_MAX, min(GHOST_OFFSET_MAX, int(params.get("b8_dy", 0))))
     alpha = max(0.05, min(0.60, float(params.get("b8_alpha", 0.22))))
+    alpha_source = "manual"
+    # "Auto alpha" (default) uses the amplitude measured from the autocorrelation peak when the offset is also
+    # detected automatically; unchecking it, or giving an offset by hand, keeps the slider value.
+    alpha_auto = bool(params.get("b8_alpha_auto", True))
     est: dict[str, Any] | None = None
     if dx != 0 or dy != 0:
         source = "manual"
@@ -5110,6 +6352,9 @@ def run_b8_ghost_deconv(
                 )
             return []
         dx, dy = est["dx"], est["dy"]  # type: ignore[index]
+        if alpha_auto:
+            alpha = max(0.05, min(0.60, float(est["alpha_est"])))
+            alpha_source = "estimated"
 
     in_sum = out_sum = 0.0
     with StreamedOutput(out_dir / "ghost_deconvolved.mp4", fps, len(source_frames)) as out:
@@ -5129,6 +6374,7 @@ def run_b8_ghost_deconv(
         "dx": dx,
         "dy": dy,
         "alpha": alpha,
+        "alpha_source": alpha_source,
         "auto_detected": est is not None,
         "source": source,
         "confidence": est["confidence"] if est else None,
@@ -5214,6 +6460,7 @@ def run_b9_lens_glint(
     score_map = np.zeros((h, w), dtype=np.float32)  # raw map: luminance contrast + local chroma excess
     signed_map = np.zeros((h, w), dtype=np.float32)  # signed weighted contrast of the winning scale (+ dark cavity, - glint)
     best_rad = np.full((h, w), radii[1], dtype=np.int32)
+    best_lum = np.zeros((h, w), dtype=np.float32)  # |luminance contrast| of the winning radius
     valid = h > 2 * margin and w > 2 * margin
 
     for r_in in radii:
@@ -5246,8 +6493,11 @@ def run_b9_lens_glint(
         chroma_term = np.maximum(0.0, chr_in - chr_ring) * 0.35 * sym_w
         sc = lum_term + chroma_term
 
-        better = sc > score_map
-        score_map = np.where(better, sc, score_map)
+        # Colour may raise the heat map but must never choose the radius or replace the signed luminance
+        # contrast: the cavity detector gates and ranks on luminance alone (T1.3).
+        score_map = np.maximum(score_map, sc)
+        better = lum_term > best_lum
+        best_lum = np.where(better, lum_term, best_lum)
         signed_map = np.where(better, lum_signed, signed_map)
         best_rad = np.where(better, r_in, best_rad)
 
@@ -5415,6 +6665,20 @@ def run_b9_lens_glint(
 # ==============================================================================
 # Branch B10: Eulerian Temporal Micro-Motion & LED Flicker Amplifier
 # ==============================================================================
+B10_FAST_HZ = 1.4   # upper edge of the 'mid' band (EMA cutoff)
+B10_SLOW_HZ = 0.35  # lower edge of the 'mid' band / the 'low' band smoother
+
+
+def b10_ema_alpha(cutoff_hz: float, fps: float) -> float:
+    """One-pole smoothing weight for a cutoff in Hz at the clip's frame rate."""
+    return 1.0 - math.exp(-2.0 * math.pi * cutoff_hz / max(1e-3, float(fps)))
+
+
+def b10_tap_span(fps: float) -> int:
+    """Frames either side for the 'high' band difference: about 1/15 s, as the old +-1 frame was at 15 fps."""
+    return max(1, int(round(float(fps) / 15.0)))
+
+
 def run_b10_temporal_amp(
     stabilized: Any,
     out_dir: Path,
@@ -5442,7 +6706,17 @@ def run_b10_temporal_amp(
             acc += f
         mean_img = (acc / T_n).astype(np.float32)
         del acc
-    ema_fast = frames[0].astype(np.float32)
+    # Filter constants are in Hz, so the same flicker is amplified the same at any frame rate.
+    # (1.4 Hz / 0.35 Hz reproduce the old fixed 0.45 / 0.14 weights at 15 fps.)
+    a_fast = b10_ema_alpha(B10_FAST_HZ, fps)
+    a_slow = b10_ema_alpha(B10_SLOW_HZ, fps)
+    tap = b10_tap_span(fps)
+    # Start from the mean of the first frames, not frame 0, so the low band has no start-up transient.
+    n_init = min(5, T_n)
+    init = np.zeros(frames[0].shape, dtype=np.float32)
+    for k in range(n_init):
+        init += frames[k].astype(np.float32)
+    ema_fast = init / n_init
     ema_slow = ema_fast.copy()
     energy_acc = 0.0
 
@@ -5451,12 +6725,12 @@ def run_b10_temporal_amp(
             if cancel_check is not None:
                 cancel_check()
             cur = frames[t].astype(np.float32)
-            ema_fast = 0.45 * cur + 0.55 * ema_fast
-            ema_slow = 0.14 * cur + 0.86 * ema_slow
+            ema_fast = a_fast * cur + (1.0 - a_fast) * ema_fast
+            ema_slow = a_slow * cur + (1.0 - a_slow) * ema_slow
 
             if band == "high":
-                prev_f = frames[max(0, t - 1)].astype(np.float32)
-                next_f = frames[min(T_n - 1, t + 1)].astype(np.float32)
+                prev_f = frames[max(0, t - tap)].astype(np.float32)
+                next_f = frames[min(T_n - 1, t + tap)].astype(np.float32)
                 delta = cur - (prev_f + cur + next_f) / 3.0
             elif band == "low":
                 delta = ema_slow - mean_img
@@ -5480,7 +6754,10 @@ def run_b10_temporal_amp(
             "title": f"B10 · Micro-Motion & Flicker Amp ({band} {int(round(gain))}×)",
             "path": out_path,
             "video_path": vid_path,
-            "metrics": {"band": band, "gain": gain, "mean_temporal_energy": mean_energy},
+            "metrics": {
+                "band": band, "gain": gain, "mean_temporal_energy": mean_energy,
+                "fps": round(float(fps), 3), "fast_hz": B10_FAST_HZ, "slow_hz": B10_SLOW_HZ,
+            },
         }
     ]
 
@@ -5662,10 +6939,16 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         acquired = True
         cancel_cb()
 
+        preview = bool(req.params.get("preview"))
+        if preview:
+            req = req.model_copy(update={"params": {**req.params, **PREVIEW_PROFILE}})
+
         with JOBS_LOCK:
             JOBS[job_id]["status"] = "running"
             JOBS[job_id]["progress"] = 5
-            JOBS[job_id]["logs"].append("Worker slot acquired; starting forensic pipeline...")
+            JOBS[job_id]["logs"].append(
+                PREVIEW_NOTE if preview else "Worker slot acquired; starting forensic pipeline..."
+            )
 
         run_dir = safe_run_dir(req.run_id)
         src_files = sorted(p for p in (run_dir / "00_source").glob("*") if p.is_file())
@@ -5798,6 +7081,11 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         cand_for_b6: Path | None = None
         cand_frames_for_b6: Any = None
         cand_label = "B1_RPCA"
+        # Which branch B6 audits: "auto" keeps the chain B3 -> B4 -> B5 (the last one that ran wins), anything else
+        # names that one branch (b1_rpca = the low-rank frames against the raw reference).
+        b6_pick = str(req.params.get("b6_candidate", "auto")).lower()
+        if b6_pick not in B6_CANDIDATES:
+            b6_pick = "auto"
 
         if "B3_RETINEXFORMER" in req.branches:
             log_step("Running B3 Retinex Low-Light Video Lift...", 55)
@@ -5810,11 +7098,11 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                     video_frames=rpca_vid_frames,
                     fps=out_fps,
                     cancel_check=cancel_cb,
-                    keep_store=(lambda n, h, w: planner.new_store("b3_retinex", n, h, w)) if want_b6 else None,
+                    keep_store=(lambda n, h, w: planner.new_store("b3_retinex", n, h, w)) if want_b6 and b6_pick in ("auto", "b3") else None,
                 )
             log_note(st.summary())
             artifacts.extend(b3_res)
-            if b3_res:
+            if b3_res and b6_pick in ("auto", "b3"):
                 cand_for_b6 = b3_res[0]["path"]
                 cand_frames_for_b6 = ret_vid_frames or rpca_vid_frames
                 cand_label = "B3_Retinex"
@@ -5822,7 +7110,9 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         if "B4_MULTIFRAME_SR" in req.branches:
             log_step("Running B4 Multi-Frame 2× Temporal Video Restoration...", 68)
             sr_input_frames = rpca_vid_frames if need_rpca else stab_frames
-            keep_b4 = want_b6 and "B3_RETINEXFORMER" not in req.branches
+            # B3 runs first: if it produced the B6 candidate, B4's store is not needed; if B3 was not
+            # selected or failed (guarded), B4 is the candidate and must keep its frames for the coherence video.
+            keep_b4 = want_b6 and (b6_pick == "b4" or (b6_pick == "auto" and cand_for_b6 is None))
             with stage("B4 multi-frame restoration") as st:
                 b4_res, sr_vid_frames = guarded("B4_MULTIFRAME_SR", ([], None), run_b4_multiframe_sr,
                     sr_input_frames,
@@ -5836,12 +7126,13 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             artifacts.extend(b4_res)
             if b4_res:
                 log_step(f"B4 computed on {b4_res[0]['metrics']['compute']}.", 72)
-            if cand_for_b6 is None and b4_res:
+            if b4_res and (b6_pick == "b4" or (b6_pick == "auto" and cand_for_b6 is None)):
                 cand_for_b6 = b4_res[0]["path"]
                 cand_frames_for_b6 = sr_vid_frames
                 cand_label = "B4_SR"
 
         branch_skips: list[dict[str, Any]] = []  # a branch that ran but wrote nothing, with why
+        b5_sampled_idx: list[int] | None = None  # source frames B5 actually processed (None = all/aligned)
         if "B5_WINDOWSEAT" in req.branches:
             log_step("Running B5 WindowSeat DiT Dereflection Video [EXPLORATORY]...", 78)
             # Exploratory and dependent on external hardware and code: a failure is recorded and the
@@ -5866,10 +7157,11 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 log_note(f"ERROR: B5 WindowSeat failed and was skipped: {exc}")
             else:
                 artifacts.extend(b5_res)
-                if b5_res:
+                if b5_res and b6_pick in ("auto", "b5"):
                     cand_for_b6 = b5_res[0].get("clean_path", b5_res[0]["path"])
                     cand_frames_for_b6 = ws_clean_frames if len(ws_clean_frames) > 1 else None
                     cand_label = "B5_WindowSeat"
+                    b5_sampled_idx = (b5_res[0].get("metrics") or {}).get("sampled_indices")
 
         if "B7_SPECTRAL_CHROMA" in req.branches:
             log_step("Computing B7 Spectral Chroma & Decorrelation Stretch...", 81)
@@ -5930,6 +7222,33 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 )
             log_note(st.summary())
 
+        if "B11_DARK_ENVELOPE" in req.branches:
+            log_step("Computing B11 low-percentile dark envelope...", 87)
+            with stage("B11 dark envelope") as st:
+                artifacts.extend(
+                    guarded("B11_DARK_ENVELOPE", [], run_b11_dark_envelope,
+                        stab_frames,
+                        branches_root / "B11_dark_envelope",
+                        req.params,
+                        cancel_check=cancel_cb,
+                    )
+                )
+            log_note(st.summary())
+
+        if "B12_IR_CHANNEL_ISO" in req.branches:
+            log_step("Computing B12 near-IR / channel isolation...", 88)
+            with stage("B12 IR channel isolation") as st:
+                artifacts.extend(
+                    guarded("B12_IR_CHANNEL_ISO", [], run_b12_ir_channel,
+                        stab_frames,
+                        branches_root / "B12_ir_channel",
+                        req.params,
+                        fps=out_fps,
+                        cancel_check=cancel_cb,
+                    )
+                )
+            log_note(st.summary())
+
         hallucination_ratio: float | None = None  # None = not computed (B6 not run or failed), never 0.0
         per_frame_ratios: list[float] = []
         if "B6_UNCERTAINTY_MAP" in req.branches:
@@ -5944,6 +7263,9 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 b6_cand = cand_for_b6
                 b6_ref_frames = rpca_vid_frames
                 b6_cand_frames = cand_frames_for_b6
+                if cand_label == "B5_WindowSeat" and b5_sampled_idx and b6_ref_frames and b6_cand_frames:
+                    # B5 ran on an even subsample: pair each output with ITS source frame, not frame i.
+                    b6_ref_frames = [b6_ref_frames[i] for i in b5_sampled_idx if i < len(b6_ref_frames)]
 
             if b6_cand is not None and b6_ref.exists():
                 log_step(f"Computing B6 Cross-Branch Coherence Map & Video ({cand_label})...", 88)
@@ -5959,6 +7281,15 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                         cancel_check=cancel_cb,
                     )
                 log_note(st.summary())
+                if b6_res:
+                    wanted = {"b1_rpca": "B1_RPCA_vs_Raw", "b3": "B3_Retinex", "b4": "B4_SR", "b5": "B5_WindowSeat"}.get(b6_pick)
+                    fell_back = wanted is not None and cand_label != wanted
+                    b6_res[0].setdefault("metrics", {}).update({"candidate_requested": b6_pick, "candidate_fallback": fell_back})
+                    if fell_back:
+                        note = (f"B6 was asked to audit {wanted} but that branch produced nothing (not selected or failed); "
+                                f"it audited {cand_label} instead.")
+                        b1_warnings.append(note)
+                        log_note("WARNING: " + note)
                 artifacts.extend(b6_res)
 
         if "OUT_CONTACT_SHEET" in req.branches:
@@ -5973,20 +7304,29 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             rpca_vid = b1_dir / "rpca_lowrank.mp4"
             ret_vid = branches_root / "B3_retinexformer" / "retinex_lifted.mp4"
             flow_vid = branches_root / "B2_optical_flow" / "optical_flow_h264.mp4"
-            extra_vid = next(
-                (
-                    Path(a["video_path"])
-                    for a in artifacts
-                    if a.get("branch") in {"B7_SPECTRAL_CHROMA", "B8_GHOST_DECONV", "B9_LENS_GLINT", "B10_TEMPORAL_AMP"}
-                    and a.get("video_path")
-                    and Path(a["video_path"]).exists()
-                ),
-                None,
-            )
+            def _vid_of(branches: set[str]) -> Path | None:
+                return next(
+                    (
+                        Path(a["video_path"])
+                        for a in artifacts
+                        if a.get("branch") in branches
+                        and a.get("video_path")
+                        and Path(a["video_path"]).exists()
+                    ),
+                    None,
+                )
+
+            # Priority: B1 RPCA > B3 > B4 > B7-B10 > B2 flow > B5 (exploratory, keeps its own banner).
+            extra_vid = _vid_of({"B7_SPECTRAL_CHROMA", "B8_GHOST_DECONV", "B9_LENS_GLINT", "B10_TEMPORAL_AMP"})
+            b4_vid = _vid_of({"B4_MULTIFRAME_SR"})
+            b5_vid = _vid_of({"B5_WINDOWSEAT"})
             right_vid = (
                 rpca_vid if rpca_vid.exists() else
                 ret_vid if ret_vid.exists() else
+                b4_vid if b4_vid is not None else
                 extra_vid if extra_vid is not None else
+                flow_vid if flow_vid.exists() else
+                b5_vid if b5_vid is not None else
                 flow_vid
             )
             if right_vid.exists():
@@ -6020,6 +7360,9 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             "created_utc": datetime.now(timezone.utc).isoformat(),
             "version": APP_VERSION,
             "environment": collect_environment_info(),
+            "manifest_schema": MANIFEST_SCHEMA,
+            "mode": "preview" if preview else "forensic",
+            "source_mode": "upload",
             "source_file": video_path.name,
             # The bytes the job started from (equal to the upload hash when verified). A change during
             # the job is recorded in source_integrity and never replaces this value.
@@ -6063,11 +7406,18 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             "bundle_layout": BUNDLE_LAYOUT,
             "artifacts": manifest_artifacts,
         }
+        if preview:
+            manifest["preview_note"] = PREVIEW_NOTE
+            manifest["preview_profile"] = dict(PREVIEW_PROFILE)
+            for art in manifest["artifacts"]:
+                art["tier"] = "EXPLORATORY"
+                art["metrics"] = {**art.get("metrics", {}), "preview": True}
         write_json_atomic(job_root / "manifest.json", manifest)
         if source_changed:
             # The job's own manifest keeps the record; the run manifest (and so bundle.zip) is left alone.
             raise RuntimeError(integrity["summary"] + " Job failed; the run manifest was not updated.")
-        write_json_atomic(run_dir / "manifest.json", manifest)
+        if not preview:  # a preview never replaces the sealed run manifest the evidence bundle is built from
+            write_json_atomic(run_dir / "manifest.json", manifest)
 
         with JOBS_LOCK:
             JOBS[job_id]["status"] = "completed"
@@ -6118,6 +7468,14 @@ app = FastAPI(title="MirrorLab Forensic Optical Backend", version=APP_VERSION)
 UPLOAD_FORM_OVERHEAD_BYTES = 1 << 20  # multipart boundaries and part headers
 
 
+class _UploadTooLargeError(HTTPException):
+    """Raised inside the ASGI receive wrapper. As an HTTPException, FastAPI's body parsing re-raises it
+    to its handler (413); if it escapes the app instead, UploadSizeLimitMiddleware answers 413 itself."""
+
+    def __init__(self) -> None:
+        super().__init__(status_code=413, detail="Uploaded media exceeds 2 GB size limit.")
+
+
 class UploadSizeLimitMiddleware:
     """Refuse an oversize /api/analyze body before Starlette spools it to a temp file."""
 
@@ -6142,10 +7500,23 @@ class UploadSizeLimitMiddleware:
             if message["type"] == "http.request":
                 received += len(message.get("body", b""))
                 if received > limit:  # chunked, or a false Content-Length
-                    raise HTTPException(status_code=413, detail=detail)
+                    raise _UploadTooLargeError()
             return message
 
-        await self.app(scope, limited_receive, send)
+        started = False
+
+        async def tracking_send(message: Any) -> None:
+            nonlocal started
+            if message["type"] == "http.response.start":
+                started = True
+            await send(message)
+
+        try:
+            await self.app(scope, limited_receive, tracking_send)
+        except _UploadTooLargeError:
+            if started:
+                raise
+            await JSONResponse(status_code=413, content={"detail": detail})(scope, receive, send)
 
 
 app.add_middleware(UploadSizeLimitMiddleware)
@@ -6284,7 +7655,7 @@ def _analyze_uploaded_media(
         else max(1, min(MAX_ANALYSIS_FRAMES, int(max_preview_frames)))
     )
     need, est_w, est_h, est_n = estimate_decode_bytes(
-        dst_path, clamped_preview, frame_step, start_frame, end_frame
+        dst_path, clamped_preview, frame_step, start_frame, end_frame, start_sec, end_sec, source_fps
     )
     ram_gate(
         need,
@@ -6341,6 +7712,14 @@ def health() -> dict[str, Any]:
     return {"status": "ok", "version": APP_VERSION, "hardware": probe_hardware()}
 
 
+def sanitize_upload_name(filename: str) -> str:
+    """A storage-safe file name: no path parts, control characters, spaces or leading dots (the extension is
+    kept, the decoder is chosen by it). An empty result becomes upload.bin."""
+    base = re.split(r"[\\/]", filename.replace("\x00", "_"))[-1]
+    cleaned = re.sub(r"[^A-Za-z0-9._-]", "_", base).lstrip(".")[:120]
+    return cleaned or "upload.bin"
+
+
 def _store_upload(src_file: Any, dst_path: Path) -> tuple[int, str]:
     """Copy the spooled upload into the run, hashing every byte. Returns (size, SHA-256)."""
     total = 0
@@ -6363,12 +7742,12 @@ async def api_analyze(
     end_sec: float | None = None,
     start_frame: int | None = None,
     end_frame: int | None = None,
-    max_preview_frames: int = 300,
-    frame_step: int = 1,
-    sampling_mode: str = "step",
-    max_preview_width: int = 560,
-    source_fps: float | None = None,
-    source_fps_origin: str | None = None,
+    max_preview_frames: int = Query(default=300, ge=0, le=10000),
+    frame_step: int = Query(default=1, ge=1, le=30),
+    sampling_mode: str = Query(default="step", pattern="^(step|autofit)$"),
+    max_preview_width: int = Query(default=560, ge=64, le=1920),
+    source_fps: float | None = Query(default=None, ge=0.1, le=1000.0),
+    source_fps_origin: str | None = Query(default=None, max_length=64),
 ) -> JSONResponse:
     if not file.filename:
         raise HTTPException(status_code=400, detail="Missing filename.")
@@ -6385,9 +7764,7 @@ async def api_analyze(
     if start_frame is not None and end_frame is not None and end_frame < start_frame:
         raise HTTPException(status_code=400, detail="end_frame must be >= start_frame.")
 
-    safe_name = Path(file.filename).name.replace("/", "_").replace("\\", "_")
-    if not safe_name:
-        raise HTTPException(status_code=400, detail="Invalid filename.")
+    safe_name = sanitize_upload_name(file.filename)
 
     try:
         declared = int(request.headers.get("content-length") or 0)
@@ -6573,7 +7950,7 @@ def api_export_window_video(req: WindowExportRequest) -> JSONResponse:
 
 
 @app.post("/api/run")
-def api_run(req: RunRequest, background_tasks: BackgroundTasks) -> dict[str, str]:
+def api_run(req: RunRequest) -> dict[str, str]:
     run_dir = safe_run_dir(req.run_id)
     job_id = uuid.uuid4().hex[:12]
     with JOBS_LOCK:
@@ -6592,8 +7969,26 @@ def api_run(req: RunRequest, background_tasks: BackgroundTasks) -> dict[str, str
             "error": None,
         }
 
-    background_tasks.add_task(execute_job, job_id, req)
+    _job_executor().submit(execute_job, job_id, req)  # execute_job handles its own errors and cancellation
     return {"job_id": job_id, "run_id": req.run_id}
+
+
+def _job_from_disk(job_id: str) -> dict[str, Any] | None:
+    """A finished job whose in-memory record is gone (server restart): its sealed manifest on disk is the record.
+    Only completed jobs have one; running, failed and cancelled jobs are not recoverable."""
+    try:
+        for run in RUNS_DIR.iterdir():
+            mf = run / "02_jobs" / job_id / "manifest.json"
+            if run.is_dir() and RUN_ID_RE.match(run.name) and mf.is_file():
+                manifest = json.loads(mf.read_text(encoding="utf-8"))
+                return {
+                    "job_id": job_id, "run_id": run.name, "status": "completed", "progress": 100,
+                    "logs": ["Recovered from the sealed manifest on disk (the server was restarted since this job ran)."],
+                    "manifest": manifest, "error": None,
+                }
+    except (OSError, ValueError):
+        return None
+    return None
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -6617,7 +8012,10 @@ def api_job_status(job_id: str) -> dict[str, Any]:
     with JOBS_LOCK:
         job = JOBS.get(job_id)
         if not job:
-            raise HTTPException(status_code=404, detail="Job not found.")
+            recovered = _job_from_disk(job_id)
+            if recovered is None:
+                raise HTTPException(status_code=404, detail="Job not found.")
+            return recovered
         return {
             "job_id": job["job_id"],
             "run_id": job["run_id"],
@@ -6635,8 +8033,84 @@ BUNDLE_LAYOUT = (
     "job); every job's own manifest is at 02_jobs/<job>/manifest.json. source_integrity.json carries "
     "the upload hash; 00_source/ is included only with ?include_source=1. CHECKSUMS.sha256 lists the "
     "manifest-recorded hashes after each file was verified against them; manifest.sha256 is the hash "
-    "of manifest.json as stored in the bundle."
+    "of manifest.json as stored in the bundle. verify_bundle.py (standard library only) re-checks all of it offline."
 )
+
+
+VERIFY_BUNDLE_PY = r"""#!/usr/bin/env python3
+# MirrorLab evidence bundle verifier. Standard library only; no MirrorLab, FastAPI or OpenCV needed.
+# Usage: python verify_bundle.py [BUNDLE.zip | UNZIPPED_DIR]   (default: the folder this file is in)
+# Exit code 0 = every check passed; 1 = something is altered, missing or unreadable; 2 = bad usage.
+# It checks: manifest.sha256 against manifest.json, every line of CHECKSUMS.sha256 against the file, and
+# source_integrity.json against 00_source/ when the source was bundled. Get this script from a copy you trust:
+# a tampered bundle could carry a tampered verifier.
+import hashlib, io, json, os, sys, zipfile
+
+def main(argv):
+    target = argv[1] if len(argv) > 1 else os.path.dirname(os.path.abspath(__file__))
+    zf = None
+    if os.path.isfile(target) and zipfile.is_zipfile(target):
+        zf = zipfile.ZipFile(target)
+    elif not os.path.isdir(target):
+        print("Not a zip file or folder: " + target); return 2
+    names = set(zf.namelist()) if zf else {os.path.relpath(os.path.join(d, f), target).replace(os.sep, "/")
+                                          for d, _, fs in os.walk(target) for f in fs}
+    def opener(rel):
+        return zf.open(rel) if zf else open(os.path.join(target, rel), "rb")
+    def sha(rel):
+        h = hashlib.sha256()
+        with opener(rel) as fh:
+            for chunk in iter(lambda: fh.read(1 << 20), b""):
+                h.update(chunk)
+        return h.hexdigest()
+    def read(rel):
+        with opener(rel) as fh:
+            return fh.read()
+    bad, ok = [], 0
+    def check(rel, expect):
+        nonlocal ok
+        if rel.startswith("/") or ".." in rel.split("/"):
+            bad.append((rel, "unsafe path")); return
+        if rel not in names:
+            bad.append((rel, "MISSING")); return
+        got = sha(rel)
+        if got != expect:
+            bad.append((rel, "ALTERED (expected %s.. got %s..)" % (expect[:12], got[:12])))
+        else:
+            ok += 1
+    for need in ("manifest.json", "manifest.sha256", "CHECKSUMS.sha256"):
+        if need not in names:
+            bad.append((need, "MISSING"))
+    if not bad:
+        want = read("manifest.sha256").decode("utf-8", "replace").split()
+        if len(want) >= 1:
+            check("manifest.json", want[0])
+        listed = set()
+        for line in read("CHECKSUMS.sha256").decode("utf-8", "replace").splitlines():
+            if line.strip():
+                digest, _, rel = line.partition("  ")
+                listed.add(rel); check(rel, digest.strip())
+        if "source_integrity.json" in names:
+            try:
+                rec = json.loads(read("source_integrity.json").decode("utf-8"))
+                src = "00_source/" + str(rec.get("file"))
+                if src in names:
+                    check(src, rec.get("sha256", ""))
+                else:
+                    print("note: the original source file is not in this bundle (it was exported without it)")
+            except ValueError:
+                bad.append(("source_integrity.json", "unreadable"))
+        for extra in sorted(names - listed - {"manifest.sha256", "CHECKSUMS.sha256", "verify_bundle.py"}):
+            if not extra.endswith("/") and not extra.startswith("00_source/"):
+                print("note: not covered by CHECKSUMS.sha256: " + extra)
+    for rel, why in bad:
+        print("FAIL  %s  %s" % (rel, why))
+    print("%d file(s) verified, %d problem(s)" % (ok, len(bad)))
+    return 1 if bad else 0
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv))
+"""
 
 
 class BundleIntegrityError(Exception):
@@ -6682,25 +8156,29 @@ def _manifest_file_entries(manifest: dict[str, Any], run_id: str, origin: str,
     return out
 
 
-def _build_evidence_bundle_zip(run_root: Path, run_id: str, include_source: bool = False) -> Path:
+def _build_evidence_bundle_zip(
+    run_root: Path, run_id: str, include_source: bool = False, scope: str = "latest"
+) -> Path:
     if not (run_root / "manifest.json").is_file():
         raise FileNotFoundError("No sealed manifest.json found in this run workspace.")
     bundle_dir = run_root / "01_exports"
     bundle_dir.mkdir(parents=True, exist_ok=True)
-    suffix = "_with_source" if include_source else ""
+    suffix = ("_with_source" if include_source else "") + ("_all_jobs" if scope == "all" else "")
     zip_path = bundle_dir / f"mirrorlab_evidence_{run_id}{suffix}.zip"
     # Built under a unique name and renamed into place, so a second request cannot truncate or
     # interleave with a bundle that is still being written or downloaded.
     tmp_path = bundle_dir / f".{zip_path.name}.{uuid.uuid4().hex[:8]}.part"
     try:
-        _write_bundle(tmp_path, run_root, run_id, include_source)
+        _write_bundle(tmp_path, run_root, run_id, include_source, scope)
         os.replace(tmp_path, zip_path)
     finally:
         tmp_path.unlink(missing_ok=True)
     return zip_path
 
 
-def _write_bundle(zip_path: Path, run_root: Path, run_id: str, include_source: bool = False) -> None:
+def _write_bundle(
+    zip_path: Path, run_root: Path, run_id: str, include_source: bool = False, scope: str = "latest"
+) -> None:
     def method(p: Path) -> int:  # PNG and MP4 are already compressed; deflating them only costs time
         return zipfile.ZIP_STORED if p.suffix.lower() in {".png", ".mp4"} else zipfile.ZIP_DEFLATED
 
@@ -6713,9 +8191,17 @@ def _write_bundle(zip_path: Path, run_root: Path, run_id: str, include_source: b
 
     # Manifests: the run manifest plus every job's own, each read once and bundled from those bytes.
     manifest_blobs: list[tuple[str, bytes, dict[str, Any]]] = []
-    candidates = ["manifest.json"] + [
-        f"02_jobs/{d.name}/manifest.json" for d in sorted((run_root / "02_jobs").glob("*")) if d.is_dir()
-    ]
+    # scope="latest" bundles only the job the sealed root manifest points at, so an older job that failed
+    # mid-write cannot block the current evidence; scope="all" archives and verifies every job.
+    job_dirs = [d.name for d in sorted((run_root / "02_jobs").glob("*")) if d.is_dir()]
+    if scope != "all":
+        try:
+            latest = json.loads((run_root / "manifest.json").read_text(encoding="utf-8")).get("job_id")
+        except (OSError, ValueError):
+            latest = None
+        if isinstance(latest, str) and latest in job_dirs:
+            job_dirs = [latest]
+    candidates = ["manifest.json"] + [f"02_jobs/{name}/manifest.json" for name in job_dirs]
     for rel in candidates:
         p = confined(rel)
         if p is None:
@@ -6797,6 +8283,8 @@ def _write_bundle(zip_path: Path, run_root: Path, run_id: str, include_source: b
         root_raw = manifest_blobs[0][1]
         zf.writestr("manifest.sha256", f"{hashlib.sha256(root_raw).hexdigest()}  manifest.json\n")
         zf.writestr("CHECKSUMS.sha256", "".join(f"{sha}  {arc}\n" for arc, sha in sorted(checks)))
+        # Deliberately not listed in CHECKSUMS.sha256: a hash list cannot vouch for the program that reads it.
+        zf.writestr("verify_bundle.py", VERIFY_BUNDLE_PY)
 
 
 @app.get("/api/runs")
@@ -6832,27 +8320,40 @@ def api_list_runs() -> dict[str, Any]:
 
 
 @app.get("/api/runs/{run_id}/bundle.zip")
-def api_download_evidence_bundle(run_id: str, include_source: int = 0) -> FileResponse:
+def api_download_evidence_bundle(run_id: str, include_source: int = 0, scope: str = "latest") -> FileResponse:
+    if scope not in ("latest", "all"):
+        raise HTTPException(status_code=422, detail="scope must be 'latest' or 'all'.")
     run_root = safe_run_dir(run_id)
     if not run_root.exists():
         raise HTTPException(status_code=404, detail=f"Run workspace '{run_id}' not found.")
+    previews = [m for m in sorted((run_root / "02_jobs").glob("*/manifest.json")) if is_preview_manifest(m)]
+    if previews and (scope == "all" or not (run_root / "manifest.json").is_file()):
+        raise HTTPException(
+            status_code=409,
+            detail="This run holds NON-FORENSIC preview results, which cannot be exported as evidence. "
+            "Run the analysis in Forensic mode and export the latest job (scope=latest).",
+        )
+    _acquire_run_use(run_id)  # held until the ZIP has been streamed (HeldFileResponse releases it)
     try:
-        with run_in_use(run_id):
-            zip_path = _build_evidence_bundle_zip(run_root, run_id, bool(include_source))
+        zip_path = _build_evidence_bundle_zip(run_root, run_id, bool(include_source), scope)
     except FileNotFoundError as exc:
+        _release_run_use(run_id)
         raise HTTPException(status_code=404, detail=str(exc)) from exc
     except BundleIntegrityError as exc:
+        _release_run_use(run_id)
         raise HTTPException(
             status_code=409,
             detail={"message": "Evidence integrity check failed; no bundle was produced.", "problems": exc.problems},
         ) from exc
     except Exception as exc:
+        _release_run_use(run_id)
         raise HTTPException(status_code=500, detail=f"Failed to build evidence bundle: {exc}") from exc
-    return FileResponse(
+    return HeldFileResponse(
         zip_path,
         media_type="application/zip",
         filename=zip_path.name,
         headers={"Cache-Control": "no-store"},
+        run_id=run_id,
     )
 
 
@@ -6875,7 +8376,16 @@ def api_serve_artifact(run_id: str, file_path: str) -> FileResponse:
     target = (run_root / file_path).resolve()
     if not target.is_relative_to(run_root) or not target.is_file():
         raise HTTPException(status_code=404, detail="Artifact not found.")
-    return FileResponse(target, headers={"Cache-Control": "no-store"})
+    # Internal working files are not artifacts: scratch stores, B5 raw/unstamped frames, B5 input
+    # sequences, in-progress writes and dot-files, and the original source (it leaves via the bundle).
+    rel_parts = target.relative_to(run_root).parts
+    if (
+        any(part in INTERNAL_ARTIFACT_DIRS or part.startswith(".") or part.endswith(".part") for part in rel_parts)
+        or rel_parts[0] == "00_source"
+    ):
+        raise HTTPException(status_code=404, detail="Artifact not found.")
+    _acquire_run_use(run_id)
+    return HeldFileResponse(target, headers={"Cache-Control": "no-store"}, run_id=run_id)
 
 
 def check_bind_security(host: str, token: str | None, insecure_no_token: bool) -> str | None:
@@ -6896,7 +8406,7 @@ def check_bind_security(host: str, token: str | None, insecure_no_token: bool) -
 
 
 def main() -> None:
-    global RUNS_DIR, JOB_SEMAPHORE, API_TOKEN, MAX_RUNS_GB, QUOTA_ACTION
+    global RUNS_DIR, JOB_SEMAPHORE, JOB_SLOTS, API_TOKEN, MAX_RUNS_GB, QUOTA_ACTION
     parser = argparse.ArgumentParser(description="MirrorLab Single-File Linux Forensic Backend")
     parser.add_argument("--host", default="127.0.0.1", help="Bind host (default: 127.0.0.1)")
     parser.add_argument("--port", type=int, default=8000, help="Bind port (default: 8000)")
@@ -6905,6 +8415,11 @@ def main() -> None:
         "--cors-origins",
         default=None,
         help="Comma-separated allowed CORS origins (default: $MIRRORLAB_CORS_ORIGINS, else localhost and 127.0.0.1 on the bound port)",
+    )
+    parser.add_argument(
+        "--no-auto-install",
+        action="store_true",
+        help="Do not install missing Python packages automatically (also $MIRRORLAB_AUTO_INSTALL=0); exit with the pip command instead",
     )
     parser.add_argument(
         "--allow-file-origin",
@@ -6944,7 +8459,8 @@ def main() -> None:
 
     RUNS_DIR = args.runs_dir.resolve()
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
-    JOB_SEMAPHORE = threading.Semaphore(max(1, int(args.max_concurrent_jobs)))
+    JOB_SLOTS = max(1, int(args.max_concurrent_jobs))
+    JOB_SEMAPHORE = threading.Semaphore(JOB_SLOTS)
 
     if args.api_token is not None:
         API_TOKEN = args.api_token.strip() or None

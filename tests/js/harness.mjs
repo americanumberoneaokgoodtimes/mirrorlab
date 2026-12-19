@@ -18,6 +18,13 @@ const makeContext = (extra) => vm.createContext({
   console, performance, TextEncoder, TextDecoder, Blob, URL, setTimeout, clearTimeout, ...extra,
 });
 
+/** The worker's source text exactly as the browser builds the Blob (template literal evaluated). */
+export function workerSourceText() {
+  const h = html();
+  const [a, b] = workerSpan(h);
+  return vm.runInNewContext('`' + h.slice(a, b) + '`');
+}
+
 /** The browser CV engine: the worker's functions are properties of the returned context. */
 export function loadWorker() {
   const h = html();
