@@ -26,6 +26,8 @@ from __future__ import annotations
 
 import argparse
 import atexit
+import bisect
+import collections
 import base64
 import concurrent.futures
 import contextlib
@@ -84,7 +86,9 @@ _CORE_DEPS = (
     (("uvicorn",), "uvicorn"),
     (("python_multipart", "multipart"), "python-multipart"),
 )
-_OPTIONAL_DEPS = ((("scipy",), "scipy"),)  # faster FFT for B8; the code falls back to NumPy without it
+# scipy: faster FFT for B8. threadpoolctl: stops the matrix library from oversubscribing the CPU under our own
+# thread pool (B1's refit runs about 2x faster). The code falls back to NumPy / the default threading without them.
+_OPTIONAL_DEPS = ((("scipy",), "scipy"), (("threadpoolctl",), "threadpoolctl"))
 _VENV_ENV = "MIRRORLAB_BOOTSTRAPPED"
 
 
@@ -188,7 +192,7 @@ import uvicorn
 from fastapi import BackgroundTasks, FastAPI, File, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
+from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse, Response
 from urllib.parse import urlsplit
 from PIL import Image, ImageDraw, ImageFont
 from pydantic import BaseModel, Field, field_validator, model_validator
@@ -356,6 +360,41 @@ def _validate_quad(v: list[list[int]]) -> list[list[int]]:
     return ordered
 
 
+# Run-parameter limits (inclusive). Wide enough for every control in the page, narrow enough that a stale preset or a
+# scripted client cannot ask for a value the engine would silently clamp or that makes no sense.
+PARAM_INTEGER_KEYS = {"frame_step", "b1_frames", "b5_max_frames", "b8_dx", "b8_dy"}
+PARAM_RANGES: dict[str, tuple[float, float]] = {
+    "frame_step": (1, 30),
+    "b1_frames": (0, 100000),
+    "b5_max_frames": (1, 120),
+    "b8_dx": (-512, 512),
+    "b8_dy": (-512, 512),
+    "b1_clahe": (0, 40),
+    "b1_lambda": (0.001, 100),
+    "b2_gain": (0, 100),
+    "b2_plane_thresh": (0.01, 100),
+    "b3_gamma": (0.1, 10),
+    "b4_sharp": (0, 5),
+    "b5_strength": (0, 2),
+    "b7_boost": (0, 20),
+    "b8_alpha": (0, 1),
+    "b9_sensitivity": (0.1, 20),
+    "b10_gain": (0, 200),
+    "b11_percentile": (0, 50),
+    "b12_boost": (0, 50),
+}
+PARAM_CHOICES: dict[str, Any] = {
+    "sampling_mode": {"step", "autofit"},
+    "b1_anchor": lambda: {"auto", *B1_ANCHORS},
+    "analysis_res": lambda: set(ANALYSIS_RES_CAPS),
+    "b6_candidate": lambda: set(B6_CANDIDATES),
+    "b7_mode": {"dstretch", "rb_skew", "lab_chroma"},
+    "b10_band": {"low", "mid", "high"},
+    "b12_view": lambda: set(B12_VIEWS),
+    "b3_ckpt": lambda: set(ALLOWED_RETINEX_CKPTS),
+}
+
+
 class RunRequest(BaseModel):
     """Payload submitted by the Web UI or CLI to start selected processing branches."""
 
@@ -393,24 +432,32 @@ class RunRequest(BaseModel):
     @classmethod
     def validate_params(cls, v: dict[str, Any]) -> dict[str, Any]:
         # Reject bad numbers now rather than after the branches have run. null means "default".
-        integer_keys = {"frame_step", "b1_frames", "b5_max_frames", "b8_dx", "b8_dy"}
-        numeric_keys = integer_keys | {
-            "b1_clahe", "b1_lambda", "b2_gain", "b3_gamma", "b4_sharp", "b5_strength",
-            "b7_boost", "b8_alpha", "b9_sensitivity", "b10_gain",
-        }
+        # Every numeric key has a range and every enumerated key a set of allowed values, so a value the
+        # engine would clamp, ignore or misread is refused instead of being recorded in the manifest as if used.
         out: dict[str, Any] = {}
         for key, val in v.items():
-            if key in numeric_keys:
+            if key in PARAM_RANGES:
                 if val is None:
                     continue
+                if isinstance(val, bool):
+                    raise ValueError(f"params.{key} must be a number.")
                 try:
                     num = float(val)
                 except (TypeError, ValueError):
                     raise ValueError(f"params.{key} must be a number.") from None
-                if not math.isfinite(num) or (key in integer_keys and not num.is_integer()):
-                    kind = "a whole number" if key in integer_keys else "finite"
+                is_int = key in PARAM_INTEGER_KEYS
+                if not math.isfinite(num) or (is_int and not num.is_integer()):
+                    kind = "a whole number" if is_int else "finite"
                     raise ValueError(f"params.{key} must be {kind}.")
-                val = int(num) if key in integer_keys else num
+                lo, hi = PARAM_RANGES[key]
+                if not lo <= num <= hi:
+                    raise ValueError(f"params.{key} must be between {lo:g} and {hi:g} (got {num:g}).")
+                val = int(num) if is_int else num
+            elif key in PARAM_CHOICES and val is not None:
+                allowed = PARAM_CHOICES[key]() if callable(PARAM_CHOICES[key]) else PARAM_CHOICES[key]
+                probe = str(val).lower() if key == "b6_candidate" else str(val)
+                if probe not in allowed:
+                    raise ValueError(f"params.{key} must be one of {sorted(allowed)} (got {val!r}).")
             out[key] = val
         return out
 
@@ -794,6 +841,7 @@ FRAME_STORE_MODE = (os.environ.get("MIRRORLAB_FRAME_STORE") or "auto").strip().l
 ANALYSIS_RES_CAPS = {"native": (1920, 1080), "1280": (1280, 960), "960": (960, 720)}
 DEFAULT_ANALYSIS_RES = "native"  # rectified ROI keeps source resolution up to 1920x1080
 B4_MAX_W, B4_MAX_H = 2560, 1440  # B4 output cap; same constants in the browser engine
+B4_GPU_PERIOD, B4_GPU_SLOTS = 5, (0, 2)  # frames whose index mod 5 is 0 or 2 (40%) go to the GPU when it is enabled
 
 # Preview mode (params["preview"] = true): a faster, NON-FORENSIC profile. The rectified ROI is capped at 960x720 and the
 # B1 ECC sub-pixel refinement is skipped. Every artifact is labelled EXPLORATORY and the job never replaces the run
@@ -828,6 +876,21 @@ def numeric_pool() -> Any:
             _NUMERIC_POOL = ThreadPoolExecutor(max_workers=CPU_WORKERS, thread_name_prefix="mirrorlab-num")
         return _NUMERIC_POOL
 
+
+def numeric_map(fn: Callable[[Any], Any], items: Any) -> list[Any]:
+    """Run fn over items on the numeric pool. Each task calls into a threaded BLAS, so with the pool's own threads on
+    top the CPU was oversubscribed several times over (B1's robust refit took 60 s instead of ~27 s); the matrix
+    library is held to one thread per task while the pool provides the parallelism. Results are unchanged."""
+    if _blas_limits is None:
+        return list(numeric_pool().map(fn, items))
+    with _blas_limits(limits=1):
+        return list(numeric_pool().map(fn, items))
+
+
+try:
+    from threadpoolctl import threadpool_limits as _blas_limits
+except ImportError:  # optional
+    _blas_limits = None
 
 _FRAME_POOL: concurrent.futures.ThreadPoolExecutor | None = None
 _FRAME_POOL_LOCK = threading.Lock()
@@ -916,18 +979,34 @@ def check_source_integrity(run_dir: Path, src: Path) -> dict[str, Any]:
     current = sha256_file(src)
     out: dict[str, Any] = {"sha256_at_job_start": current, "checked_utc": datetime.now(timezone.utc).isoformat()}
     rec_path = run_dir / SOURCE_INTEGRITY_FILE
+    state = "ok"
     try:
         record = json.loads(rec_path.read_text())
+    except FileNotFoundError:
+        record, state = None, "record_missing"
     except (OSError, ValueError):
-        record = None
-    if not record or not record.get("sha256"):
-        out.update(
-            status="unverified",
-            summary=(
-                f"Source integrity: unverified - this run has no upload hash record ({SOURCE_INTEGRITY_FILE}); "
-                f"current SHA-256 {current} is recorded in the manifest."
-            ),
-        )
+        record, state = None, "record_unreadable"
+    if record is not None and not (isinstance(record, dict) and record.get("sha256")):
+        record, state = None, "record_unreadable"
+    if record is None:
+        out["record_state"] = state
+        if state == "record_unreadable":
+            # A damaged record is not the same as no record: it may be what is left of a verified run.
+            out.update(
+                status="RECORD_DAMAGED",
+                summary=(
+                    f"Source integrity: RECORD DAMAGED - {SOURCE_INTEGRITY_FILE} exists but cannot be read, so the "
+                    f"source cannot be checked against its upload hash. Job refused. Current SHA-256 {current}."
+                ),
+            )
+        else:
+            out.update(
+                status="unverified",
+                summary=(
+                    f"Source integrity: unverified - this run has no upload hash record ({SOURCE_INTEGRITY_FILE}); "
+                    f"current SHA-256 {current} is recorded in the manifest."
+                ),
+            )
         return out
     out["sha256_at_upload"] = record["sha256"]
     out["upload_recorded_utc"] = record.get("recorded_utc")
@@ -950,6 +1029,31 @@ def check_source_integrity(run_dir: Path, src: Path) -> dict[str, Any]:
             summary=f"Source integrity: verified - SHA-256 {current} matches the hash recorded at upload.",
         )
     return out
+
+
+_SOURCE_VERIFIED: dict[tuple[str, int, int], dict[str, Any]] = {}
+_SOURCE_VERIFIED_LOCK = threading.Lock()
+
+
+def verify_source_for_route(run_dir: Path, src: Path, *, fresh: bool = False) -> dict[str, Any]:
+    """Check the stored source against its upload hash before a route reads it; HTTP 409 on a mismatch.
+    Preview routes (re-import, ROI re-analysis) reuse a result while the file's size and mtime are unchanged, since
+    they can run on every ROI drag; anything that writes a record (window export) passes fresh=True and re-hashes."""
+    st = src.stat()
+    key = (str(src), st.st_size, st.st_mtime_ns)
+    if not fresh:
+        with _SOURCE_VERIFIED_LOCK:
+            hit = _SOURCE_VERIFIED.get(key)
+        if hit is not None:
+            return hit
+    result = check_source_integrity(run_dir, src)
+    if result["status"] in ("MISMATCH", "RECORD_DAMAGED"):
+        raise HTTPException(status_code=409, detail=result["summary"])
+    with _SOURCE_VERIFIED_LOCK:
+        if len(_SOURCE_VERIFIED) > 64:
+            _SOURCE_VERIFIED.clear()
+        _SOURCE_VERIFIED[key] = result
+    return result
 
 
 def _proc_status_kb() -> dict[str, int]:
@@ -1572,6 +1676,25 @@ def parallel_frames(fn: Callable[[int], Any], n: int, cancel_check: Callable[[],
         pool.shutdown()
 
 
+class IndexedFrames:
+    """Read-only view of chosen frames of a list or FrameStore. Nothing is copied: a frame is read when it is indexed,
+    so picking a subset of a long clip does not put that subset in RAM."""
+
+    def __init__(self, base: Any, indices: Any) -> None:
+        self._base = base
+        self._ix = [int(i) for i in indices]
+
+    def __len__(self) -> int:
+        return len(self._ix)
+
+    def __getitem__(self, i: int) -> Any:
+        return self._base[self._ix[i]]
+
+    def __iter__(self) -> Any:
+        for i in self._ix:
+            yield self._base[i]
+
+
 def _large_sigma_blur(img: np.ndarray, sigma: float) -> np.ndarray:
     """Gaussian blur for large sigma via a pyramid: area-downsample by ~sigma/6, blur, upsample.
     For sigma 60/180 at 1460x850 this is ~100-180x faster than the direct kernel (1081 taps at
@@ -1614,7 +1737,7 @@ def _temporal_median_banded(frames: Any, indices: list[int] | None = None) -> np
             part = np.partition(stack, (k - 1, k), axis=0)
             out[y0:y1] = 0.5 * (part[k - 1].astype(np.float32) + part[k].astype(np.float32))
 
-    list(numeric_pool().map(do_band, range(0, h, rows)))
+    numeric_map(do_band, range(0, h, rows))
     return out
 
 
@@ -1644,7 +1767,7 @@ def _temporal_percentile_banded(frames: Any, pct: float) -> np.ndarray:
             stack = np.stack([frames[i][y0:y1] for i in range(n)])
         out[y0:y1] = np.partition(stack, k, axis=0)[k]
 
-    list(numeric_pool().map(do_band, range(0, h, rows)))
+    numeric_map(do_band, range(0, h, rows))
     return out
 
 
@@ -1862,8 +1985,23 @@ class VulkanHelper:
             self._shm = mmap.mmap(self._shm_fd, size)  # type: ignore[arg-type]
         return self._shm
 
+    @staticmethod
+    def _sweep_stale_shm(helper_dir: Path) -> None:
+        """Remove shared files left by processes that no longer exist (killed before they could clean up)."""
+        for stale in helper_dir.glob(".shm_*"):
+            try:
+                pid = int(stale.name.split("_")[1])
+                if pid <= 0:
+                    continue
+                os.kill(pid, 0)
+            except (ProcessLookupError, PermissionError):  # gone, or the number now belongs to another user
+                stale.unlink(missing_ok=True)
+            except (ValueError, IndexError, OSError):
+                continue  # not one of ours, or the process exists
+
     def _shm_setup(self, helper_dir: Path) -> None:
         """Best effort: fall back to the pipe transport if the shared file can't be used."""
+        self._sweep_stale_shm(helper_dir)
         path = helper_dir / f".shm_{os.getpid()}_{uuid.uuid4().hex[:6]}"
         try:
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -1874,6 +2012,9 @@ class VulkanHelper:
         try:
             enc = str(path).encode()
             self._request(struct.pack("<III", self.MAGIC, self.OP_SHMOPEN, len(enc)) + enc, expect=0)
+            # Both sides hold the file open now, so the name can go: nothing is left behind if this process is killed.
+            path.unlink(missing_ok=True)
+            self._shm_path = None
             self._set(transport="shared-memory")
         except Exception as exc:
             logger.info("GPU shared memory rejected (%s); using pipe transport.", exc)
@@ -2199,6 +2340,135 @@ class HeldFileResponse(FileResponse):
             pass
 
 
+class VideoFrameServer:
+    """Single frames of result videos, decoded on demand, so the page holds a handful of frames instead of whole
+    clips. Frames are addressed by number. Each open video keeps its position and its own lock (the two comparator
+    panes decode in parallel): stepping and playback read on sequentially, and the frames leading up to a jump target
+    are kept, unencoded, so stepping backwards does not seek again."""
+
+    BACK = 48          # frames kept behind a jump target
+    AHEAD = 120        # read forward rather than seek when the target is this close
+    MAX_VIDEOS = 4
+    MAX_CACHE_BYTES = 160 * 1024 * 1024
+
+    class _Reader:
+        def __init__(self) -> None:
+            self.lock = threading.Lock()
+            self.cap: Any = None
+            self.next = 0
+            self.mtime = 0
+
+        def close(self) -> None:
+            if self.cap is not None:
+                self.cap.release()
+                self.cap = None
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()  # guards the two tables below, never held while decoding
+        self._readers: collections.OrderedDict[Path, VideoFrameServer._Reader] = collections.OrderedDict()
+        self._frames: collections.OrderedDict[tuple[Path, int, int, int], np.ndarray] = collections.OrderedDict()
+        self._bytes = 0
+
+    def forget(self, root: Path) -> None:
+        """Close and drop everything under `root` (a deleted run must not stay open and keep its disk space)."""
+        with self._lock:
+            readers = [self._readers.pop(p) for p in [p for p in self._readers if p.is_relative_to(root)]]
+            for key in [k for k in self._frames if k[0].is_relative_to(root)]:
+                self._bytes -= self._frames.pop(key).nbytes
+        for reader in readers:
+            with reader.lock:
+                reader.close()
+
+    def info(self, path: Path) -> dict[str, Any]:
+        cap = cv2.VideoCapture(str(path))
+        try:
+            count = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            width, height = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH) or 0), int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT) or 0)
+            fps = float(cap.get(cv2.CAP_PROP_FPS) or 0.0)
+        finally:
+            cap.release()
+        if count <= 0 or width <= 0 or height <= 0:
+            raise ValueError("not a readable video")
+        return {"count": count, "width": width, "height": height, "fps": fps}
+
+    def png(self, path: Path, index: int, max_w: int) -> bytes:
+        ok, buf = cv2.imencode(".png", self._frame(path, index, max_w), [cv2.IMWRITE_PNG_COMPRESSION, 1])
+        if not ok:
+            raise ValueError(f"frame {index} could not be encoded")
+        return buf.tobytes()
+
+    def _cached(self, key: tuple[Path, int, int, int]) -> np.ndarray | None:
+        with self._lock:
+            frame = self._frames.get(key)
+            if frame is not None:
+                self._frames.move_to_end(key)
+            return frame
+
+    def _frame(self, path: Path, index: int, max_w: int) -> np.ndarray:
+        mtime = path.stat().st_mtime_ns
+        key = (path, mtime, index, max_w)
+        hit = self._cached(key)
+        if hit is not None:
+            return hit
+        with self._lock:
+            reader = self._readers.get(path)
+            if reader is None:
+                reader = self._readers[path] = self._Reader()
+            self._readers.move_to_end(path)
+            idle = [p for p in self._readers if p != path]
+            evicted = [self._readers.pop(p) for p in idle[: max(0, len(self._readers) - self.MAX_VIDEOS)]]
+        for old in evicted:
+            with old.lock:
+                old.close()
+        with reader.lock:
+            hit = self._cached(key)  # another request may have read past it while this one waited
+            if hit is not None:
+                return hit
+            first = max(0, index - self.BACK)
+            if reader.cap is None or reader.mtime != mtime or not (reader.next <= index <= reader.next + self.AHEAD):
+                self._open_at(reader, path, first, mtime)
+            frame = None
+            while reader.next <= index:
+                current = reader.next
+                if not reader.cap.grab():
+                    reader.close()
+                    raise ValueError(f"the video has no frame {index}")
+                reader.next += 1
+                if current < first:
+                    continue
+                ok, frame = reader.cap.retrieve()
+                if not ok:
+                    reader.close()
+                    raise ValueError(f"frame {current} could not be decoded")
+                h, w = frame.shape[:2]
+                if w > max_w:
+                    frame = cv2.resize(frame, (max_w, max(1, round(h * max_w / w))), interpolation=cv2.INTER_AREA)
+                self._store((path, mtime, current, max_w), frame)
+            return frame
+
+    def _open_at(self, reader: "VideoFrameServer._Reader", path: Path, first: int, mtime: int) -> None:
+        reader.close()
+        reader.cap, reader.next, reader.mtime = cv2.VideoCapture(str(path)), 0, mtime
+        if first > 0:
+            reader.cap.set(cv2.CAP_PROP_POS_FRAMES, first)
+            if int(round(reader.cap.get(cv2.CAP_PROP_POS_FRAMES))) == first:
+                reader.next = first
+            else:  # the seek landed elsewhere: count from the start instead
+                reader.cap.release()
+                reader.cap = cv2.VideoCapture(str(path))
+
+    def _store(self, key: tuple[Path, int, int, int], frame: np.ndarray) -> None:
+        with self._lock:
+            old = self._frames.pop(key, None)
+            self._bytes += frame.nbytes - (0 if old is None else old.nbytes)
+            self._frames[key] = frame
+            while self._bytes > self.MAX_CACHE_BYTES and len(self._frames) > 1:
+                self._bytes -= self._frames.popitem(last=False)[1].nbytes
+
+
+VIDEO_FRAMES = VideoFrameServer()
+
+
 def _holds_run(fn: Callable[..., Any]) -> Callable[..., Any]:
     """Endpoint decorator: req.run_id cannot be deleted or pruned while the handler runs."""
     if inspect.iscoroutinefunction(fn):
@@ -2250,10 +2520,37 @@ def _remove_run_dir_if_idle(run_dir: Path, reason: str = "api_delete") -> bool:
             return False
         trash = run_dir.with_name(f".deleting-{run_dir.name}-{uuid.uuid4().hex[:6]}")
         run_dir.rename(trash)
+    VIDEO_FRAMES.forget(run_dir)
     nbytes = _dir_size_bytes(trash)  # outside JOBS_LOCK: a large walk must not stall the API
+    try:
+        shutil.rmtree(trash)
+    except OSError as exc:
+        # Half-deleted evidence must not look deleted: the log says it failed, the directory keeps its
+        # .deleting- name, and _sweep_deleting_dirs() finishes the job at the next start.
+        _log_deletion(run_dir.name, f"{reason}_FAILED ({exc}); remains as {trash.name}", nbytes)
+        raise
     _log_deletion(run_dir.name, reason, nbytes)
-    shutil.rmtree(trash)
     return True
+
+
+def _sweep_deleting_dirs() -> list[str]:
+    """Finish deletions that were interrupted (a crash, or an rmtree that failed): remove `.deleting-*` leftovers."""
+    done: list[str] = []
+    try:
+        leftovers = [c for c in RUNS_DIR.glob(".deleting-*") if c.is_dir()]
+    except OSError:
+        return done
+    for child in leftovers:
+        nbytes = _dir_size_bytes(child)
+        try:
+            shutil.rmtree(child)
+        except OSError as exc:
+            logger.warning("Could not finish deleting %s: %s", child.name, exc)
+            _log_deletion(child.name, f"sweep_FAILED ({exc})", nbytes)
+            continue
+        _log_deletion(child.name, "sweep_completed_interrupted_delete", nbytes)
+        done.append(child.name)
+    return done
 
 
 def _dir_size_bytes(root: Path) -> int:
@@ -2276,9 +2573,37 @@ def _quota_limit_bytes() -> int | None:
 def _runs_usage_bytes() -> int:
     total = 0
     for child in RUNS_DIR.iterdir():
-        if RUN_ID_RE.match(child.name) and (child / "00_source").is_dir():
+        is_run = RUN_ID_RE.match(child.name) and (child / "00_source").is_dir()
+        if is_run or child.name.startswith(".deleting-"):  # a half-deleted run still occupies the disk
             total += _dir_size_bytes(child)
     return total
+
+
+DISK_RESERVE_BYTES = int(float(os.environ.get("MIRRORLAB_DISK_RESERVE_GB") or 2.0) * (1024**3))
+
+
+def disk_free_bytes() -> int | None:
+    """Free space on the volume that holds runs/, or None when it cannot be read."""
+    try:
+        return shutil.disk_usage(RUNS_DIR).free
+    except OSError:
+        return None
+
+
+def _disk_refusal(incoming_bytes: int, what: str) -> HTTPException | None:
+    """HTTP 507 when writing `incoming_bytes` would leave less than the reserve free on the runs volume."""
+    free = disk_free_bytes()
+    if free is None or free - max(0, incoming_bytes) >= DISK_RESERVE_BYTES:
+        return None
+    gb = 1024**3
+    return HTTPException(
+        status_code=507,
+        detail=(
+            f"Not enough disk space for {what}: {free / gb:.2f} GB free on the volume holding {RUNS_DIR}, "
+            f"about {max(0, incoming_bytes) / gb:.2f} GB needed, and {DISK_RESERVE_BYTES / gb:.2f} GB is kept in reserve. "
+            "Delete runs you no longer need, or lower MIRRORLAB_DISK_RESERVE_GB."
+        ),
+    )
 
 
 def _quota_refusal(incoming_bytes: int = 0) -> HTTPException | None:
@@ -2324,6 +2649,18 @@ def _enforce_runs_disk_quota(exclude_run_id: str | None = None) -> list[str]:
     if total_bytes <= limit_bytes:
         return []
 
+    # Prune only if pruning can succeed. When the new run plus the runs that cannot be removed already exceed
+    # the limit, deleting every older run would destroy evidence and still not fit.
+    idle_bytes = sum(sz for _, sz, c in run_entries if c.name != exclude_run_id and not _is_run_active(c.name))
+    if total_bytes - idle_bytes > limit_bytes:
+        gb = 1024**3
+        raise HTTPException(
+            status_code=507,
+            detail=(
+                f"Disk quota cannot be met: this upload plus the runs in use need {(total_bytes - idle_bytes) / gb:.2f} GB "
+                f"and the limit is {limit_bytes / gb:.2f} GB (--max-runs-gb). Nothing was pruned and the upload was refused."
+            ),
+        )
     run_entries.sort(key=lambda item: item[0])
     pruned: list[str] = []
     for _, sz, child in run_entries:
@@ -2634,6 +2971,7 @@ def _extract_mjpeg_from_buffer(
         report.update(planned=[], reasons={}, notes=notes)
     if total == 0:
         return [], 0, [], 1.0, False
+    _refuse_range_past_end(total, fps, start_frame, start_sec)
 
     if start_frame is not None:
         s_f = max(0, min(total - 1, int(start_frame)))
@@ -2705,6 +3043,35 @@ def _ffprobe_video(path: Path) -> tuple[float | None, float]:
     except Exception as exc:
         logger.info("ffprobe could not read %s: %s", path.name, exc)
     return fps, duration
+
+
+def _variable_rate_timestamps(path: Path) -> list[float] | None:
+    """Presentation time of every video frame, from 0, for a variable-frame-rate file; None for a constant-rate
+    file (index / fps is exact there) or when the timestamps cannot be read. Packets are listed, not decoded."""
+    if not _HAS_FFPROBE or path.suffix.lower() in MJPEG_EXTENSIONS:
+        return None
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries", "packet=pts_time",
+             "-of", "csv=p=0", str(path)],
+            capture_output=True, text=True, check=False, timeout=120,
+        )
+        if res.returncode != 0:
+            return None
+        times = sorted(float(line.split(",")[0]) for line in res.stdout.splitlines() if line.strip(", "))
+    except (OSError, ValueError, subprocess.SubprocessError):  # "N/A" timestamps end up here
+        return None
+    if len(times) < 3:
+        return None
+    times = [t - times[0] for t in times]
+    mean_step = times[-1] / (len(times) - 1)
+    if mean_step <= 0:
+        return None
+    # Constant rate (including the timestamp rounding of 29.97 fps and millisecond containers) never strays
+    # half a frame from index * mean step.
+    if max(abs(t - i * mean_step) for i, t in enumerate(times)) <= 0.5 * mean_step:
+        return None
+    return times
 
 
 def _ffprobe_display_dims(path: Path) -> tuple[int, int] | None:
@@ -2837,6 +3204,24 @@ def extract_frames_via_ffmpeg(
     return emit.frames, eff_step
 
 
+def _refuse_range_past_end(total: int, fps: float, start_frame: int | None, start_sec: float | None) -> None:
+    """A range that starts after the last frame must fail. Clamping it analysed the final frame and let the
+    manifest report the requested (non-existent) time range."""
+    if total <= 0:
+        return
+    if start_frame is not None:
+        requested = int(start_frame)
+    elif start_sec is not None:
+        requested = int(round(float(start_sec) * fps))
+    else:
+        return
+    if requested >= total:
+        raise ValueError(
+            f"The requested range starts past the end of the source (frame {requested}; the source has "
+            f"{total} frames, {total / max(fps, 1e-6):.2f} s)."
+        )
+
+
 def _select_frame_indices(
     start_f: int,
     end_f: int,
@@ -2956,7 +3341,26 @@ def decode_media_frames(
         else:
             fps, fps_source = _resolve_client_fps(source_fps, source_fps_origin)
 
+        pts = _variable_rate_timestamps(path) if suffix not in MJPEG_EXTENSIONS else None
+        if pts is not None:
+            # A container's frame count is duration x rate, which is meaningless for variable rate: use the packets.
+            total_reported = len(pts)
+            fps = (len(pts) - 1) / pts[-1]  # average rate, for output timing only
+            step = 1.0 / fps
+            if start_frame is None and start_sec is not None:
+                if start_sec > pts[-1] + step:
+                    raise ValueError(
+                        f"The requested range starts past the end of the source ({start_sec:.2f} s; the source "
+                        f"lasts {pts[-1]:.2f} s)."
+                    )
+                # first frame shown at or after the requested time (1 ms of rounding allowed)
+                start_frame = min(len(pts) - 1, bisect.bisect_left(pts, start_sec - 0.001))
+            if end_frame is None and end_sec is not None:
+                end_frame = max(0, bisect.bisect_right(pts, end_sec + 0.001) - 1)
+            start_sec = end_sec = None  # now expressed as frame indices
+
         if total_reported > 0:
+            _refuse_range_past_end(total_reported, fps, start_frame, start_sec)
             if start_frame is not None:
                 start_f = max(0, min(total_reported - 1, int(start_frame)))
             else:
@@ -3051,6 +3455,7 @@ def decode_media_frames(
                 )
             actual_total = cur_idx
             last_in_range = cur_idx - 1
+            _refuse_range_past_end(actual_total, fps, start_frame, start_sec)
             if last_in_range >= start_f:
                 pick, eff_step, truncated_by_max = _select_frame_indices(
                     start_f, last_in_range, max_frames=max_frames, frame_step=frame_step, sampling_mode=sampling_mode
@@ -3076,8 +3481,16 @@ def decode_media_frames(
             total_dur = max(0.0, (actual_total - 1) / fps) if actual_total > 1 else 0.0
             first_f = decoded_indices[0] if decoded_indices else 0
             last_f = decoded_indices[-1] if decoded_indices else first_f
-            eff_start = round(first_f / max(fps, 1.0), 3)
-            eff_end = round(last_f / max(fps, 1.0), 3)
+            def time_of(i: int) -> float:
+                return pts[min(i, len(pts) - 1)] if pts is not None else i / max(fps, 1.0)
+
+            if pts is not None:
+                total_dur = pts[-1]
+                info_time = ["variable frame rate: times are the file's own timestamps"]
+            else:
+                info_time = []
+            eff_start = round(time_of(first_f), 3)
+            eff_end = round(time_of(last_f), 3)
             span_sec = max(0.0, eff_end - eff_start)
             out_fps = round(max(1.0, fps / max(1.0, eff_step)), 2) if adjust_fps else round(fps, 2)
             # A clean end of stream within 2 frames of the container's claimed count, after every
@@ -3114,6 +3527,8 @@ def decode_media_frames(
                 "range_start_frame": first_f,
                 "range_end_frame": last_f,
                 "selected_frame_indices": decoded_indices,
+                "selected_frame_times": [round(time_of(i), 3) for i in decoded_indices],
+                "timing_basis": "pts" if pts is not None else "constant_rate",
                 "active_range_sec": round(float(span_sec), 3),
                 "sampled_count": emit.count,
                 "frame_cap_reached": frame_cap_reached,
@@ -3123,7 +3538,7 @@ def decode_media_frames(
                 "fps_source": fps_source,
                 **_decode_completeness(
                     planned_indices, decoded_indices, cv_reasons, completeness_notes, container_frames=actual_total,
-                    tolerated=tolerated, info_notes=info_notes, count_mismatch=mismatch,
+                    tolerated=tolerated, info_notes=info_notes + info_time, count_mismatch=mismatch,
                 ),
             }
 
@@ -3269,6 +3684,33 @@ def encode_h264_mp4(frames_bgr: Any, out_path: Path, fps: float = 15.0) -> Path:
     return out_path
 
 
+_STREAM_FACT_KEYS = ("codec_name", "pix_fmt", "color_range", "color_space", "color_transfer", "color_primaries",
+                     "bits_per_raw_sample", "field_order")
+
+
+def _ffprobe_stream_facts(path: Path) -> dict[str, Any]:
+    """What the file says about how its pixels are encoded (all of it changes decoded values or orientation).
+    Keys ffprobe does not report are left out; without ffprobe, or for raw MJPEG, the dict says why."""
+    if not _HAS_FFPROBE:
+        return {"unavailable": "ffprobe not installed"}
+    try:
+        res = subprocess.run(
+            ["ffprobe", "-v", "error", "-select_streams", "v:0", "-show_entries",
+             f"stream={','.join(_STREAM_FACT_KEYS)}:stream_tags=rotate:stream_side_data=rotation", "-of", "json", str(path)],
+            capture_output=True, text=True, check=False, timeout=20,
+        )
+        stream = json.loads(res.stdout)["streams"][0] if res.returncode == 0 else {}
+    except (OSError, ValueError, KeyError, IndexError, subprocess.SubprocessError) as exc:
+        return {"unavailable": f"ffprobe failed: {exc}"}
+    facts = {k: stream[k] for k in _STREAM_FACT_KEYS if stream.get(k) not in (None, "", "unknown")}
+    rotation = stream.get("tags", {}).get("rotate")
+    for side in stream.get("side_data_list") or []:
+        rotation = side.get("rotation", rotation)
+    if rotation is not None:
+        facts["rotation_deg"] = int(round(float(rotation)))
+    return facts
+
+
 def _source_decode_summary(meta: dict[str, Any]) -> dict[str, Any]:
     """Provenance of one source decode, for the job manifest."""
     return {
@@ -3276,8 +3718,14 @@ def _source_decode_summary(meta: dict[str, Any]) -> dict[str, Any]:
         "fps": meta.get("fps"),
         "fps_source": meta.get("fps_source"),
         "container_frame_count": meta.get("frame_count"),
+        "timing_basis": meta.get("timing_basis", "constant_rate"),
         "sampled_count": meta.get("sampled_count"),
         "seek_fallback": bool(meta.get("seek_fallback", False)),
+        # The frames really decoded; time_range_sec holds what was asked for, which may run past the end.
+        "analyzed_start_frame": meta.get("range_start_frame"),
+        "analyzed_end_frame": meta.get("range_end_frame"),
+        "analyzed_start_sec": meta.get("range_start_sec"),
+        "analyzed_end_sec": meta.get("range_end_sec"),
         **_completeness_view(meta),
     }
 
@@ -3349,6 +3797,8 @@ def probe_media(
         "range_start_frame": int(decoded_meta.get("range_start_frame", 0)),
         "range_end_frame": int(decoded_meta.get("range_end_frame", max(0, frame_count - 1))),
         "selected_frame_indices": decoded_meta.get("selected_frame_indices"),
+        "selected_frame_times": decoded_meta.get("selected_frame_times"),
+        "timing_basis": decoded_meta.get("timing_basis", "constant_rate"),
         "active_range_sec": float(
             decoded_meta.get("active_range_sec", decoded_meta.get("duration_sec", 0.0))
         ),
@@ -3598,7 +4048,10 @@ def finish_analysis(
     range_end = float(
         media_meta.get("range_end_sec", range_start + float(media_meta.get("active_range_sec", 0.0)))
     )
-    if isinstance(sel_indices, list) and len(sel_indices) == n_t:
+    sel_times = media_meta.get("selected_frame_times")
+    if isinstance(sel_times, list) and len(sel_times) == n_t:
+        frame_times = sel_times
+    elif isinstance(sel_indices, list) and len(sel_indices) == n_t:
         frame_times = [round(idx / fps_val, 3) for idx in sel_indices]
     elif n_t > 1:
         frame_times = [
@@ -4266,12 +4719,11 @@ def sketch_lift_rpca(
     tm["sketch_ialm_s"] = round(time.monotonic() - t_s, 2)
     t_s = time.monotonic()
     A = [np.zeros((P, Q[c].shape[1]), dtype=np.float32) for c in range(3)]
-    pool = numeric_pool()
     for t0, t1, F in batches():
         def lift_c(c: int, F: np.ndarray = F, t0: int = t0, t1: int = t1) -> None:
             A[c] += F[:, :, c].astype(np.float32, order="C").T @ Q[c][t0:t1]
 
-        list(pool.map(lift_c, range(3)))
+        numeric_map(lift_c, range(3))
 
     tm["lift_s"] = round(time.monotonic() - t_s, 2)
     t_s = time.monotonic()
@@ -4314,12 +4766,20 @@ def sketch_lift_rpca(
             k = Q[c].shape[1]
             Fb = np.ascontiguousarray(stack[..., c].reshape(T, p1 - p0).T, dtype=np.float32)  # pixels x T
             Ab = A[c][p0:p1].copy()
+            QT = np.ascontiguousarray(Q[c].T)
+            R = np.empty_like(Fb)  # one pixels x T work array reused by every pass (same arithmetic, same order)
             for _ in range(B1_IRLS_ITERS):
-                R = Fb - Ab @ Q[c].T
-                Wt = np.minimum(1.0, tau_full[c] / np.maximum(np.abs(R), 1e-3)).astype(np.float32)
+                np.matmul(Ab, QT, out=R)
+                np.subtract(Fb, R, out=R)
+                np.abs(R, out=R)
+                np.maximum(R, np.float32(1e-3), out=R)
+                np.divide(np.float32(tau_full[c]), R, out=R)
+                np.minimum(R, np.float32(1.0), out=R)
+                Wt = R  # Huber weights
                 G = Wt @ Q2[c]  # pixels x packed upper triangle
                 reg = (1e-4 * G[:, diag_cols[c]].sum(axis=1) + 1e-6).astype(np.float32)
-                rhs = (Wt * Fb) @ Q[c]
+                np.multiply(Wt, Fb, out=Wt)  # Wt is not needed again
+                rhs = Wt @ Q[c]
                 Ab = _spd_solve_packed(G, reg, rhs, k)
             A2[c][p0:p1] = Ab
             S = _shrink(Fb - Ab @ Q[c].T, tau_full[c], inplace=True)
@@ -4327,7 +4787,7 @@ def sketch_lift_rpca(
             with hist_lock:
                 hists[c] += h_c
 
-    list(pool.map(refit_band, range(0, h, rows)))
+    numeric_map(refit_band, range(0, h, rows))
     hist = hists[0] + hists[1] + hists[2]
     A = A2
     cum = np.cumsum(hist)
@@ -4352,7 +4812,7 @@ def sketch_lift_rpca(
             Lb = A[c][p0 : p0 + band] @ Q[c][t_anchor].T
             rpca[p0 : p0 + band, c] = np.partition(Lb, k_keep - 1, axis=1)[:, :k_keep].mean(axis=1)
 
-        list(pool.map(transmission_band, [(c, p0) for c in range(3) for p0 in range(0, P, band)]))
+        numeric_map(transmission_band, [(c, p0) for c in range(3) for p0 in range(0, P, band)])
     ialm_iters = [int(r["iterations"]) for r in ialm_runs]
     ialm_res = [r["final_residual"] for r in ialm_runs]
     return {
@@ -4484,6 +4944,7 @@ def run_b1_homography_rpca(
         raise RuntimeError("No frames decoded for B1 branch.")
     out_fps = float(meta.get("output_fps", meta.get("fps", 15.0)))
     summary = _source_decode_summary(meta)
+    summary["stream"] = _ffprobe_stream_facts(video_path)
     if decode_report is not None:
         decode_report.update(summary)
     if not summary["decode_complete"]:
@@ -5386,8 +5847,12 @@ def run_b4_multiframe_sr(
         store=keep_store(T_n, dst_h, dst_w) if keep_store is not None else None,
     ) as out:
         state = {"use_gpu": use_gpu, "compute": compute, "gpu_frames": 0, "cpu_frames": 0}
-        gpu_gate = threading.Lock()  # the GPU is one extra worker: used when idle, never waited on
+        gpu_gate = threading.Lock()  # one frame on the GPU at a time
         count_lock = threading.Lock()
+        # Which device filters a frame depends only on its index, never on which worker happened to find the GPU
+        # idle: the GPU result differs from the CPU one by up to 2/255, so a scheduling-dependent split made the
+        # same input produce different video bytes on every run (reproduced: four runs, four SHA-256 values).
+        gpu_share = lambda i: (i % B4_GPU_PERIOD) in B4_GPU_SLOTS
 
         def restore(idx: int) -> np.ndarray:
             w0, w1 = max(0, idx - win), min(T_n, idx + win + 1)
@@ -5396,7 +5861,7 @@ def run_b4_multiframe_sr(
             else:
                 local_med = frames[idx].astype(np.float32)
             blended = np.clip(np.rint(0.60 * local_med + 0.40 * fused_bg), 0, 255).astype(np.uint8)
-            if state["use_gpu"] and gpu_gate.acquire(blocking=False):
+            if state["use_gpu"] and gpu_share(idx) and gpu_gate.acquire():
                 try:
                     res = GPU.b4post(blended, dst_w, dst_h, sharp_amt)
                     with count_lock:
@@ -5414,8 +5879,8 @@ def run_b4_multiframe_sr(
                 state["cpu_frames"] += 1
             return res
 
-        # All frames go through the CPU thread pool; whichever worker finds the GPU idle hands its
-        # post-filter to it (GPU and CPU outputs are parity-tested within 3/255).
+        # All frames go through the CPU thread pool; frames whose index falls in the fixed GPU share hand their
+        # post-filter to the GPU (GPU and CPU outputs are parity-tested within 3/255).
         for sharpened in parallel_frames(restore, T_n, cancel_check):
             out.add(sharpened)
         g, c = state["gpu_frames"], state["cpu_frames"]
@@ -5439,7 +5904,16 @@ def run_b4_multiframe_sr(
             "title": "B4 · Multi-Frame 2× Temporal Restoration (Video)",
             "path": out_path,
             "video_path": vid_path,
-            "metrics": {"compute": compute},
+            "metrics": {
+                "compute": compute,
+                # Same input, parameters and hardware give the same bytes: the device per frame is a fixed function
+                # of the frame index. False only if the GPU failed part-way (the fallback point is timing dependent).
+                "reproducible": not state.get("compute_error"),
+                "gpu_assignment": (
+                    f"frame index mod {B4_GPU_PERIOD} in {sorted(B4_GPU_SLOTS)} on the GPU, the rest on the CPU"
+                    if use_gpu else "all frames on the CPU"
+                ),
+            },
         }
     ], (sr_store if sr_store is not None else [])
 
@@ -6037,7 +6511,7 @@ def estimate_ghost(frames: Any, mask: np.ndarray | None = None, details: dict[st
     GHOST_MAX_FRAMES evenly spaced frames are used. mask: optional HxW bool, the region to analyse.
     The frames are Laplacian-whitened, the power spectra summed over frames and inverted to an
     autocorrelation normalised by the mask overlap and the zero-lag value. A candidate must be a strict
-    local maximum inside the 4-24 px ring and exceed the median at its radius by GHOST_PROM_MIN and by
+    local maximum inside the search ring (4 px to 5% of the width, 24-48 px) and exceed the median at its radius by GHOST_PROM_MIN and by
     GHOST_Z_MIN robust sigmas. Autocorrelation is symmetric, so +d and -d are both deconvolved and the
     one with the sparser gradient (lower L1/L2) is kept; if they differ by less than GHOST_SIGN_MARGIN
     the result is direction_ambiguous and carries both candidates.
@@ -6279,9 +6753,9 @@ _GHOST_REASONS = {
     "frame_too_small": "the frames are smaller than 64 px",
     "mask_too_small": "the analysed region is too small",
     "flat_frames": "the frames are flat (no structure to correlate)",
-    "no_ring_data": "no lag in the 4-24 px ring could be scored",
-    "no_local_maximum": "the autocorrelation has no local maximum in the 4-24 px ring",
-    "no_peak": "no autocorrelation peak in the 4-24 px ring reached the evidence thresholds "
+    "no_ring_data": "no lag in the search ring (4 px to 5% of the width, 24-48 px) could be scored",
+    "no_local_maximum": "the autocorrelation has no local maximum in the search ring (4 px to 5% of the width, 24-48 px)",
+    "no_peak": "no autocorrelation peak in the search ring (4 px to 5% of the width, 24-48 px) reached the evidence thresholds "
     f"(prominence >= {GHOST_PROM_MIN}, z >= {GHOST_Z_MIN:g})",
     "ambiguous_weak": "a weak peak was found but +d and -d deconvolve equally well, so neither a direction nor a ghost is supported",
     "direction_ambiguous": "possible ghost or periodic structure: a peak was found but +d and -d deconvolve equally well, "
@@ -6977,7 +7451,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
 
         integrity = check_source_integrity(run_dir, video_path)
         log_note(integrity["summary"])
-        if integrity["status"] == "MISMATCH":
+        if integrity["status"] in ("MISMATCH", "RECORD_DAMAGED"):
             raise RuntimeError(integrity["summary"])
         monitor = MemoryMonitor()
         planner = MemoryPlanner(job_root / "_scratch", log_note)
@@ -7021,6 +7495,8 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         source_decode: dict[str, Any] = {}
         b1_geometry: dict[str, Any] = {}
         b1_warnings: list[str] = []
+        if integrity["status"] == "unverified":
+            b1_warnings.append(integrity["summary"])  # the examiner must see this, not only the manifest field
         with stage("B1 stabilization + RPCA") as st:
             artifacts, kf_dir, rpca_vid_frames, out_fps, stab_frames = run_b1_homography_rpca(
                 video_path,
@@ -7265,7 +7741,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 b6_cand_frames = cand_frames_for_b6
                 if cand_label == "B5_WindowSeat" and b5_sampled_idx and b6_ref_frames and b6_cand_frames:
                     # B5 ran on an even subsample: pair each output with ITS source frame, not frame i.
-                    b6_ref_frames = [b6_ref_frames[i] for i in b5_sampled_idx if i < len(b6_ref_frames)]
+                    b6_ref_frames = IndexedFrames(b6_ref_frames, [i for i in b5_sampled_idx if i < len(b6_ref_frames)])
 
             if b6_cand is not None and b6_ref.exists():
                 log_step(f"Computing B6 Cross-Branch Coherence Map & Video ({cand_label})...", 88)
@@ -7413,6 +7889,10 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 art["tier"] = "EXPLORATORY"
                 art["metrics"] = {**art.get("metrics", {}), "preview": True}
         write_json_atomic(job_root / "manifest.json", manifest)
+        # The bundle proves its files match this manifest, but only a hash held outside the archive proves the
+        # manifest itself was not rewritten; report it so the examiner can record it in their case notes.
+        manifest_sha = sha256_file(job_root / "manifest.json")
+        log_note(f"Manifest SHA-256 {manifest_sha}. Record it outside the evidence folder: it anchors every artifact hash.")
         if source_changed:
             # The job's own manifest keeps the record; the run manifest (and so bundle.zip) is left alone.
             raise RuntimeError(integrity["summary"] + " Job failed; the run manifest was not updated.")
@@ -7423,6 +7903,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             JOBS[job_id]["status"] = "completed"
             JOBS[job_id]["progress"] = 100
             JOBS[job_id]["manifest"] = manifest
+            JOBS[job_id]["manifest_sha256"] = manifest_sha
             peak = monitor.overall_peak_mb()
             JOBS[job_id]["logs"].append(
                 f"Pipeline complete. Manifest sealed ({len(manifest_artifacts)} artifacts)."
@@ -7438,9 +7919,12 @@ def execute_job(job_id: str, req: RunRequest) -> None:
     except Exception as exc:
         logger.exception("Job %s failed", job_id)
         with JOBS_LOCK:
+            msg = str(exc)
+            if isinstance(exc, OSError) and getattr(exc, "errno", None) == 28:
+                msg = f"Out of disk space while writing results ({exc}). Free space and run again; branches written so far remain on disk unsealed."
             JOBS[job_id]["status"] = "error"
-            JOBS[job_id]["error"] = str(exc)
-            JOBS[job_id]["logs"].append(f"ERROR: {exc}")
+            JOBS[job_id]["error"] = msg
+            JOBS[job_id]["logs"].append(f"ERROR: {msg}")
     finally:
         if monitor is not None:
             monitor.stop()
@@ -7709,7 +8193,14 @@ def root() -> Any:
 
 @app.get("/api/health")
 def health() -> dict[str, Any]:
-    return {"status": "ok", "version": APP_VERSION, "hardware": probe_hardware()}
+    free = disk_free_bytes()
+    return {
+        "status": "ok",
+        "version": APP_VERSION,
+        "hardware": probe_hardware(),
+        "disk_free_gb": round(free / (1024**3), 2) if free is not None else None,
+        "disk_reserve_gb": round(DISK_RESERVE_BYTES / (1024**3), 2),
+    }
 
 
 def sanitize_upload_name(filename: str) -> str:
@@ -7773,6 +8264,9 @@ async def api_analyze(
     refusal = await run_in_threadpool(_quota_refusal, max(0, declared))
     if refusal is not None:
         raise refusal
+    refusal = _disk_refusal(max(0, declared), "this upload")
+    if refusal is not None:
+        raise refusal
 
     ts = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
     run_id = f"{ts}_{uuid.uuid4().hex[:8]}"
@@ -7783,6 +8277,16 @@ async def api_analyze(
 
     hold = run_in_use(run_id)  # a concurrent upload's quota pass must not prune this one
     hold.__enter__()
+    total_written, source_sha = 0, None
+
+    def discard(reason: str) -> str:
+        """Remove this upload's workspace, leaving a record of what was removed; returns that record as text."""
+        shutil.rmtree(run_dir, ignore_errors=True)
+        if not source_sha or not total_written:
+            return ""
+        _log_deletion(run_id, f"{reason} sha256={source_sha}", total_written)
+        return f" (Uploaded file: {total_written} bytes, SHA-256 {source_sha}; the stored copy was removed.)"
+
     try:
         await file.seek(0)
         total_written, source_sha = await run_in_threadpool(_store_upload, file.file, dst_path)
@@ -7811,14 +8315,20 @@ async def api_analyze(
         )
         pruned_runs = await run_in_threadpool(_enforce_runs_disk_quota, run_id)
     except HTTPException:
-        shutil.rmtree(run_dir, ignore_errors=True)
+        shutil.rmtree(run_dir, ignore_errors=True)  # quota or empty upload: the response already says why
         raise
     except MemoryError as exc:
-        shutil.rmtree(run_dir, ignore_errors=True)
-        raise HTTPException(status_code=413, detail=str(exc)) from exc
+        raise HTTPException(status_code=413, detail=str(exc) + discard("analyze_refused_memory")) from exc
+    except OSError as exc:
+        if getattr(exc, "errno", None) == 28:  # ENOSPC
+            raise HTTPException(
+                status_code=507,
+                detail="The disk filled up while storing the upload; nothing was kept. Free space and upload again."
+                + discard("analyze_disk_full"),
+            ) from exc
+        raise HTTPException(status_code=422, detail=f"Media analysis failed: {exc}" + discard("analyze_failed")) from exc
     except Exception as exc:
-        shutil.rmtree(run_dir, ignore_errors=True)
-        raise HTTPException(status_code=422, detail=f"Media analysis failed: {exc}") from exc
+        raise HTTPException(status_code=422, detail=f"Media analysis failed: {exc}" + discard("analyze_failed")) from exc
     finally:
         hold.__exit__(None, None, None)
 
@@ -7840,6 +8350,7 @@ async def api_reimport_range(req: ReimportRangeRequest) -> JSONResponse:
     if not src_files:
         raise HTTPException(status_code=404, detail="Source media not found in run workspace.")
 
+    await run_in_threadpool(verify_source_for_route, run_dir, src_files[0])
     try:
         media_meta, analysis = await run_in_threadpool(
             _analyze_uploaded_media,
@@ -7873,6 +8384,7 @@ def api_reanalyze_roi(req: ReanalyzeRoiRequest) -> JSONResponse:
     if not src_files:
         raise HTTPException(status_code=404, detail="Source media not found in run workspace.")
 
+    verify_source_for_route(run_dir, src_files[0])
     try:
         media_meta, analysis = decode_and_analyze(
             src_files[0],
@@ -7910,6 +8422,10 @@ def api_export_window_video(req: WindowExportRequest) -> JSONResponse:
     if not src_files:
         raise HTTPException(status_code=404, detail="Source media not found in run workspace.")
 
+    src_check = verify_source_for_route(run_dir, src_files[0], fresh=True)
+    refusal = _disk_refusal(src_files[0].stat().st_size, "this export")
+    if refusal is not None:
+        raise refusal
     exp_dir = run_dir / "01_exports"
     exp_dir.mkdir(parents=True, exist_ok=True)
     out_name = f"window_clip_{uuid.uuid4().hex[:8]}.mp4"
@@ -7939,6 +8455,25 @@ def api_export_window_video(req: WindowExportRequest) -> JSONResponse:
         raise HTTPException(status_code=422, detail=f"Window video export failed: {exc}") from exc
 
     rel = str(out_mp4.relative_to(run_dir))
+    try:
+        integrity = json.loads((run_dir / SOURCE_INTEGRITY_FILE).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        integrity = {}
+    record = {
+        "schema": "mirrorlab_window_export/1",
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "run_id": req.run_id,
+        "source_file": src_files[0].name,
+        "source_sha256": integrity.get("sha256"),
+        "source_sha256_at_export": src_check.get("sha256_at_job_start"),
+        "source_integrity_status": src_check.get("status"),
+        "request": req.model_dump(),
+        "output": rel,
+        "output_sha256": meta["sha256"],
+        "result": meta,
+        "note": "Viewing copy: a re-encoded (lossy) clip of the source window, not an analysis result.",
+    }
+    write_json_atomic(out_mp4.with_suffix(".json"), record)
     return JSONResponse(
         {
             "run_id": req.run_id,
@@ -7952,6 +8487,13 @@ def api_export_window_video(req: WindowExportRequest) -> JSONResponse:
 @app.post("/api/run")
 def api_run(req: RunRequest) -> dict[str, str]:
     run_dir = safe_run_dir(req.run_id)
+    try:
+        src_bytes = sum(p.stat().st_size for p in (run_dir / "00_source").glob("*") if p.is_file())
+    except OSError:
+        src_bytes = 0
+    refusal = _disk_refusal(src_bytes, "this job's results")  # results are the same order of size as the source
+    if refusal is not None:
+        raise refusal
     job_id = uuid.uuid4().hex[:12]
     with JOBS_LOCK:
         # Checked under the lock that deletion takes, so the workspace cannot vanish once queued.
@@ -7985,10 +8527,30 @@ def _job_from_disk(job_id: str) -> dict[str, Any] | None:
                     "job_id": job_id, "run_id": run.name, "status": "completed", "progress": 100,
                     "logs": ["Recovered from the sealed manifest on disk (the server was restarted since this job ran)."],
                     "manifest": manifest, "error": None,
+                    "manifest_sha256": hashlib.sha256(mf.read_bytes()).hexdigest(),
                 }
     except (OSError, ValueError):
         return None
     return None
+
+
+@app.get("/api/jobs")
+def api_list_jobs(active: int = 0) -> dict[str, Any]:
+    """Jobs this server knows about (memory only). With active=1, only queued and running ones, so a page that lost
+    its job id (reload, dropped connection) can find the job again and cancel or follow it."""
+    with JOBS_LOCK:
+        rows = [
+            {
+                "job_id": j["job_id"],
+                "run_id": j["run_id"],
+                "status": j["status"],
+                "progress": j["progress"],
+                "last_log": j["logs"][-1] if j["logs"] else None,
+            }
+            for j in JOBS.values()
+            if not active or j["status"] in {"queued", "running"}
+        ]
+    return {"jobs": rows}
 
 
 @app.post("/api/jobs/{job_id}/cancel")
@@ -8023,6 +8585,7 @@ def api_job_status(job_id: str) -> dict[str, Any]:
             "progress": job["progress"],
             "logs": list(job["logs"]),
             "manifest": job["manifest"],
+            "manifest_sha256": job.get("manifest_sha256"),
             "error": job["error"],
         }
 
@@ -8234,6 +8797,17 @@ def _write_bundle(
             integrity = json.loads(integrity_raw.decode("utf-8"))
         except (ValueError, UnicodeDecodeError):
             problems.append({"path": SOURCE_INTEGRITY_FILE, "status": "unreadable_manifest"})
+    # Window exports with their records (scope of the run, not of one job): the record vouches for the clip.
+    records: list[tuple[str, bytes]] = []
+    for rp in sorted((run_root / "01_exports").glob("window_clip_*.json")):
+        raw = rp.read_bytes()
+        try:
+            rec = json.loads(raw.decode("utf-8"))
+            expected[str(rec["output"])] = str(rec["output_sha256"])
+        except (ValueError, UnicodeDecodeError, KeyError, TypeError):
+            problems.append({"path": f"01_exports/{rp.name}", "status": "unreadable_manifest"})
+            continue
+        records.append((f"01_exports/{rp.name}", raw))
     source_arcs: list[str] = []
     if include_source:
         src_dir = run_root / "00_source"
@@ -8277,6 +8851,9 @@ def _write_bundle(
         for rel, raw, _m in manifest_blobs:
             zf.writestr(rel, raw)
             checks.append((rel, hashlib.sha256(raw).hexdigest()))
+        for arc, raw in records:
+            zf.writestr(arc, raw)
+            checks.append((arc, hashlib.sha256(raw).hexdigest()))
         if integrity_raw is not None:
             zf.writestr(SOURCE_INTEGRITY_FILE, integrity_raw)
             checks.append((SOURCE_INTEGRITY_FILE, hashlib.sha256(integrity_raw).hexdigest()))
@@ -8362,7 +8939,14 @@ def api_delete_run(run_id: str) -> dict[str, Any]:
     run_root = safe_run_dir(run_id)
     if not run_root.exists():
         raise HTTPException(status_code=404, detail=f"Run workspace '{run_id}' not found.")
-    if not _remove_run_dir_if_idle(run_root):
+    try:
+        removed = _remove_run_dir_if_idle(run_root)
+    except OSError as exc:
+        raise HTTPException(
+            status_code=500,
+            detail=f"Run '{run_id}' could not be fully deleted ({exc}). It is hidden and will be finished at the next start; see deletions.log.",
+        ) from exc
+    if not removed:
         raise HTTPException(
             status_code=409,
             detail=f"Run workspace '{run_id}' is in use (queued or running job, or an open request).",
@@ -8370,8 +8954,8 @@ def api_delete_run(run_id: str) -> dict[str, Any]:
     return {"deleted": True, "run_id": run_id}
 
 
-@app.get("/api/runs/{run_id}/{file_path:path}")
-def api_serve_artifact(run_id: str, file_path: str) -> FileResponse:
+def _public_artifact(run_id: str, file_path: str) -> Path:
+    """The artifact file a client may read, or 404."""
     run_root = safe_run_dir(run_id)
     target = (run_root / file_path).resolve()
     if not target.is_relative_to(run_root) or not target.is_file():
@@ -8384,6 +8968,44 @@ def api_serve_artifact(run_id: str, file_path: str) -> FileResponse:
         or rel_parts[0] == "00_source"
     ):
         raise HTTPException(status_code=404, detail="Artifact not found.")
+    return target
+
+
+def _video_artifact(run_id: str, path: str) -> Path:
+    target = _public_artifact(run_id, path)
+    if target.suffix.lower() != ".mp4":
+        raise HTTPException(status_code=404, detail="Artifact not found.")
+    return target
+
+
+# Registered before the generic artifact route, which would otherwise take these names for file paths.
+@app.get("/api/runs/{run_id}/video_info")
+def api_video_info(run_id: str, path: str) -> dict[str, Any]:
+    target = _video_artifact(run_id, path)
+    try:
+        return VIDEO_FRAMES.info(target)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=422, detail=f"Video not readable: {exc}") from exc
+
+
+@app.get("/api/runs/{run_id}/video_frame")
+def api_video_frame(
+    run_id: str, path: str, index: int = Query(ge=0, le=1_000_000), w: int = Query(default=640, ge=64, le=2560)
+) -> Response:
+    target = _video_artifact(run_id, path)
+    _acquire_run_use(run_id)
+    try:
+        data = VIDEO_FRAMES.png(target, index, w)
+    except (OSError, ValueError) as exc:
+        raise HTTPException(status_code=404, detail=f"Frame not available: {exc}") from exc
+    finally:
+        _release_run_use(run_id)
+    return Response(data, media_type="image/png", headers={"Cache-Control": "no-store"})
+
+
+@app.get("/api/runs/{run_id}/{file_path:path}")
+def api_serve_artifact(run_id: str, file_path: str) -> FileResponse:
+    target = _public_artifact(run_id, file_path)
     _acquire_run_use(run_id)
     return HeldFileResponse(target, headers={"Cache-Control": "no-store"}, run_id=run_id)
 
@@ -8459,6 +9081,11 @@ def main() -> None:
 
     RUNS_DIR = args.runs_dir.resolve()
     RUNS_DIR.mkdir(parents=True, exist_ok=True)
+    swept = _sweep_deleting_dirs()
+    if swept:
+        logger.info("Finished %d interrupted run deletion(s): %s", len(swept), ", ".join(swept))
+    # The first hardware probe imports torch (seconds); do it now so the first /api/health is quick.
+    threading.Thread(target=probe_hardware, name="hw-probe", daemon=True).start()
     JOB_SLOTS = max(1, int(args.max_concurrent_jobs))
     JOB_SEMAPHORE = threading.Semaphore(JOB_SLOTS)
 
