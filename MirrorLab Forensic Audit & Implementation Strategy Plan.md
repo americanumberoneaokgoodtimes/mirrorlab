@@ -557,6 +557,9 @@ Use this matrix to assign non-conflicting tasks to multiple smaller agents concu
   - **Verified:** `tests/test_bundle.py` (one flipped byte, a missing artifact and a tampered source each give HTTP 409 naming the file) and `tests/test_verify_bundle.py` (untouched bundle exits 0; flipped byte, missing file and edited manifest fail) pass.
 - [ ] **Memory Test:** 500-frame 1080p clip runs end-to-end on Python backend with peak private RSS bounded independent of clip length, and opens in Browser Tab 2 using $< 400$ MB tab RAM.
   - **Partly checked, left open:** a 1080p / 500-frame run was not attempted on this phone (about 6 GB available). Scaled check, B1 only, 960x540, peak private RSS from `resource_usage`: 30 frames 846 MB, 60 frames 1015 MB, 120 frames 1271 MB, 240 frames 1392 MB. Growth flattens (4x the frames, +37% from 60 to 240) but is not flat, so "bounded independent of clip length" is not shown yet. The browser-tab (<400 MB) half cannot be measured without a browser. Needs a machine with enough RAM and a real browser.
+  - **Python half measured 2026-12-19, passes:** B1 on a 1920x1080 MJPEG source (ROI 1120x680), peak private RSS from `resource_usage`: 120 frames 783 MB, 500 frames 1067 MB (stabilised frames on disk, 1.14 GB). At 960x540: 120 908 MB, 240 1039 MB, 500 998 MB, 1000 715 MB, so the peak does not track clip length. Item stays open for the browser-tab half only.
+  - **Browser-tab half measured 2026-12-19 (headless Chromium, renderer RSS; idle page about 170 MB):** Python mode, 500 frames of 1080p. Before the preview-decode fix: about 920 to 1000 MB after import, 645 MB with results open. After the fix: 346 MB settled after import (peak about 520 MB). Re-measured 2026-12-20 with a completed B1 job and the Results tab open: **1193 MB (577 MB after import). The < 400 MB target fails.** Likely cause, from the arithmetic and not profiled: the comparator decodes a result video into raw frames (500 frames at 640x360 is about 460 MB per stream). Meeting the target needs the comparator to decode frames on demand instead of holding whole streams.
+  - **On-demand frames done 2026-12-20:** same measurement now 585 MB with results open (577 after import): results add 8 MB. The remaining excess is the 500 preview frames held as raw images on the ROI stage (about 350 MB) over a 176 MB idle page. **Target < 400 MB still not met**; item stays open until previews are also on demand.
 - [x] **Security Test:** Oversize chunked upload returns HTTP `413` (not `500`); `_scratch/` and `raw_ws/` return HTTP `404`; cross-origin `POST` without allowed origin returns HTTP `403`.
   - **Verified:** `tests/test_security.py` (chunked oversize upload gives 413, cross-origin and wrong-token requests give 403) and `tests/test_artifact_serving.py` (`_scratch/`, `raw_ws/` and other internal paths give 404) pass.
 ---
@@ -570,7 +573,7 @@ Things that looked incorrect or flawed while working through the code, beyond th
 3. **B1 RPCA lambda.** At 60 frames the IALM itself leaves a bright moving block in L (error ~110 levels) at `b1_lambda` 1.0, in the Python engine as well; 0.5 removes it (error 0.4). This is a tuning question for the default, not a convergence bug. Not changed.
 4. **Browser B2 strain map** had a bright frame-shaped border ring from reading the zero border (fixed in T3.4).
 5. **B6 pairing:** B6 pairs `ref_frames[i]` with `cand_frames[i]`, so a subsampled B5 would have been compared against the wrong source frames (fixed in T3.6).
-6. **Python B8 final deconvolution** padded differently from the browser and truncated rather than rounded (fixed in T3.7). The B8 reason texts still say "4-24 px ring" although the ring now reaches 48 px.
+6. **Python B8 final deconvolution** padded differently from the browser and truncated rather than rounded (fixed in T3.7). The B8 reason texts said "4-24 px ring" although the ring reaches 48 px (texts fixed 2026-12-19).
 7. **B5 cleanup** removes `raw_ws/`, so the unstamped model outputs are not kept (only the mid clean frame stays hashed).
 8. **Raw MJPEG import is now RAM-gated on the Python side** (T2.7): a behaviour change that can refuse files that used to load.
 9. **B3 label was wrong:** both engines called the fallback MSRCR but implemented neither colour restoration nor a restoration factor. Renamed `MSR-Luma-Float32`. The default `b3_gamma` of 1.35 now also brightens Retinexformer output.
@@ -591,8 +594,8 @@ Things that looked incorrect or flawed while working through the code, beyond th
 
 19. **Trim changes never refreshed the pre-analysis** (ghost readout, histograms) before the debounce was added; only ROI drags did.
 20. **`fetchProtectedAssetBlobUrl` only fetches when a token is set**, so a cross-origin backend without a token produced plain `<a download>` links that browsers ignore. `downloadUrlSafe` covers both cases.
-21. **The browser engine has no per-branch isolation** (the Python engine's `guarded()`): one failing branch aborts the run and nothing is sealed. `branch_errors` is therefore always empty in a browser manifest; adding isolation to the worker is a separate piece of work.
-22. **The browser does not re-hash the source at run start or end** (the Python engine does both); the browser manifest now says `not_rechecked` instead of leaving the key out.
+21. ~~**The browser engine has no per-branch isolation**~~ (fixed 2026-12-19: optional branches and report outputs are guarded, failures listed in `branch_errors`; B1 stays fatal).
+22. ~~**The browser does not re-hash the source at run start or end**~~ (fixed 2026-12-19: both, refusing on mismatch; a source with no file is recorded `unverified`).
 23. **B6's candidate chain let B5 override B3 and B4** (last one wins) in both engines, so an exploratory heuristic could silently become the audited branch. `auto` keeps that behaviour for compatibility; the new selector makes the choice explicit.
 24. **Per-frame B6 numbers are only directly comparable between engines for same-size candidates**: the Python engine resizes with area interpolation, the browser with bilinear (B4's 2x output is the case where they differ).
 25. **`MANIFEST_COMMON_KEYS` is parsed out of `index.html` by a Python test**; renaming that constant breaks `tests/test_manifest_schema.py` on purpose.
@@ -616,3 +619,10 @@ Things that looked incorrect or flawed while working through the code, beyond th
 39. **`CV_WORKER_SOURCE` is a template literal**: a backtick, `${` or `\'` in a worker comment silently breaks the worker. Found while writing B2/B12 and removed.
 40. **Fixtures that stub the page (`compare_modes`, `run_attribution`) break whenever a render function gains a helper or a snapshot gains a key**; both were updated this phase.
 41. **Not run in a real browser:** blink timer, quad view, ruler panel, plane controls, markers, report, live capture. The pure parts are covered by JS tests.
+
+## Findings noted during the 2026-12-19 session (all fixed)
+
+42. **A time range past the end of the source analysed the last frame** and the manifest reported the requested range. Now refused; `source_decode` records the frames really decoded.
+43. **GPU shared-memory files leaked into `gpu/`** (105 MiB found) whenever the server was killed. Now unlinked once open, with a sweep for old ones.
+44. **The browser run gate still used the whole-clip memory model** after streaming was added, and counted one video per branch (B1 keeps three).
+45. **`.gitignore` hid every new file** (`*/`); replaced with explicit entries (finding 1).

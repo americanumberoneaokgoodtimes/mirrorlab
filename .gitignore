@@ -1,6 +1,16 @@
-*/
-! /docs
-! /docs/*
-! MirrorLab.py
-! index.html
-! CHANGELOG.md
+# Evidence: uploaded source media and results. Never commit.
+runs/
+
+# Environments, caches and tool state
+.venv/
+.mirrorlab-venv/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+node_modules/
+.superpowers/
+
+# GPU helper build products and its shared-memory files
+gpu/mirrorlab-gpu
+gpu/*.spv
+gpu/.shm_*
