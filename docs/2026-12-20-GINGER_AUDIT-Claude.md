@@ -48,14 +48,14 @@ any real footage, the Vulkan helper on a multi-hour job. Detector thresholds (B8
 |---|---|---|---|---|
 | N-01 | P1 | R | B4 output is not reproducible when the GPU takes part (GPU/CPU split varies per run) | **Fixed** 2026-12-20 |
 | N-02 | P1 | C | A Python-mode job can be orphaned: no cancel, no re-attach, and it blocks the single worker slot | **Fixed** 2026-12-20 (verified in headless Chromium) |
-| N-03 | P1 | C | All work since `07f3c04` is uncommitted (12 modified, 11 untracked files, +1074 / -137 lines) | **Open**: still uncommitted (now more files); committing was left to you |
+| N-03 | P1 | C | All work since `07f3c04` is uncommitted (12 modified, 11 untracked files, +1074 / -137 lines) | **Committed locally** 2026-12-20 (three commits on `audit-fixes`); not pushed |
 | N-04 | P1 | C | No free-disk check for upload, run or export; the host disk is at 99% | **Fixed** 2026-12-20 |
 | N-05 | P2 | C | Quota `prune` can delete every other run and still not reach the limit | **Fixed** 2026-12-20 |
 | N-06 | P2 | C | Run parameters are not range-checked; the manifest can record values the engine did not use | **Fixed** 2026-12-20 (Python API; the browser engine reads the same bounded sliders) |
 | N-07 | P2 | C | A missing or corrupt `source_integrity.json` silently becomes "unverified" and the job runs | **Fixed** 2026-12-20 (corrupt refuses; missing runs with a visible warning) |
 | N-08 | P2 | C | Re-import, ROI re-analysis and window export read the source without re-verifying its hash | **Fixed** 2026-12-20 |
 | N-09 | P2 | C | Deleting a run can half-fail: hidden `.deleting-*` directory, logged as deleted, never swept | **Fixed** 2026-12-20 |
-| N-10 | P2 | C | The evidence bundle is self-attesting; nothing anchors the manifest hash outside the ZIP | **Partly fixed** 2026-12-20: the manifest SHA-256 is logged, returned and shown; a detached signature is still open |
+| N-10 | P2 | C | The evidence bundle is self-attesting; nothing anchors the manifest hash outside the ZIP | **Fixed** 2026-12-20: the manifest SHA-256 is logged, returned and shown; an optional HMAC seal (`MIRRORLAB_SEAL_KEY`, `manifest.hmac`, `verify_bundle.py --key`) covers rewritten archives |
 | N-11 | P3 | C | `/api/health` re-probes torch on every call and reports no disk figures | **Fixed** 2026-12-20 (probe warmed at start; disk fields added) |
 | N-12 | P3 | C | B6 with B5 materialises full frames in a Python list (breaks the streaming rule) | **Fixed** 2026-12-20 (`IndexedFrames`) |
 | N-13 | P3 | C | Documentation drift (`CLAUDE.md` line counts, plan status column, `tests/README.md` run command) | **Mostly fixed** 2026-12-20 (`CLAUDE.md`); the 2026-12-14 plan's status column is still stale |
@@ -308,8 +308,8 @@ Final runs: `pytest tests` 336 passed; `node --test tests/js/` 310 of 310; page 
 Chromium (upload, import, 17 artifacts, manifest hash line, no console errors, Cancel hidden afterwards).
 
 **Not done, and why**
-- N-03: nothing was committed or pushed. A commit is your decision; the tree now holds this audit's changes on top of the earlier uncommitted work.
-- N-10 detached signature: needs a key-management choice (HMAC secret or ed25519) that only you can make.
+- N-03: committed locally on `audit-fixes` in three commits (backend, page, docs) at your later request to continue; **not pushed**, so there is still no off-device copy.
+- N-10: done as an HMAC seal with an operator-held key (a symmetric key, so the verifier needs the same secret). If you need a signature that third parties can check without the secret, that would be ed25519 and a public-key distribution decision, which is still open.
 - N-16: one unexplained difference in a B1 video on a first run; 18 later runs matched. Nothing time-dependent was found in B1; re-check if it recurs.
 - N-13: the 2026-12-14 plan's status column is still all `[ ]`.
 - Everything in section 6 (real footage, WebGPU, touch device, model branches, `b1_lambda` decision) is unchanged.

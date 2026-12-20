@@ -958,6 +958,19 @@ def release_heap_to_os() -> None:
 
 
 SOURCE_INTEGRITY_FILE = "source_integrity.json"
+# Optional seal: with MIRRORLAB_SEAL_KEY set, every sealed manifest gets a manifest.hmac (HMAC-SHA256 of its bytes).
+# The key stays with the operator, outside the archive, so a rewritten bundle cannot be re-sealed without it.
+SEAL_KEY: bytes | None = (os.environ.get("MIRRORLAB_SEAL_KEY") or "").strip().encode("utf-8") or None
+
+
+def write_manifest_seal(manifest_path: Path) -> None:
+    """Write manifest.hmac beside manifest.json, or remove a stale one when no key is configured."""
+    seal = manifest_path.with_name("manifest.hmac")
+    if SEAL_KEY is None:
+        seal.unlink(missing_ok=True)
+        return
+    tag = hmac.new(SEAL_KEY, manifest_path.read_bytes(), hashlib.sha256).hexdigest()
+    seal.write_text(tag + "\n", encoding="utf-8")
 
 
 def write_source_integrity_record(run_dir: Path, src: Path, sha256: str, size: int) -> None:
@@ -7892,12 +7905,14 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         # The bundle proves its files match this manifest, but only a hash held outside the archive proves the
         # manifest itself was not rewritten; report it so the examiner can record it in their case notes.
         manifest_sha = sha256_file(job_root / "manifest.json")
+        write_manifest_seal(job_root / "manifest.json")
         log_note(f"Manifest SHA-256 {manifest_sha}. Record it outside the evidence folder: it anchors every artifact hash.")
         if source_changed:
             # The job's own manifest keeps the record; the run manifest (and so bundle.zip) is left alone.
             raise RuntimeError(integrity["summary"] + " Job failed; the run manifest was not updated.")
         if not preview:  # a preview never replaces the sealed run manifest the evidence bundle is built from
             write_json_atomic(run_dir / "manifest.json", manifest)
+            write_manifest_seal(run_dir / "manifest.json")
 
         with JOBS_LOCK:
             JOBS[job_id]["status"] = "completed"
@@ -8607,10 +8622,18 @@ VERIFY_BUNDLE_PY = r"""#!/usr/bin/env python3
 # It checks: manifest.sha256 against manifest.json, every line of CHECKSUMS.sha256 against the file, and
 # source_integrity.json against 00_source/ when the source was bundled. Get this script from a copy you trust:
 # a tampered bundle could carry a tampered verifier.
-import hashlib, io, json, os, sys, zipfile
+import hashlib, hmac, io, json, os, sys, zipfile
 
 def main(argv):
-    target = argv[1] if len(argv) > 1 else os.path.dirname(os.path.abspath(__file__))
+    args = list(argv[1:])
+    key = os.environ.get("MIRRORLAB_SEAL_KEY", "").strip().encode("utf-8") or None
+    if "--key" in args:
+        i = args.index("--key")
+        if i + 1 >= len(args):
+            print("--key needs a key file name"); return 2
+        key = open(args[i + 1], "rb").read().strip() or None
+        del args[i:i + 2]
+    target = args[0] if args else os.path.dirname(os.path.abspath(__file__))
     zf = None
     if os.path.isfile(target) and zipfile.is_zipfile(target):
         zf = zipfile.ZipFile(target)
@@ -8648,6 +8671,16 @@ def main(argv):
         want = read("manifest.sha256").decode("utf-8", "replace").split()
         if len(want) >= 1:
             check("manifest.json", want[0])
+        if "manifest.hmac" in names:
+            tag = read("manifest.hmac").decode("utf-8", "replace").strip()
+            if key is None:
+                print("note: manifest.hmac is present; give --key KEYFILE (or set MIRRORLAB_SEAL_KEY) to verify the seal")
+            elif not hmac.compare_digest(hmac.new(key, read("manifest.json"), hashlib.sha256).hexdigest(), tag):
+                bad.append(("manifest.hmac", "SEAL DOES NOT MATCH the manifest and key"))
+            else:
+                ok += 1
+        elif key is not None:
+            bad.append(("manifest.hmac", "MISSING although a key was given"))
         listed = set()
         for line in read("CHECKSUMS.sha256").decode("utf-8", "replace").splitlines():
             if line.strip():
@@ -8663,7 +8696,7 @@ def main(argv):
                     print("note: the original source file is not in this bundle (it was exported without it)")
             except ValueError:
                 bad.append(("source_integrity.json", "unreadable"))
-        for extra in sorted(names - listed - {"manifest.sha256", "CHECKSUMS.sha256", "verify_bundle.py"}):
+        for extra in sorted(names - listed - {"manifest.sha256", "manifest.hmac", "CHECKSUMS.sha256", "verify_bundle.py"}):
             if not extra.endswith("/") and not extra.startswith("00_source/"):
                 print("note: not covered by CHECKSUMS.sha256: " + extra)
     for rel, why in bad:
@@ -8859,6 +8892,9 @@ def _write_bundle(
             checks.append((SOURCE_INTEGRITY_FILE, hashlib.sha256(integrity_raw).hexdigest()))
         root_raw = manifest_blobs[0][1]
         zf.writestr("manifest.sha256", f"{hashlib.sha256(root_raw).hexdigest()}  manifest.json\n")
+        seal_file = run_root / "manifest.hmac"
+        if seal_file.is_file():
+            zf.writestr("manifest.hmac", seal_file.read_text(encoding="utf-8"))
         zf.writestr("CHECKSUMS.sha256", "".join(f"{sha}  {arc}\n" for arc, sha in sorted(checks)))
         # Deliberately not listed in CHECKSUMS.sha256: a hash list cannot vouch for the program that reads it.
         zf.writestr("verify_bundle.py", VERIFY_BUNDLE_PY)
