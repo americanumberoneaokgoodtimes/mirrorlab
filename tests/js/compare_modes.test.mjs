@@ -35,6 +35,7 @@ function modeCtx() {
   const calls = [];
   const timers = [];
   Object.assign(ctx, {
+    videoPlayback: { active: false },
     $: el,
     Option: function (t, v) { this.text = t; this.value = v; },
     compareCanvas: { style: {}, width: 10, height: 10, getContext: () => ({}) },

@@ -15,9 +15,14 @@ function ensureLoaded() {
   if (loaded) return;
   globalThis.self = { postMessage: (m) => { posted.push(m); if (messageHook) messageHook(m); } };
   globalThis.postMessage = globalThis.self.postMessage;
-  (0, eval)(workerSourceText());
+  // The hook evaluates inside the worker's own scope, so a test can swap one of its functions (the source is strict,
+  // so its declarations are not properties of globalThis).
+  (0, eval)(workerSourceText() + '\n;self.__eval = (code) => eval(code);');
   loaded = true;
 }
+
+/** Evaluate an expression inside the loaded worker's scope (for fault injection). */
+export function workerEval(code) { ensureLoaded(); return globalThis.self.__eval(code); }
 
 /** Deterministic textured scene with a bright block moving across it (RGBA frames). */
 export function makeClip(n, W = 160, H = 96) {

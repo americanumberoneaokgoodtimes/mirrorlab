@@ -392,3 +392,17 @@ test('the Import Modal estimate agrees with the decoder plan', () => {
   ctx.updateImportModalEstimates();
   assert.match(els['imp-est-frames'].textContent, /20 frames/);
 });
+
+test('decode: a result video may repeat frames without being called incomplete', async () => {
+  const { ctx } = makePage({ rvfc: true, frameOf: () => 7 });
+  const r = await ctx.decodeHtml5VideoFramesRange({}, { ...O, repeatsExpected: true });
+  assert.equal(r.suspectedDuplicates, 0);
+  assert.equal(r.summary.complete, true);
+});
+
+test('a millisecond-rounded duration does not plan a frame past the end', () => {
+  const { gridFrameCount } = loadPage('gridFrameCount');
+  assert.equal(gridFrameCount(2.667, 15, true), 40);   // 40 frames at 15 fps
+  assert.equal(gridFrameCount(2, 10, true), 20);
+  assert.equal(gridFrameCount(2.05, 10, true), 21);    // a real part-frame still counts
+});

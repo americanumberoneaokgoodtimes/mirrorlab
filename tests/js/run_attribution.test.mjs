@@ -26,13 +26,14 @@ const oldArtifact = () => ({ id: 'old', dataUrl: 'blob:old', isObjectUrl: true, 
 // Page context holding the run code, with stubbed CV/DOM helpers. A source is loaded and has old results.
 function page(...names) {
   const ctx = loadPage('resetUploadState', 'clearArtifactsAndRevokeUrls', 'revokeArtifactUrls',
-    'snapshotSource', 'sourceFpsProvenance', 'isImageSource', 'assertSameSource', 'setRunActive',
+    'snapshotSource', 'rehashSource', 'sourceIntegrityRecord', 'countVideoOutputs', 'estimateRunBytes', 'maxRunFramesWithin', 'STREAM_MIN_FRAMES', 'STREAM_FIXED_BYTES_PER_PIXEL', 'sourceFpsProvenance', 'isImageSource', 'assertSameSource', 'setRunActive', 'httpErrorText', 'rememberActiveJob', 'forgetActiveJob', 'recalledActiveJob', 'cancelRemoteJob', 'ACTIVE_JOB_KEY', 'OFFLINE_LIMIT_MS',
     'publishRunResults', 'backendTrimRange', 'MANIFEST_SCHEMA', 'MANIFEST_COMMON_KEYS',
     'B1_BEZEL_RING_PX', 'B1_ANCHOR_MIN_TEXTURE', 'resolveB1Anchor', 'anchorTexture', 'buildAnchorMaskUint8', ...names);
   const els = {};
   const revoked = [];
   const shown = [];
   Object.assign(ctx, {
+    computeSha256OfFileStreaming: async () => SHA_A,  // the file on disk still matches the hash taken at load
     URL: { revokeObjectURL: (u) => revoked.push(u), createObjectURL: () => 'blob:new' },
     $: (id) => (els[id] ??= fakeEl()),
     _imgCache: new Map(),
@@ -57,7 +58,7 @@ function page(...names) {
 }
 
 // runSelectedBranches on the browser engine; `worker` is the pending CV worker reply.
-function browserRun(stateExtra = {}) {
+function browserRun(stateExtra = {}, overrides = {}) {
   const ctx = page('runSelectedBranches');
   Object.assign(ctx.state, stateExtra);
   const worker = deferred();
@@ -82,6 +83,7 @@ function browserRun(stateExtra = {}) {
     T_n: 2, effectiveStep: 1,
     outputs: [{ id: 'b7', still: new ArrayBuffer(64), w: 4, h: 4, videoFrames: null }],
   });
+  Object.assign(ctx, overrides);
   return { ctx, worker, reply, run: ctx.runSelectedBranches() };
 }
 
@@ -94,7 +96,7 @@ test('a source snapshot does not follow later changes to the state', () => {
   });
 
   assert.deepEqual({ ...snap }, {
-    sha256: SHA_A, fileName: 'a.avi', fps: 25, fpsOrigin: 'container', decode: null, capture: null, sourceMode: 'upload', generation: 0,
+    sha256: SHA_A, fileName: 'a.avi', fps: 25, fpsOrigin: 'container', decode: null, capture: null, sourceMode: 'upload', generation: 0, file: { name: 'a.avi', type: 'video/avi' },
   });
 });
 
@@ -310,7 +312,8 @@ test('the browser manifest carries every key of the shared manifest schema', asy
   assert.deepEqual(missing, []);
   assert.equal(m.manifest_schema, ctx.MANIFEST_SCHEMA);
   assert.deepEqual([...m.branch_errors], []);
-  assert.equal(m.source_integrity.status, 'not_rechecked');
+  assert.equal(m.source_integrity.status, 'verified');
+  assert.equal(m.source_integrity.sha256_at_job_end, SHA_A);
   assert.deepEqual([...m.export_audit_log], []);
 });
 
@@ -321,4 +324,43 @@ test('exports made earlier for the same source are listed in the run manifest, o
   reply();
   await run;
   assert.deepEqual([...ctx.state.manifest.export_audit_log].map((e) => e.file_name), ['mine.webm']);
+});
+
+for (const [name, hashes, when] of [
+  ['at run start', [SHA_B], 'run start'],
+  ['at run end', [SHA_A, SHA_B], 'run end'],
+  ['because the file cannot be re-read', [null], 'run start'],
+]) {
+  test(`a source that changed ${name} seals nothing and keeps the previous results`, async () => {
+    const { ctx, reply, run } = browserRun({}, {
+      computeSha256OfFileStreaming: async () => {
+        const h = hashes.shift() ?? null;
+        if (h === null) throw new Error('NotReadableError');
+        return h;
+      },
+    });
+    reply();
+    await run;
+    assert.equal(ctx.state.manifest.run_id, 'previous');
+    assert.equal(ctx.state.artifacts[0].id, 'old');
+    assert.ok(ctx.shown.some((m) => m.includes('Source integrity') && m.includes(when)), ctx.shown.join(' | '));
+  });
+}
+
+test('a source with no file behind it is recorded as unverified', () => {
+  const ctx = page();
+  assert.equal(ctx.sourceIntegrityRecord({ sha256: SHA_A }, null, null).status, 'unverified');
+});
+
+test('the run estimate counts real video outputs and streams above the limit', () => {
+  const ctx = page();
+  assert.equal(ctx.countVideoOutputs(['B1_HOMOGRAPHY_RPCA', 'B11_DARK_ENVELOPE']), 4);
+  const rect = 440 * 340, crop = 640 * 480;
+  const whole = ctx.estimateRunBytes(60, crop, rect, 4), streamed = ctx.estimateRunBytes(61, crop, rect, 4);
+  assert.ok(streamed < whole, 'one more frame switches to the streamed model');
+  for (const free of [2e8, 1e9, 4e9]) {
+    const n = ctx.maxRunFramesWithin(free, crop, rect, 4);
+    assert.ok(n === 0 || ctx.estimateRunBytes(n, crop, rect, 4) <= free);
+    assert.ok(ctx.estimateRunBytes(n + 1, crop, rect, 4) > free || n + 1 === 61);
+  }
 });

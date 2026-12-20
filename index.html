@@ -1191,6 +1191,7 @@
       deleteConfirmPending: false,
       deleteConfirmTimer: null,
       activeJobId: null,
+      remoteWatchJobId: null,
       browserCancelRequested: false,
       activeWorker: null,
       activeWorkerReject: null,
@@ -1331,6 +1332,23 @@
       const headers = { ...extra };
       if (token) headers['X-MirrorLab-Token'] = token;
       return headers;
+    }
+
+    // The message of a failed API call: FastAPI's {detail: "text"}, its validation list, or the bundle's
+    // {message, problems}, rather than raw JSON.
+    async function httpErrorText(resp) {
+      let detail = '';
+      try { detail = await resp.text(); } catch (_) { /* no body */ }
+      try {
+        const j = JSON.parse(detail);
+        const d = j && j.detail;
+        if (typeof d === 'string') detail = d;
+        else if (Array.isArray(d)) detail = d.map((x) => `${(x.loc || []).slice(1).join('.')}: ${x.msg}`).join('; ');
+        else if (d && typeof d.message === 'string') {
+          detail = d.message + (Array.isArray(d.problems) ? ` (${d.problems.map((p) => `${p.path}: ${p.status}`).join('; ')})` : '');
+        }
+      } catch (_) { /* keep the raw text */ }
+      return `HTTP ${resp.status}: ${detail}`.trim();
     }
 
     function syncRemoteRunButtons() {
@@ -1922,11 +1940,135 @@
         decode: state.sourceMode === 'upload' && state.sourceDecode ? JSON.parse(JSON.stringify(state.sourceDecode)) : null,
         sourceMode: state.sourceMode,
         generation: state.uploadGeneration,
+        file: state.sourceMode === 'upload' ? state.uploadedFile : null,
       });
+    }
+
+    // The browser engine's side of the Python engine's check_source_integrity: the file is read and hashed again and
+    // must still match the hash taken at load. A source with no file behind it (synthetic demo, live capture) has
+    // nothing to re-read and returns null.
+    async function rehashSource(source, when) {
+      if (!source.file) return null;
+      let current;
+      try {
+        current = await computeSha256OfFileStreaming(source.file);
+      } catch (err) {
+        throw new Error(`Source integrity: the source file could not be re-read at ${when} (${err && err.message ? err.message : err}). Load it again; nothing was sealed.`);
+      }
+      if (current !== source.sha256) {
+        throw new Error(`Source integrity: MISMATCH at ${when} - the source file no longer matches the hash taken at load (load ${source.sha256}, now ${current}). Load the original evidence again; nothing was sealed.`);
+      }
+      return current;
+    }
+
+    function sourceIntegrityRecord(source, atStart, atEnd) {
+      if (atStart === null) {
+        return { status: 'unverified', sha256_at_upload: source.sha256, summary: 'Source integrity: unverified - this source has no file to re-read (synthetic or live capture); the hash taken at load is recorded.' };
+      }
+      return {
+        status: 'verified', sha256_at_upload: source.sha256, sha256_at_job_start: atStart, sha256_at_job_end: atEnd,
+        summary: `Source integrity: verified - SHA-256 ${atEnd} matches the hash recorded at load, at run start and end.`,
+      };
     }
 
     function assertSameSource(generation) {
       if (generation !== state.uploadGeneration) throw new Error('The source changed during the run.');
+    }
+
+    // A Python-mode job runs on the server and outlives the page. Its id is remembered so a reload or a dropped
+    // connection never leaves a job that cannot be seen or cancelled (it holds the worker slot).
+    const ACTIVE_JOB_KEY = 'mirrorlab_active_job';
+    const OFFLINE_LIMIT_MS = 10 * 60 * 1000;
+    function rememberActiveJob(runId, jobId) {
+      try { localStorage.setItem(ACTIVE_JOB_KEY, JSON.stringify({ run_id: runId, job_id: jobId, api_url: getApiUrl(), started: Date.now() })); } catch (_) {}
+    }
+    function forgetActiveJob() {
+      try { localStorage.removeItem(ACTIVE_JOB_KEY); } catch (_) {}
+    }
+    function recalledActiveJob() {
+      try {
+        const v = JSON.parse(localStorage.getItem(ACTIVE_JOB_KEY) || 'null');
+        return v && typeof v.job_id === 'string' ? v : null;
+      } catch (_) { return null; }
+    }
+    async function cancelRemoteJob(jobId) {
+      const r = await fetch(`${getApiUrl()}/api/jobs/${jobId}/cancel`, { method: 'POST', headers: getApiHeaders() });
+      return r.ok || r.status === 404;
+    }
+
+    // Follow a job that is running on the server but not driven by this page: after a reload, a lost connection, or
+    // a run started from another tab. Progress and log lines are mirrored and Cancel works; the results are loaded
+    // from Tab 4 (Remote Workspaces, Load) once it has finished.
+    async function watchRemoteJob(jobId, runId) {
+      if (state.remoteWatchJobId || state.runActive) return;
+      state.remoteWatchJobId = jobId;
+      state.activeJobId = jobId;
+      $('btn-cancel-job').classList.remove('hidden');
+      addLog(`Following job ${jobId} (run ${runId}) that is running on the server.`, 'INFO');
+      let terminal = false, failedSince = null, lastMsg = '';
+      try {
+        for (;;) {
+          await new Promise((r) => setTimeout(r, 2500));
+          if (state.activeJobId !== jobId) return;  // cancelled with the button, or replaced by a new run
+          let job;
+          try {
+            const r = await fetch(`${getApiUrl()}/api/jobs/${jobId}`, { headers: getApiHeaders() });
+            if (r.status === 404) { terminal = true; addLog(`Job ${jobId} is no longer known to the server (it was restarted).`, 'WARN'); return; }
+            if (!r.ok) throw new Error(`HTTP ${r.status}`);
+            job = await r.json();
+            failedSince = null;
+          } catch (err) {
+            failedSince = failedSince ?? Date.now();
+            if (Date.now() - failedSince > OFFLINE_LIMIT_MS) {
+              addLog(`Lost contact with the server (${err.message}). Job ${jobId} may still be running; Cancel stays available.`, 'ERROR');
+              return;
+            }
+            continue;
+          }
+          const msg = job.status === 'queued' ? 'Queued (waiting for worker slot)...' : (job.logs[job.logs.length - 1] || 'Processing...');
+          if (msg !== lastMsg) { lastMsg = msg; setProgress(msg, job.status === 'queued' ? 5 : (job.progress || 25)); }
+          if (job.status === 'completed') {
+            terminal = true;
+            showToast('The server job finished. Open Tab 4, Remote Workspaces, and Load the run to see its results.', 'success');
+            addLog(`Job ${jobId} completed on the server; load run ${runId} from Remote Workspaces.`, 'SUCCESS');
+            return;
+          }
+          if (job.status === 'error' || job.status === 'cancelled') {
+            terminal = true;
+            addLog(`Job ${jobId} ${job.status}${job.error ? `: ${job.error}` : ''}.`, job.status === 'error' ? 'ERROR' : 'WARN');
+            return;
+          }
+        }
+      } finally {
+        if (state.remoteWatchJobId === jobId) state.remoteWatchJobId = null;
+        if (terminal) {
+          forgetActiveJob();
+          if (state.activeJobId === jobId) {
+            state.activeJobId = null;
+            $('btn-cancel-job').classList.add('hidden');
+          }
+        }
+      }
+    }
+
+    // After connecting to a server: pick up a job that is still running there (remembered by this page, or simply
+    // active on the server) so it can be followed and cancelled.
+    async function resumeServerJobs() {
+      if (state.runActive || state.activeJobId || state.remoteWatchJobId) return;
+      try {
+        const r = await fetch(`${getApiUrl()}/api/jobs?active=1`, { headers: getApiHeaders() });
+        if (!r.ok) return;
+        const jobs = (await r.json()).jobs || [];
+        const remembered = recalledActiveJob();
+        const pick = jobs.find((j) => remembered && j.job_id === remembered.job_id) || jobs[0];
+        if (pick) {
+          showToast(`A job (${pick.status}, ${pick.progress}%) is running on the server. Following it; Cancel stops it.`, 'warn');
+          watchRemoteJob(pick.job_id, pick.run_id);
+        } else if (remembered) {
+          forgetActiveJob();
+          showToast('The last job finished while this page was away. Load its run from Tab 4, Remote Workspaces.', 'info');
+        }
+      } catch (_) { /* the next connect tries again */ }
     }
 
     // While a run is active, the controls that would load or re-slice a source are off.
@@ -2078,18 +2220,32 @@
       return s;
     }
 
+    // MediaRecorder is driven at 5..30 frames per second. Below that each frame is held so the duration stays true;
+    // above it every frame is still recorded, so the clip plays slower than the source and has to say so.
+    function exportTiming(wantFps) {
+      const want = Math.max(0.1, wantFps || 15);
+      const safeFps = Math.max(5, Math.min(30, want));
+      return {
+        safeFps,
+        holdTicks: want < 5 ? Math.max(1, Math.round(safeFps / want)) : 1,
+        slowFactor: want > 30 ? Math.round((want / 30) * 100) / 100 : 1,
+      };
+    }
+
     async function recordFramesToVideoDownload({ canvas, frameCount, drawFrame, fpsOut, filenameBase, session = null }) {
       const format = pickSupportedRecorderMime();
       if (!format || typeof canvas.captureStream !== 'function') {
         throw new Error('MediaRecorder / captureStream API unavailable in this browser.');
       }
 
-      const wantFps = Math.max(0.1, fpsOut || 15);
-      const safeFps = Math.max(5, Math.min(30, wantFps));
+      const { safeFps, holdTicks, slowFactor } = exportTiming(fpsOut);
       const frameDelay = 1000 / safeFps;
-      // Below 5 fps, hold each frame for several recorder ticks so playback duration stays true
-      // to the source timing (previously low-fps outputs were sped up to 5 fps).
-      const holdTicks = wantFps < 5 ? Math.max(1, Math.round(safeFps / wantFps)) : 1;
+      if (slowFactor !== 1) {
+        filenameBase += `_slow${String(slowFactor).replace('.', 'p')}x`;
+        const msg = `This export plays ${slowFactor}× slower than the source (${Number(fpsOut).toFixed(2)} fps recorded at 30 fps).`;
+        addLog(msg, 'WARN');
+        showToast(msg, 'warn');
+      }
 
       let stream = canvas.captureStream(0);
       const track = stream.getVideoTracks()[0];
@@ -2121,7 +2277,7 @@
           addLog('Export is recording while this tab is in the background; the browser may drop or repeat frames. Keep the tab visible.', 'WARN');
           showToast('Keep this tab visible while exporting: background tabs drop frames.', 'warn');
         }
-        drawFrame(i);
+        await drawFrame(i);
         if (session) session.progress(i + 1, frameCount);
         for (let k = 0; k < holdTicks; k++) {
           if (supportsManualFrame) track.requestFrame();
@@ -2142,7 +2298,8 @@
       a.download = `${filenameBase}.${ext}`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 2500);
-      const audit = await recordExportAudit(blob, `${filenameBase}.${ext}`, 'browser_video_export');
+      const audit = await recordExportAudit(blob, `${filenameBase}.${ext}`, 'browser_video_export', slowFactor === 1 ? undefined
+        : `Viewing copy: plays ${slowFactor}x slower than the source (${Number(fpsOut).toFixed(3)} fps recorded at 30 fps); lossy re-encode.`);
       return { ext, sizeBytes: blob.size, sha256: audit ? audit.sha256 : null };
     }
 
@@ -3466,7 +3623,7 @@
 
       // ---- B8 ghost estimator: the same method as MirrorLab.py estimate_ghost (keep both in step) ----
       // Laplacian-whitened autocorrelation summed over up to 12 frames, normalised by the mask overlap and
-      // the zero-lag value; a candidate is a strict local maximum in the 4-24 px ring whose prominence over
+      // the zero-lag value; a candidate is a strict local maximum in the search ring (see ghostRingHi) whose prominence over
       // the median at its radius is >= 0.10 and >= 8 robust sigmas. +d and -d are both deconvolved and the
       // one with the sparser gradient (lower L1/L2) wins; otherwise direction_ambiguous.
       const GHOST_RING_LO = 4, GHOST_RING_HI = 24, GHOST_OFFSET_MAX = 48, GHOST_MAX_W = 640, GHOST_MAX_H = 384, GHOST_MAX_FRAMES = 12;
@@ -5495,8 +5652,25 @@
             }
           }
 
+          // One failing optional branch must not discard the others (the Python engine's guarded()). Its partial
+          // outputs are dropped and the failure is recorded in the manifest's branch_errors. B1 stays fatal.
+          const branchErrors = [];
+          const guard = async (branch, fn) => {
+            const mark = outputs.length;
+            try {
+              await fn();
+              return true;
+            } catch (err) {
+              outputs.length = mark;
+              const error = err && err.message ? err.message : String(err);
+              branchErrors.push({ branch, error });
+              postLog(branch + ' failed: ' + error + ' The other branches continue; nothing from it is kept.', 'ERROR');
+              return false;
+            }
+          };
+
           let b2FlowFrames = null;
-          if (branches.includes('B2_OPTICAL_FLOW') && T_n >= 2) {
+          if (branches.includes('B2_OPTICAL_FLOW') && T_n >= 2) await guard('B2_OPTICAL_FLOW', async () => {
             postProgress('B2: Computing Dense Optical Flow & Shear Divergence...', 45);
             let b2Thresh = Number(params.b2_plane_thresh);
             if (!Number.isFinite(b2Thresh)) b2Thresh = PLANE_THRESH_DEFAULT;
@@ -5545,7 +5719,7 @@
               });
             }
             postLog('B2 complete: Multi-layer motion shear video & divergence map generated.', 'SUCCESS');
-          }
+          });
 
           let candidateStill = null, candidateW = rectW, candidateH = rectH;
           let candidateFrames = null;
@@ -5556,7 +5730,7 @@
           const b6PickRaw = String(params.b6_candidate || 'auto').toLowerCase();
           const b6Pick = ['auto', 'b1_rpca', 'b3', 'b4', 'b5'].indexOf(b6PickRaw) === -1 ? 'auto' : b6PickRaw;
 
-          if (branches.includes('B3_RETINEXFORMER')) {
+          if (branches.includes('B3_RETINEXFORMER')) await guard('B3_RETINEXFORMER', async () => {
             postProgress('B3: Executing Retinex Illumination Decoupling (luminance, float32)...', 60);
             retinexVideoFrames = [];
             const b3Input = b1BranchInput('B3_RETINEXFORMER', rawVideoFrames, rpcaVideoFrames);
@@ -5572,9 +5746,9 @@
               candidateLabel = 'B3_Retinex';
             }
             postLog('B3 complete: Retinex video generated (' + retinexVideoFrames.length + ' frames, gamma=' + params.b3_gamma + ').', 'SUCCESS');
-          }
+          });
 
-          if (branches.includes('B4_MULTIFRAME_SR')) {
+          if (branches.includes('B4_MULTIFRAME_SR')) await guard('B4_MULTIFRAME_SR', async () => {
             postProgress('B4: Multi-Frame 2× Temporal Restoration Video...', 72);
             const b4Progress = (i, n) => {
               if (i % 8 === 0) postProgress('B4: Multi-frame restoration ' + (i + 1) + '/' + n + '...', 72 + Math.round(8 * i / n));
@@ -5612,9 +5786,9 @@
               candidateLabel = 'B4_SR';
             }
             postLog('B4 complete: Upscaled ' + srVideoFrames.length + '-frame video to ' + srW + '×' + srH + '.', 'SUCCESS');
-          }
+          });
 
-          if (branches.includes('B5_WINDOWSEAT')) {
+          if (branches.includes('B5_WINDOWSEAT')) await guard('B5_WINDOWSEAT', async () => {
             postProgress('B5: Running WindowSeat Exploratory Reflection Prior Video...', 82);
             const wsCleanFrames = b1BranchInput('B5_WINDOWSEAT', rawVideoFrames, rpcaVideoFrames).map(vf => runExploratoryWindowSeatCore(vf, rectW, rectH, params.b5_strength));
             const midI = Math.floor(wsCleanFrames.length / 2);
@@ -5625,10 +5799,10 @@
               candidateLabel = 'B5_WindowSeat';
             }
             postLog('B5 complete: Exploratory video generated (stamping mandatory warning banner).', 'WARN');
-          }
+          });
 
           let b7VideoFrames = null;
-          if (branches.includes('B7_SPECTRAL_CHROMA')) {
+          if (branches.includes('B7_SPECTRAL_CHROMA')) await guard('B7_SPECTRAL_CHROMA', async () => {
             const b7Mode = params.b7_mode || 'dstretch';
             const b7Boost = Number(params.b7_boost || 2.2);
             postProgress('B7: Computing Spectral Chroma / D-Stretch (' + b7Mode + ')...', 84);
@@ -5645,11 +5819,11 @@
               metrics: { mode: b7Mode, boost: b7Boost },
             });
             postLog('B7 complete: Spectral chroma video generated (' + b7Mode + ', boost=' + b7Boost + 'x).', 'SUCCESS');
-          }
+          });
 
           let b8VideoFrames = null;
           const branchSkips = [];
-          if (branches.includes('B8_GHOST_DECONV')) {
+          if (branches.includes('B8_GHOST_DECONV')) await guard('B8_GHOST_DECONV', async () => {
             let gDx = Math.max(-GHOST_OFFSET_MAX, Math.min(GHOST_OFFSET_MAX, parseInt(params.b8_dx, 10) || 0));
             let gDy = Math.max(-GHOST_OFFSET_MAX, Math.min(GHOST_OFFSET_MAX, parseInt(params.b8_dy, 10) || 0));
             let gAlpha = Math.max(0.05, Math.min(0.6, Number(params.b8_alpha || 0.22)));
@@ -5683,9 +5857,9 @@
                 frame_too_small: 'the frames are smaller than 64 px',
                 mask_too_small: 'the analysed region is too small',
                 flat_frames: 'the frames are flat (no structure to correlate)',
-                no_ring_data: 'no lag in the 4-24 px ring could be scored',
-                no_local_maximum: 'the autocorrelation has no local maximum in the 4-24 px ring',
-                no_peak: 'no autocorrelation peak in the 4-24 px ring reached the evidence thresholds (prominence >= ' + GHOST_PROM_MIN + ', z >= ' + GHOST_Z_MIN + ')',
+                no_ring_data: 'no lag in the search ring (4 px to 5% of the width, 24-48 px) could be scored',
+                no_local_maximum: 'the autocorrelation has no local maximum in the search ring (4 px to 5% of the width, 24-48 px)',
+                no_peak: 'no autocorrelation peak in the search ring (4 px to 5% of the width, 24-48 px) reached the evidence thresholds (prominence >= ' + GHOST_PROM_MIN + ', z >= ' + GHOST_Z_MIN + ')',
                 ambiguous_weak: 'a weak peak was found but +d and -d deconvolve equally well, so neither a direction nor a ghost is supported',
                 direction_ambiguous: 'possible ghost or periodic structure: a peak was found but +d and -d deconvolve equally well, so the direction is ambiguous and nothing is applied (give the offset manually)',
                 periodic_structure: 'periodic structure: several comparable peaks repeat along one line (a lattice, tiles or a window grid), not a single ghost',
@@ -5733,10 +5907,10 @@
               });
               postLog('B8 complete: Secondary ghost cancellation (dx=' + gDx + ', dy=' + gDy + ', alpha=' + gAlpha + ', ' + gSource + ').', 'SUCCESS');
             }
-          }
+          });
 
           let b9VideoFrames = null;
-          if (branches.includes('B9_LENS_GLINT')) {
+          if (branches.includes('B9_LENS_GLINT')) await guard('B9_LENS_GLINT', async () => {
             const sens = Number(params.b9_sensitivity || 1.3);
             postProgress('B9: Scanning Behind-Glass Lens Cavities & Glints...', 87);
             // rectified -> source-frame pixels: the B1 rectification homography H (rectified -> ROI quad in
@@ -5780,10 +5954,10 @@
               },
             });
             postLog('B9 complete: Flagged ' + candidates.length + ' circular optical anomaly candidate(s).', 'SUCCESS');
-          }
+          });
 
           let b10VideoFrames = null;
-          if (branches.includes('B10_TEMPORAL_AMP') && T_n >= 2) {
+          if (branches.includes('B10_TEMPORAL_AMP') && T_n >= 2) await guard('B10_TEMPORAL_AMP', async () => {
             const ampGain = Number(params.b10_gain || 8);
             const ampBand = params.b10_band || 'mid';
             postProgress('B10: Magnifying Micro-Motion & Temporal Flicker (' + ampBand + ', ' + ampGain + '×)...', 88);
@@ -5802,9 +5976,9 @@
               metrics: { band: ampBand, gain: ampGain, mean_temporal_energy: meanEnergy, fps: Number(ampFps.toFixed(3)), fast_hz: B10_FAST_HZ, slow_hz: B10_SLOW_HZ },
             });
             postLog('B10 complete: Eulerian temporal amplification (' + ampBand + ', gain=' + ampGain + 'x, energy=' + meanEnergy + ').', 'SUCCESS');
-          }
+          });
 
-          if (branches.includes('B11_DARK_ENVELOPE') && T_n >= 2) {
+          if (branches.includes('B11_DARK_ENVELOPE') && T_n >= 2) await guard('B11_DARK_ENVELOPE', async () => {
             let b11Pct = Number(params.b11_percentile);
             if (!Number.isFinite(b11Pct)) b11Pct = B11_PCT_DEFAULT;
             b11Pct = Math.max(B11_PCT_MIN, Math.min(B11_PCT_MAX, b11Pct));
@@ -5834,9 +6008,9 @@
               },
             });
             postLog('B11 complete: P' + b11Pct + ' dark envelope over ' + b11In.length + ' frames (mean level drop ' + (clipMean - envMean).toFixed(2) + ').', 'SUCCESS');
-          }
+          });
 
-          if (branches.includes('B12_IR_CHANNEL_ISO') && rawVideoFrames.length >= 1) {
+          if (branches.includes('B12_IR_CHANNEL_ISO') && rawVideoFrames.length >= 1) await guard('B12_IR_CHANNEL_ISO', async () => {
             let b12View = String(params.b12_view || 'ir_magenta');
             if (B12_VIEWS.indexOf(b12View) === -1) b12View = 'ir_magenta';
             let b12Boost = Number(params.b12_boost);
@@ -5874,11 +6048,11 @@
               outputs.push(o12);
               postLog('B12 complete: ' + b12View + ' view, mean magenta excess ' + metrics.mean_excess + '.', 'SUCCESS');
             }
-          }
+          });
 
           let unverifiedFraction = null; // null = not computed (B6 not run); never a false 0
           const perFrameRatios = [];
-          if (branches.includes('B6_UNCERTAINTY_MAP')) {
+          if (branches.includes('B6_UNCERTAINTY_MAP') && !(await guard('B6_UNCERTAINTY_MAP', async () => {
             const b6Low = b1BranchInput('B6_UNCERTAINTY_MAP', rawVideoFrames, rpcaVideoFrames);
             const b6RefFrames = candidateStill ? b6Low : rawVideoFrames;
             const b6CandFrames = candidateFrames || b6Low;
@@ -5910,21 +6084,18 @@
             unverifiedFraction = Number((ratioSum / Math.max(1, nB6)).toFixed(4));
             outputs.push({ id: 'b6_uncertainty', branch: 'B6_UNCERTAINTY_MAP', tier: 'REPORT', title: 'B6 · Coherence vs Hallucination (' + candidateLabel + ')', w: rectW, h: rectH, still: midB6, videoFrames: b6VideoFrames, metrics: { unverified_edge_fraction: unverifiedFraction, candidate: candidateLabel, candidate_requested: b6Pick, candidate_fallback: b6FellBack, per_frame: b6Series, similarity_method: 'luminance SSIM on non-overlapping 8x8 blocks, PSNR on luminance (capped at 100 dB), edge_recall = share of reference edge pixels (normalised Sobel > 0.25) that are also candidate edges; the candidate is resized to the reference size (bilinear) when they differ' } });
             postLog('B6 complete: Mean unverified edge fraction = ' + (unverifiedFraction * 100).toFixed(1) + '%.', 'INFO');
+          }))) {
+            perFrameRatios.length = 0;
+            unverifiedFraction = null;
           }
 
           let compositeRightId = null;
-          // b4_sr / b5_windowseat keep their frames inside the outputs list (block-scoped locals above).
+          // Chosen from the outputs that actually exist, so a branch that failed or wrote nothing is never named.
           const hasVideoOutput = (id) => outputs.some((o) => o.id === id && o.videoFrames && o.videoFrames.length > 1);
           if (branches.includes('OUT_COMPOSITE_VID') && T_n >= 2) {
-            if (emitB1) compositeRightId = 'b1_rpca';
-            else if (retinexVideoFrames) compositeRightId = 'b3_retinex';
-            else if (hasVideoOutput('b4_sr')) compositeRightId = 'b4_sr';
-            else if (b7VideoFrames) compositeRightId = 'b7_spectral';
-            else if (b8VideoFrames) compositeRightId = 'b8_ghost_deconv';
-            else if (b9VideoFrames) compositeRightId = 'b9_lens_glint';
-            else if (b10VideoFrames) compositeRightId = 'b10_temporal_amp';
-            else if (b2FlowFrames) compositeRightId = 'b2_flow';
-            else if (hasVideoOutput('b5_windowseat')) compositeRightId = 'b5_windowseat'; // exploratory: the page stamps its banner
+            // b5_windowseat is last: exploratory, and the page stamps its banner.
+            compositeRightId = ['b1_rpca', 'b3_retinex', 'b4_sr', 'b7_spectral', 'b8_ghost_deconv', 'b9_lens_glint', 'b10_temporal_amp', 'b2_flow', 'b5_windowseat']
+              .find(hasVideoOutput) || null;
           }
 
           const BRANCH_METHODS_BROWSER = {
@@ -5975,7 +6146,7 @@
             }
             self.postMessage({
               type: 'done', streamed: true, outputs: heads,
-              T_n, effectiveStep, unverifiedFraction, perFrameRatios, compositeRightId, branchSkips, warnings,
+              T_n, effectiveStep, unverifiedFraction, perFrameRatios, compositeRightId, branchSkips, branchErrors, warnings,
             });
           } else {
             const seen = new Set();
@@ -6001,6 +6172,7 @@
               perFrameRatios,
               compositeRightId,
               branchSkips,
+              branchErrors,
               warnings,
             }, transfers);
           }
@@ -6561,7 +6733,9 @@
     // (a 2 s clip at 10 fps has 20 frames, not 21).
     function gridFrameCount(spanSec, fps, endsAtClipEnd) {
       const n = spanSec * fps;
-      return Math.max(1, endsAtClipEnd ? Math.ceil(n - 1e-6) : Math.floor(n + 1e-6) + 1);
+      // A <video> duration is rounded to the millisecond (40 frames at 15 fps read as 2.667 s, 40.005 frames):
+      // at the clip end, a "frame" that would start within 1 ms of it does not exist.
+      return Math.max(1, endsAtClipEnd ? Math.ceil(n - Math.max(1e-6, fps * 0.001)) : Math.floor(n + 1e-6) + 1);
     }
 
     // Frames the user's budget excluded are not lost: they were never planned. Reported apart.
@@ -6606,6 +6780,8 @@
         gridFpsOrigin = '',
         seekTimeoutMs = 5000,
         maxConsecutiveSeekFailures = 5,
+        repeatsExpected = false,
+        keepFrame = null,   // (canvas holding the frame, its ImageData) -> what to store instead of the ImageData
         onProgress = null,
         isCancelled = () => false,
       } = opts;
@@ -6710,10 +6886,12 @@
                 dupBytes = true;
                 for (let q = 0; q < img.data.length; q++) { if (img.data[q] !== prevData[q]) { dupBytes = false; break; } }
               }
-              if (dupMedia || dupBytes) duplicates++;
+              // Identical pixels in source footage can mean a stuck decoder. In a result video they are often the
+              // content itself (B1's low-rank frames of a static scene repeat exactly), so the caller says which it is.
+              if (dupMedia || (dupBytes && !repeatsExpected)) duplicates++;
               prevData = img.data || null;
               prevMedia = r.mediaTime;
-              frames.push(img);
+              frames.push(keepFrame ? await keepFrame(c, img) : img);
               frameTimes.push(Number((r.mediaTime !== null ? r.mediaTime : video.currentTime).toFixed(3)));
               captured.push(idx);
               consecutive = 0;
@@ -6894,6 +7072,36 @@
       if (!Number.isFinite(budgetBytes)) return Infinity;
       const fits = (n) => estimateBrowserBytes(n, w, h, branchCount).pipelineBytes <= budgetBytes;
       const search = (lo, hi) => {  // largest n in [lo, hi] that fits, or 0; fits() is increasing in n on each side
+        if (!fits(lo)) return 0;
+        while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (fits(mid)) lo = mid; else hi = mid - 1; }
+        return lo;
+      };
+      return search(STREAM_MIN_FRAMES, cap) || search(1, STREAM_MIN_FRAMES - 1);
+    }
+
+    // How many full-size videos the page ends up holding after a browser run. B1 keeps its low-rank, residual and
+    // display clips, B4's frames are 2x in each direction, and every run keeps the rectified source clip.
+    function countVideoOutputs(branches, params = {}) {
+      const weight = {
+        B1_HOMOGRAPHY_RPCA: 3, B2_OPTICAL_FLOW: params.b2_planes ? 2 : 1, B3_RETINEXFORMER: 1, B4_MULTIFRAME_SR: 4,
+        B5_WINDOWSEAT: 1, B6_UNCERTAINTY_MAP: 1, B7_SPECTRAL_CHROMA: 1, B8_GHOST_DECONV: 1, B9_LENS_GLINT: 1,
+        B10_TEMPORAL_AMP: 1, B11_DARK_ENVELOPE: 0, B12_IR_CHANNEL_ISO: params.b12_view === 'flicker' ? 0 : 1,
+      };
+      return branches.reduce((sum, b) => sum + (weight[b] || 0), 1);
+    }
+
+    // Memory a browser run adds on top of the imported frames: the worker's copy of the sampled source crops, the
+    // float32 stacks (or, when streamed, only the fixed solver cost) and the output videos.
+    function estimateRunBytes(nPick, cropPx, rectPx, videoOutputs) {
+      const stacks = nPick >= STREAM_MIN_FRAMES ? rectPx * STREAM_FIXED_BYTES_PER_PIXEL : nPick * rectPx * 3 * 4 * 4;
+      return nPick * cropPx * 4 + stacks + nPick * rectPx * 4 * videoOutputs;
+    }
+
+    // Largest sampled-frame count whose run estimate fits; each side of the streaming boundary is searched on its own.
+    function maxRunFramesWithin(freeBytes, cropPx, rectPx, videoOutputs, cap = 200000) {
+      if (!Number.isFinite(freeBytes)) return Infinity;
+      const fits = (n) => estimateRunBytes(n, cropPx, rectPx, videoOutputs) <= freeBytes;
+      const search = (lo, hi) => {
         if (!fits(lo)) return 0;
         while (lo < hi) { const mid = Math.ceil((lo + hi) / 2); if (fits(mid)) lo = mid; else hi = mid - 1; }
         return lo;
@@ -7536,16 +7744,30 @@
 
     async function applyPythonAnalyzeResponse(data, labelName, gen = state.uploadGeneration) {
       // Decode the previews before touching state, so a superseded response writes nothing.
+      // One canvas and one image for all of them: a fresh pair per frame piles up until the collector runs, which on
+      // a few hundred frames costs hundreds of MB of tab memory on top of the frames themselves.
       const previewFrames = [];
+      const decodeImg = new Image();
+      const decodeCanvas = document.createElement('canvas');
+      const decodeCtx = decodeCanvas.getContext('2d', { willReadFrequently: true });
       for (const dataUrl of data.analysis.preview_frames || []) {
-        const img = new Image();
-        await new Promise((res, rej) => { img.onload = res; img.onerror = rej; img.src = dataUrl; });
-        const c = document.createElement('canvas');
-        c.width = img.naturalWidth; c.height = img.naturalHeight;
-        const ctx = c.getContext('2d');
-        ctx.drawImage(img, 0, 0);
-        previewFrames.push(ctx.getImageData(0, 0, c.width, c.height));
+        // A bitmap is freed when closed; an <img> keeps its decoded pixels in the browser's image cache.
+        let source;
+        if (typeof createImageBitmap === 'function') {
+          source = await createImageBitmap(await (await fetch(dataUrl)).blob());
+        } else {
+          await new Promise((res, rej) => { decodeImg.onload = res; decodeImg.onerror = rej; decodeImg.src = dataUrl; });
+          source = decodeImg;
+        }
+        const w = source.naturalWidth || source.width, h = source.naturalHeight || source.height;
+        if (decodeCanvas.width !== w || decodeCanvas.height !== h) { decodeCanvas.width = w; decodeCanvas.height = h; }
+        decodeCtx.drawImage(source, 0, 0);
+        if (source.close) source.close();
+        previewFrames.push(decodeCtx.getImageData(0, 0, w, h));
       }
+      decodeImg.src = '';
+      decodeCanvas.width = decodeCanvas.height = 0;
+      data.analysis.preview_frames = null;  // the base64 strings are not needed again
       if (gen !== state.uploadGeneration) return;
 
       state.pythonRunId = data.run_id;
@@ -7762,7 +7984,7 @@
               ...sourceFpsHint(),
             }),
           });
-          if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+          if (!resp.ok) throw new Error(await httpErrorText(resp));
           const data = await resp.json();
           if (gen !== state.uploadGeneration) return;
           applyAnalysisMetadataToUi(data.analysis);
@@ -8192,7 +8414,7 @@
                 ...sourceFpsHint(),
               }),
             });
-            if (!resp.ok) throw new Error(`HTTP ${resp.status}: ${await resp.text()}`);
+            if (!resp.ok) throw new Error(await httpErrorText(resp));
             const data = await resp.json();
             const rawDlUrl = `${apiUrl}${data.url}`;
             const asset = await fetchProtectedAssetBlobUrl(rawDlUrl);
@@ -8371,6 +8593,11 @@
           if (skipped.length) addLog('Preview: skipped ' + skipped.join(', ') + '.', 'WARN');
           if (!branches.length) { showToast('Preview skips B4 and B5; nothing else is selected.', 'warn'); return; }
         }
+        if (source.file) setProgress('Verifying source file (SHA-256)...', 2);
+        const shaAtStart = await rehashSource(source, 'run start');
+        assertSameSource(source.generation);
+        if (state.browserCancelRequested) throw new Error('Cancelled by user.');
+
         const q = orderQuadClockwise(state.roiQuad);
         const [rectW, rectH] = computeRectifiedDimensions(q);
         const startIdx = Math.max(0, Math.min(state.frames.length - 1, state.trimStartIdx));
@@ -8387,16 +8614,17 @@
           const n = trimmedFrames.length;
           // The previous results stay in memory until this run succeeds.
           // A virtual composite owns no frames of its own (they are composed on read), so it counts only its still.
-          const held = state.artifacts.reduce((sum, a) => sum + [a.imageData, ...(a.videoFrames && !a.videoFrames.isVirtualComposite ? a.videoFrames : [])]
+          const held = state.artifacts.reduce((sum, a) => sum + [a.imageData, ...(a.videoFrames && !a.videoFrames.isVirtualComposite && !a.videoFrames.isReel ? a.videoFrames : [])]
             .reduce((n, f) => n + (f ? f.data.length : 0), 0), 0);
           const loaded = state.frames.length * f0.width * f0.height * 4 + held;
           const nPick = pickWorkerFrameIndices(n, params).indices.length;
           const cropPx = maskOutside ? (() => { const b = roiCropBox(q, f0.width, f0.height); return b.w * b.h; })() : f0.width * f0.height;
-          const runBytes = nPick * cropPx * 4 + nPick * rectW * rectH * (3 * 4 * 4 + 4 * branches.length);
-          const perFrame = runBytes / n;
+          const videoOutputs = countVideoOutputs(branches, params);
+          const runBytes = estimateRunBytes(nPick, cropPx, rectW * rectH, videoOutputs);
           const free = budget.bytes - loaded;
           if (runBytes > free) {
-            const fit = Math.max(0, Math.floor(free / perFrame));
+            // Sampled frames that would fit, turned back into trimmed frames at the current sampling ratio.
+            const fit = Math.max(0, Math.floor(maxRunFramesWithin(free, cropPx, rectW * rectH, videoOutputs) * n / Math.max(1, nPick)));
             const msg = `Refused: processing ${n} frames with ${branches.length} branch(es) needs ~${fmtBytes(runBytes)} more RAM, ` +
               `but only ~${fmtBytes(Math.max(0, free))} remains of the ~${fmtBytes(budget.bytes)} budget (${budget.detail}; ${fmtBytes(loaded)} already holds the imported frames and previous results). ` +
               `Try: trim to ≤ ${fit} frames, select fewer branches, re-import at a smaller Decode Width (e.g. 360px Low-RAM), or use the Linux Python API.`;
@@ -8498,15 +8726,27 @@
           artifactById.set(out.id, art);
         }
 
-        if (branches.includes('OUT_CONTACT_SHEET')) {
+        // Report outputs are guarded like the worker's branches: a failure is listed, not fatal.
+        const branchErrors = (workerRes.branchErrors || []).slice();
+        const guardReport = async (branch, fn) => {
+          try {
+            await fn();
+          } catch (err) {
+            const error = err && err.message ? err.message : String(err);
+            branchErrors.push({ branch, error });
+            addLog(`${branch} failed: ${error}`, 'ERROR');
+          }
+        };
+
+        if (branches.includes('OUT_CONTACT_SHEET')) await guardReport('OUT_CONTACT_SHEET', async () => {
           setProgress('Rendering Annotated Forensic Contact Sheet...', 96);
           const sheetImg = buildContactSheetImageData(runArtifacts);
           if (sheetImg) {
             await keep('out_contact_sheet', 'OUT_CONTACT_SHEET', 'REPORT', 'Report · Annotated Forensic Contact Sheet (PNG)', sheetImg);
           }
-        }
+        });
 
-        if (branches.includes('OUT_COMPOSITE_VID') && workerRes.compositeRightId) {
+        if (branches.includes('OUT_COMPOSITE_VID') && workerRes.compositeRightId) await guardReport('OUT_COMPOSITE_VID', async () => {
           const leftArt = artifactById.get('raw_baseline');
           const rightArt = artifactById.get(workerRes.compositeRightId);
           if (leftArt?.videoFrames?.length > 1 && rightArt?.videoFrames?.length > 1) {
@@ -8514,7 +8754,12 @@
             const compFrames = buildSideBySideVideoFrames(leftArt.videoFrames, rightArt.videoFrames);
             await keep('out_composite_vid', 'OUT_COMPOSITE_VID', 'REPORT', 'Report · Synchronized Side-by-Side Video', compFrames[Math.floor(compFrames.length / 2)], {}, compFrames);
           }
-        }
+        });
+
+        if (source.file) setProgress('Verifying source file again before sealing...', 99);
+        const shaAtEnd = await rehashSource(source, 'run end');
+        assertSameSource(source.generation);
+        if (state.browserCancelRequested) throw new Error('Cancelled by user.');
 
         const manifest = {
           run_id: `browser_${Date.now()}`,
@@ -8538,9 +8783,7 @@
           source_capture: source.capture,
           source_file: source.fileName,
           source_sha256: source.sha256,
-          // The browser hashes the file once when it is loaded and cannot re-read it during a run, so unlike the
-          // Python engine it records no start/end comparison; it says so instead of leaving the key out.
-          source_integrity: { status: 'not_rechecked', sha256_at_load: source.sha256, note: 'Hashed once at load in the browser; not re-hashed at run start or end (the Python engine does both).' },
+          source_integrity: sourceIntegrityRecord(source, shaAtStart, shaAtEnd),
           source_fps: source.fps,
           source_fps_origin: source.fpsOrigin,
           source_decode: source.decode,
@@ -8562,9 +8805,7 @@
           roi_quad: q,
           mask_outside_roi: maskOutside,
           selected_branches: branches,
-          // The browser worker has no per-branch isolation: a failing branch stops the whole run (no manifest), so a
-          // manifest that exists has no branch errors. The key is present so both engines share one schema.
-          branch_errors: [],
+          branch_errors: branchErrors,
           branch_skips: workerRes.branchSkips || [],
           warnings: workerRes.warnings || [],
           export_audit_log: state.exportLog.filter((e) => e.source_sha256 === source.sha256),
@@ -8587,7 +8828,11 @@
 
         setProgress('Pipeline Complete!', 100);
         publishRunResults(runArtifacts, manifest, outputFps);
-        showToast(`Generated ${state.artifacts.length} forensic artifacts & playable videos!`, 'success');
+        if (branchErrors.length) {
+          showToast(`Run finished; ${branchErrors.map((e) => e.branch).join(', ')} failed and is listed in the manifest.`, 'warn');
+        } else {
+          showToast(`Generated ${state.artifacts.length} forensic artifacts & playable videos!`, 'success');
+        }
       } catch (err) {
         if (source.generation !== state.uploadGeneration) {
           addLog(`Run discarded: the source changed while it was running (${source.fileName}).`, 'WARN');
@@ -8631,7 +8876,9 @@
           const imgAsset = await fetchProtectedAssetBlobUrl(rawImgUrl);
           displayImgUrl = imgAsset.url;
           isImgObj = imgAsset.isObjectUrl;
-        } catch (_) {}
+        } catch (err) {
+          addLog(`${a.branch}: could not fetch the result image ${a.id}: ${err.message}. Its card may stay blank; the file is still on the server.`, 'WARN');
+        }
 
         // Result videos are NOT decoded here: 11 decoded RGBA videos can need several GB of tab RAM.
         // Frames are decoded on demand for the two comparator panes (ensureArtifactFrames).
@@ -8715,19 +8962,26 @@
           mask_outside_roi: maskOutside,
         }),
       });
-      if (!resp.ok) throw new Error(`Backend HTTP ${resp.status}: ${await resp.text()}`);
+      if (!resp.ok) throw new Error(`Backend ${await httpErrorText(resp)}`);
       const { job_id } = await resp.json();
-      assertSameSource(generation);
+      try {
+        assertSameSource(generation);
+      } catch (err) {
+        try { await cancelRemoteJob(job_id); } catch (_) { /* the job list shows it if this fails */ }
+        throw err;
+      }
       state.activeJobId = job_id;
       $('btn-cancel-job').classList.remove('hidden');
+      rememberActiveJob(runId, job_id);
       addLog(`Remote job started: job_id=${job_id} (${formatSec(startSec)}–${formatSec(endSec)}, b1_frames=${params.b1_frames || 'ALL'}, step=${params.frame_step}, mask=${maskOutside})`);
 
       const runArtifacts = [];
+      let jobTerminal = false;  // the server has said completed, error or cancelled
       try {
         let done = false;
         let consecutiveErrors = 0;
-        const maxRetries = 5;
-        const backoffSchedule = [800, 1500, 3000, 5000, 6000];
+        let firstErrorAt = null;  // start of the current connection outage; the poll gives up only after OFFLINE_LIMIT_MS
+        const backoffSchedule = [800, 1500, 3000, 5000, 10000];
 
         while (!done) {
           const waitMs = consecutiveErrors > 0 ? backoffSchedule[Math.min(consecutiveErrors - 1, backoffSchedule.length - 1)] : 800;
@@ -8738,24 +8992,37 @@
             const poll = await fetch(`${apiUrl}/api/jobs/${job_id}`, { headers: getApiHeaders() });
             if (!poll.ok) {
               if (poll.status === 404) {
-                throw Object.assign(new Error(`Job ${job_id} not found on backend. Jobs are kept in memory only, so the server was probably restarted; any files already written remain under runs/${runId}/02_jobs/${job_id}/. Re-run the branches.`), { fatal: true });
+                throw Object.assign(new Error(`Job ${job_id} not found on backend. Jobs are kept in memory only, so the server was probably restarted; any files already written remain under runs/${runId}/02_jobs/${job_id}/. Re-run the branches.`), { fatal: true, status404: true });
               }
-              if (poll.status >= 500 && consecutiveErrors < maxRetries) {
+              if (poll.status >= 500) {
                 throw new Error(`HTTP ${poll.status}`);
               }
               throw Object.assign(new Error(`Job poll HTTP ${poll.status}`), { fatal: true });
             }
             job = await poll.json();
             consecutiveErrors = 0;
+            firstErrorAt = null;
           } catch (pollErr) {
-            if (pollErr.fatal || consecutiveErrors >= maxRetries) {
+            if (pollErr.fatal) {
+              if (pollErr.status404) jobTerminal = true;  // the server no longer knows the job
               throw pollErr;
             }
+            if (firstErrorAt === null) firstErrorAt = Date.now();
+            const outageMs = Date.now() - firstErrorAt;
+            if (outageMs > OFFLINE_LIMIT_MS) {
+              throw Object.assign(new Error(`Lost contact with the server for ${Math.round(outageMs / 60000)} min (${pollErr.message}). The job may still be running there.`), { stillRunning: true });
+            }
             consecutiveErrors++;
-            addLog(`Transient poll error (${pollErr.message}); retry ${consecutiveErrors}/${maxRetries}...`, 'WARN');
+            if (consecutiveErrors === 1 || consecutiveErrors % 6 === 0) {
+              addLog(`Connection to the server lost (${pollErr.message}). The job keeps running there; retrying for up to ${OFFLINE_LIMIT_MS / 60000} min.`, 'WARN');
+            }
             continue;
           }
           assertSameSource(generation);
+          if (job.status === 'completed' || job.status === 'error' || job.status === 'cancelled') {
+            jobTerminal = true;
+            forgetActiveJob();
+          }
 
           const latestLog = job.status === 'queued'
             ? 'Queued (waiting for worker slot)...'
@@ -8773,6 +9040,9 @@
 
             await buildPythonRunArtifacts(job.manifest, { apiUrl, decodeLimit, importAll: params.b1_frames === 0, outputFps, generation }, runArtifacts);
             publishRunResults(runArtifacts, job.manifest, outputFps);
+            if (job.manifest_sha256) {
+              addLog(`Manifest SHA-256 ${job.manifest_sha256}. Write it in your case notes, outside the evidence folder: it anchors every artifact hash in the bundle.`, 'SUCCESS');
+            }
             for (const wmsg of (job.manifest.warnings || [])) addLog(`Warning: ${wmsg}`, 'WARN');
             for (const sk of (job.manifest.branch_skips || [])) addLog(`${sk.branch} wrote no output: ${sk.reason_text || sk.reason} (auto_detected: false)`, 'WARN');
             const branchErrors = job.manifest.branch_errors || [];
@@ -8786,8 +9056,14 @@
         }
       } finally {
         if (state.artifacts !== runArtifacts) revokeArtifactUrls(runArtifacts);
-        state.activeJobId = null;
-        $('btn-cancel-job').classList.add('hidden');
+        if (jobTerminal) {
+          state.activeJobId = null;
+          $('btn-cancel-job').classList.add('hidden');
+        } else if (state.activeJobId) {
+          // Not seen to finish: it may still hold the server's worker slot. Cancel stays available, and a reload
+          // offers to follow it again (resumeServerJobs).
+          addLog(`Job ${state.activeJobId} was not seen to finish and may still be running on the server. Cancel stays available; reload the page to follow it again.`, 'WARN');
+        }
       }
     }
 
@@ -9164,15 +9440,213 @@
       }
     }
 
+    // A result video's frames, fetched one at a time with only a few held: a few hundred raw RGBA frames per
+    // comparator pane ran to most of a gigabyte of tab memory. peek() never blocks and returns null for a frame that
+    // is not loaded, so a caller can never be handed a neighbouring frame by mistake; load() gets it.
+    const REEL_CACHE_FRAMES = 8;
+
+    function makeFrameReel(length, width, height, loadFrame) {
+      const cache = new Map();
+      const loading = new Map();
+      const wrap = (i) => ((i % length) + length) % length;
+      const reel = {
+        isReel: true,
+        length,
+        width,
+        height,
+        peek(i) {
+          const k = wrap(i);
+          const frame = cache.get(k);
+          if (!frame) return null;
+          cache.delete(k);
+          cache.set(k, frame);  // most recently used last
+          return frame;
+        },
+        load(i) {
+          const k = wrap(i);
+          const hit = reel.peek(k);
+          if (hit) return Promise.resolve(hit);
+          let pending = loading.get(k);
+          if (!pending) {
+            pending = loadFrame(k).then((frame) => {
+              loading.delete(k);
+              cache.set(k, frame);
+              while (cache.size > REEL_CACHE_FRAMES) cache.delete(cache.keys().next().value);
+              return frame;
+            }, (err) => { loading.delete(k); throw err; });
+            loading.set(k, pending);
+          }
+          return pending;
+        },
+      };
+      return reel;
+    }
+
+    async function decodeFrameBlob(blob) {
+      const bitmap = await createImageBitmap(blob, { colorSpaceConversion: 'none' });
+      const c = document.createElement('canvas');
+      c.width = bitmap.width; c.height = bitmap.height;
+      const ctx = c.getContext('2d', { willReadFrequently: true });
+      ctx.drawImage(bitmap, 0, 0);
+      bitmap.close();
+      return ctx.getImageData(0, 0, c.width, c.height);
+    }
+
+    // The backend decodes single frames of its own result videos (GET /api/runs/<id>/video_frame), so nothing has to be
+    // decoded up front. null when the address is not a run artifact or the server has no such route (an older one).
+    async function serverFrameReel(lz) {
+      const match = /^(.*\/api\/runs\/[^/]+)\/([^?]+)$/.exec(lz.url);
+      if (!match) return null;
+      const [, base, rel] = match;
+      const path = `path=${encodeURIComponent(decodeURIComponent(rel))}`;
+      let info;
+      try {
+        const resp = await fetch(`${base}/video_info?${path}`, { headers: getApiHeaders() });
+        if (!resp.ok) return null;
+        info = await resp.json();
+      } catch (_) {
+        return null;
+      }
+      const scale = Math.min(1, lz.maxW / Math.max(1, info.width));
+      return makeFrameReel(info.count, Math.round(info.width * scale), Math.round(info.height * scale), async (i) => {
+        const resp = await fetch(`${base}/video_frame?${path}&index=${i}&w=${lz.maxW}`, { headers: getApiHeaders() });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching frame ${i + 1}`);
+        return decodeFrameBlob(await resp.blob());
+      });
+    }
+
+    // ---- Playing: the browser's own video player ----
+    // Frame-by-frame requests cost the server a decode and an image encode per frame, which cannot keep up with the
+    // source rate. While playing, the browser plays the result MP4 itself (hardware decoding on a phone) and drives
+    // the frame counter; pausing or stepping returns to the exact, numbered frames above.
+    const videoPlayback = { active: false, starting: false, arts: [], players: new Map(), failed: new WeakSet(), lastPaint: -1 };
+
+    function playbackArtifacts() {
+      const arts = compareActiveArtifacts();
+      const ok = arts.length > 0 && arts.every((a) => a.lazyVideo && a.videoUrl && a.videoFrames && a.videoFrames.isReel && !videoPlayback.failed.has(a));
+      return ok ? arts : null;
+    }
+
+    function playerFor(art) {
+      let p = videoPlayback.players.get(art);
+      if (p) return p;
+      const video = document.createElement('video');
+      video.muted = true; video.playsInline = true; video.preload = 'auto'; video.crossOrigin = 'anonymous';
+      p = { video, art, media: -1 };
+      p.ready = new Promise((resolve, reject) => {
+        video.onloadeddata = resolve;
+        video.onerror = () => reject(new Error(`${art.title} cannot be played by this browser`));
+      });
+      if (typeof video.requestVideoFrameCallback === 'function') {
+        const onFrame = (_now, meta) => { p.media = meta.mediaTime; video.requestVideoFrameCallback(onFrame); };
+        video.requestVideoFrameCallback(onFrame);  // the presentation time of the frame actually on screen
+      }
+      video.src = art.videoUrl;
+      videoPlayback.players.set(art, p);
+      return p;
+    }
+
+    function playbackFps(art) {
+      return Math.max(1, art.lazyVideo.outputFps || state.processedFps || state.fps || 15);
+    }
+
+    async function startVideoPlayback(arts) {
+      videoPlayback.starting = true;
+      try {
+        const players = arts.map(playerFor);
+        await Promise.all(players.map((p) => p.ready));
+        if (!state.resIsPlaying) return;  // paused while the players loaded
+        const t = (state.resFrameIdx + 0.25) / playbackFps(arts[0]);
+        for (const p of players) { p.media = -1; p.video.currentTime = t; p.video.playbackRate = state.resSpeed; }
+        await Promise.all(players.map((p) => p.video.play()));
+        videoPlayback.arts = arts;
+        videoPlayback.lastPaint = -1;
+        videoPlayback.active = true;
+      } catch (err) {
+        for (const a of arts) videoPlayback.failed.add(a);  // these keep playing frame by frame
+        addLog(`Smooth playback unavailable (${err.message}); playing frame by frame instead.`, 'WARN');
+      } finally {
+        videoPlayback.starting = false;
+      }
+    }
+
+    function stopVideoPlayback() {
+      if (!videoPlayback.active) return;
+      for (const a of videoPlayback.arts) { const p = videoPlayback.players.get(a); if (p) p.video.pause(); }
+      videoPlayback.active = false;
+      videoPlayback.arts = [];
+      renderCompareWipe();  // the paused picture is the exact numbered frame
+    }
+
+    function driveVideoPlayback() {
+      const [master, ...followers] = videoPlayback.arts.map((a) => videoPlayback.players.get(a));
+      const fps = playbackFps(master.art);
+      const len = master.art.videoFrames.length;
+      const media = master.media >= 0 ? master.media : master.video.currentTime - 0.25 / fps;
+      if (master.video.ended || media * fps >= len - 0.5) {  // loop
+        for (const p of [master, ...followers]) { p.media = -1; p.video.currentTime = 0; p.video.play().catch(() => {}); }
+        return;
+      }
+      for (const p of followers) {
+        if (Math.abs(p.video.currentTime - master.video.currentTime) > 1.5 / fps) p.video.currentTime = master.video.currentTime;
+      }
+      for (const p of [master, ...followers]) if (Math.abs(p.video.playbackRate - state.resSpeed) > 1e-6) p.video.playbackRate = state.resSpeed;
+      const idx = Math.min(len - 1, Math.max(0, Math.round(media * fps)));
+      if (idx !== videoPlayback.lastPaint) {
+        videoPlayback.lastPaint = idx;
+        state.resFrameIdx = idx;
+        renderCompareWipe();
+      }
+    }
+
+    // Called every animation frame while the results tab is shown: starts, stops or drives video playback.
+    // Returns true while the video player owns the playhead.
+    function reconcileVideoPlayback() {
+      const arts = state.resIsPlaying ? playbackArtifacts() : null;
+      if (arts && !videoPlayback.starting) {
+        const same = videoPlayback.active && arts.length === videoPlayback.arts.length && arts.every((a, i) => a === videoPlayback.arts[i]);
+        if (videoPlayback.active && !same) stopVideoPlayback();
+        if (!videoPlayback.active) startVideoPlayback(arts);
+      } else if (!arts && videoPlayback.active) {
+        stopVideoPlayback();
+      }
+      if (videoPlayback.active) driveVideoPlayback();
+      return videoPlayback.active || videoPlayback.starting;
+    }
+
+    // One repaint waits for all the panes' frames, so the picture and the frame counter never disagree.
+    let _reelWait = null;
+    function awaitReelFrames(arts, frameIdx) {
+      if (_reelWait) return;  // its repaint reads the current index again
+      _reelWait = Promise.all(arts.map((a) => a.videoFrames.load(frameIdx))).then(() => {
+        _reelWait = null;
+        renderCompareWipe();
+      }, (err) => {
+        _reelWait = null;
+        state.resIsPlaying = false;
+        $('btn-res-play').textContent = 'Play';
+        addLog(`Could not decode frame ${frameIdx + 1} for comparison: ${err.message}`, 'ERROR');
+        showToast(`Could not decode a comparison frame: ${err.message}`, 'error');
+      });
+    }
+
     async function ensureArtifactFrames(art) {
       if (!art || art.videoFrames || !art.lazyVideo) { if (art && art.videoFrames) touchDecodedArtifact(art); return; }
       const lz = art.lazyVideo;
       if (lz.loading) return lz.loading;
       lz.loading = (async () => {
+        const served = await serverFrameReel(lz);
+        if (served) {
+          art.videoFrames = served;
+          touchDecodedArtifact(art);
+          return;
+        }
+        // Otherwise the tab decodes the whole video itself and keeps the frames compressed.
         // The tab decodes these into RGBA ImageData: check against the BROWSER budget, not the server's.
         const budget = getBrowserRamBudget();
         const frames = Math.max(1, lz.decodeLimit || 1);
-        const need = frames * lz.maxW * Math.round(lz.maxW * 9 / 16) * 4;
+        // Stored compressed: allow 1.5 bytes per pixel, about what a noisy frame takes as PNG.
+        const need = frames * lz.maxW * Math.round(lz.maxW * 9 / 16) * 1.5;
         if (need > budget.bytes) {
           throw new Error(`decoding ${art.title} needs up to ~${fmtBytes(need)}, over the tab budget of ~${fmtBytes(budget.bytes)} (${budget.detail}); download the MP4 instead`);
         }
@@ -9182,15 +9656,22 @@
           if (!resp.ok) throw new Error(`HTTP ${resp.status} fetching ${art.title}`);
           blob = await resp.blob();
         }
+        let width = 0, height = 0;
         const decoded = await decodeHtml5VideoFramesRange(blob, {
+          keepFrame: (canvas) => new Promise((resolve, reject) => {
+            width = canvas.width; height = canvas.height;
+            canvas.toBlob((png) => (png ? resolve(png) : reject(new Error('PNG encoding failed'))), 'image/png');
+          }),
           maxFrames: lz.decodeLimit,
           importAll: lz.importAll,
           maxW: lz.maxW,
           targetFps: 0,
           gridFps: lz.outputFps,
           gridFpsOrigin: 'backend_manifest_output_fps',
+          repeatsExpected: true,
         });
-        if (decoded.frames.length) art.videoFrames = decoded.frames;
+        const stored = decoded.frames;
+        if (stored.length) art.videoFrames = makeFrameReel(stored.length, width, height, (i) => decodeFrameBlob(stored[i]));
         if (!decoded.summary.complete) addLog(`${art.branch} preview video: ${decoded.summary.reason}`, 'WARN');
         touchDecodedArtifact(art);
       })();
@@ -9246,8 +9727,18 @@
     }
 
     function drawArtifactFrameToOffscreen(art, frameIdx, offCanvas) {
+      if (videoPlayback.active && art.videoFrames && art.videoFrames.isReel) {
+        const p = videoPlayback.players.get(art);
+        if (p && p.video.readyState >= 2) {  // the frame the player is showing, at the size the exact frames use
+          const w = art.videoFrames.width, h = art.videoFrames.height;
+          if (offCanvas.width !== w || offCanvas.height !== h) { offCanvas.width = w; offCanvas.height = h; }
+          offCanvas.getContext('2d').drawImage(p.video, 0, 0, w, h);
+          return true;
+        }
+      }
       if (art.videoFrames && art.videoFrames.length > 0) {
-        const f = art.videoFrames[frameIdx % art.videoFrames.length];
+        const f = art.videoFrames.isReel ? art.videoFrames.peek(frameIdx) : art.videoFrames[frameIdx % art.videoFrames.length];
+        if (!f) return false;  // not decoded yet: never stand in another frame or the still
         if (offCanvas.width !== f.width || offCanvas.height !== f.height) {
           offCanvas.width = f.width;
           offCanvas.height = f.height;
@@ -10443,19 +10934,23 @@
         compareCtx.stroke();
       }
 
-      const drawPill = (txt, x, alignRight) => {
+      // Returns the pill's right edge. A title wider than the frame is compressed to fit it.
+      const drawPill = (txt, x, alignRight, row = 0, leftEdge = 0) => {
         compareCtx.font = 'bold 11px "JetBrains Mono", monospace';
-        const tw = compareCtx.measureText(txt).width + 14;
-        const px = alignRight ? Math.max(8, x - tw) : x;
-        const py = topBanner + 10;
+        const tw = Math.min(w - 16, compareCtx.measureText(txt).width + 14);
+        let px = alignRight ? Math.max(8, x - tw) : x;
+        // The right-hand title drops a line rather than cover the left-hand one on a narrow clip.
+        const line = alignRight && px < leftEdge + 6 ? 1 : row;
+        const py = topBanner + 10 + line * 26;
         compareCtx.fillStyle = 'rgba(7, 10, 16, 0.84)';
         compareCtx.fillRect(px, py, tw, 22);
         compareCtx.fillStyle = '#e2e8f0';
-        compareCtx.fillText(txt, px + 7, py + 15);
+        compareCtx.fillText(txt, px + 7, py + 15, tw - 14);
+        return px + tw;
       };
       if (decor) {
-        drawPill(leftA.title, 10, false);
-        drawPill(rightA.title, w - 10, true);
+        const leftEdge = drawPill(leftA.title, 10, false);
+        drawPill(rightA.title, w - 10, true, 0, leftEdge);
       } else if (wipeRatio >= 1) {
         drawPill('A · ' + leftA.title, 10, false);
       } else {
@@ -10583,6 +11078,9 @@
       const rightA = state.artifacts[state.compareRightIdx];
       if (!leftA || !rightA) return;
       const mode = state.compareViewMode;
+      const reels = videoPlayback.active ? [] : compareActiveArtifacts().filter((a) => a && a.videoFrames && a.videoFrames.isReel);
+      const waiting = reels.filter((a) => !a.videoFrames.peek(state.resFrameIdx));
+      if (waiting.length) { awaitReelFrames(waiting, state.resFrameIdx); return; }
       let painted;
       if (mode === 'quad') {
         painted = paintQuadFrame(compareCanvas, _offQuad, state.quadIdx.map((i) => (i === null ? null : state.artifacts[i] || null)), state.resFrameIdx);
@@ -10594,6 +11092,10 @@
         painted = paintCompareFrame(compareCanvas, _offL, _offR, leftA, rightA, state.resFrameIdx, state.wipeRatio);
       }
       if (!painted) return;
+      for (const a of reels) {  // decode just ahead, for playback and stepping
+        a.videoFrames.load(state.resFrameIdx + 1).catch(() => {});
+        a.videoFrames.load(state.resFrameIdx + 2).catch(() => {});
+      }
       drawRulerOverlay(compareCanvas.getContext('2d'), 'compare');
       drawAnnotationOverlay(compareCanvas.getContext('2d'), 'compare');
 
@@ -10656,12 +11158,19 @@
         const recCanvas = document.createElement('canvas');
         const recL = document.createElement('canvas');
         const recR = document.createElement('canvas');
+        const reels = [leftA, rightA].map((a) => a.videoFrames).filter((v) => v && v.isReel);
+        const loadFrame = (i) => Promise.all(reels.map((r) => r.load(i)));
+        await loadFrame(0);
         if (!paintCompareFrame(recCanvas, recL, recR, leftA, rightA, 0, wipe)) throw new Error('first frame is not decodable yet');
         showToast(`Recording ${maxF}-frame split-screen video...`, 'info');
         const { ext } = await recordFramesToVideoDownload({
           canvas: recCanvas,
           frameCount: maxF,
-          drawFrame: (f) => { paintCompareFrame(recCanvas, recL, recR, leftA, rightA, f, wipe); },
+          drawFrame: async (f) => {
+            await loadFrame(f);
+            if (!paintCompareFrame(recCanvas, recL, recR, leftA, rightA, f, wipe)) throw new Error(`frame ${f + 1} could not be drawn`);
+            loadFrame(f + 1).catch(() => {});  // ready before the recorder asks for it
+          },
           fpsOut: state.processedFps || state.fps || 15,
           filenameBase: `mirrorlab_${leftA.id}_vs_${rightA.id}_${Date.now()}`,
           session,
@@ -10941,15 +11450,90 @@
         showToast('Run a pipeline first to generate SHA-256 artifact checksums.', 'warn');
         return;
       }
-      const lines = state.manifest.artifacts.map(a => `${a.sha256}  ${a.id}.png`);
-      const blob = new Blob([lines.join('\n') + '\n'], { type: 'text/plain' });
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
-      a.download = `CHECKSUMS_${Date.now()}.sha256`;
-      a.click();
-      setTimeout(() => URL.revokeObjectURL(url), 1500);
-      showToast('Exported CHECKSUMS.sha256 for offline verification.', 'success');
+      try {
+        const zip = await buildBrowserEvidenceZip(state.manifest, state.artifacts);
+        const url = URL.createObjectURL(new Blob([zip], { type: 'application/zip' }));
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `mirrorlab_evidence_${state.manifest.run_id}.zip`;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 3000);
+        addLog(`Downloaded the evidence bundle mirrorlab_evidence_${state.manifest.run_id}.zip (manifest, checksums, ${state.manifest.artifacts.length} PNG files).`, 'SUCCESS');
+        showToast('Evidence bundle (.zip) downloaded.', 'success');
+      } catch (err) {
+        addLog(`Evidence bundle failed: ${err.message}`, 'ERROR');
+        showToast(`Evidence bundle failed: ${err.message}`, 'error');
+      }
+    }
+
+    // Uncompressed ZIP (PNG data is already compressed). entries: [{ name, bytes: Uint8Array }], under 4 GB in all.
+    function buildStoredZip(entries, when = new Date()) {
+      const table = new Uint32Array(256);
+      for (let n = 0; n < 256; n++) {
+        let c = n;
+        for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+        table[n] = c >>> 0;
+      }
+      const crc32 = (bytes) => {
+        let c = 0xffffffff;
+        for (let i = 0; i < bytes.length; i++) c = table[(c ^ bytes[i]) & 255] ^ (c >>> 8);
+        return (c ^ 0xffffffff) >>> 0;
+      };
+      const time = (when.getHours() << 11) | (when.getMinutes() << 5) | (when.getSeconds() >> 1);
+      const date = ((when.getFullYear() - 1980) << 9) | ((when.getMonth() + 1) << 5) | when.getDate();
+      const record = (size, fields) => {
+        const buf = new Uint8Array(size);
+        const view = new DataView(buf.buffer);
+        for (const [offset, width, value] of fields) {
+          if (width === 2) view.setUint16(offset, value, true); else view.setUint32(offset, value, true);
+        }
+        return buf;
+      };
+      const parts = [], central = [];
+      let offset = 0;
+      for (const { name, bytes } of entries) {
+        const nameBytes = new TextEncoder().encode(name);
+        const crc = crc32(bytes);
+        // 0x0800: the name is UTF-8
+        const local = record(30, [[0, 4, 0x04034b50], [4, 2, 20], [6, 2, 0x0800], [10, 2, time], [12, 2, date],
+          [14, 4, crc], [18, 4, bytes.length], [22, 4, bytes.length], [26, 2, nameBytes.length]]);
+        central.push(record(46, [[0, 4, 0x02014b50], [4, 2, 20], [6, 2, 20], [8, 2, 0x0800], [12, 2, time], [14, 2, date],
+          [16, 4, crc], [20, 4, bytes.length], [24, 4, bytes.length], [28, 2, nameBytes.length], [42, 4, offset]]), nameBytes);
+        parts.push(local, nameBytes, bytes);
+        offset += local.length + nameBytes.length + bytes.length;
+      }
+      const centralSize = central.reduce((n, b) => n + b.length, 0);
+      const end = record(22, [[0, 4, 0x06054b50], [8, 2, entries.length], [10, 2, entries.length], [12, 4, centralSize], [16, 4, offset]]);
+      const all = [...parts, ...central, end];
+      const out = new Uint8Array(all.reduce((n, b) => n + b.length, 0));
+      let at = 0;
+      for (const b of all) { out.set(b, at); at += b.length; }
+      return out;
+    }
+
+    // manifest.json, manifest.sha256, CHECKSUMS.sha256 and every artifact PNG, each re-hashed against the manifest
+    // before it goes in: a file that no longer matches stops the export.
+    async function buildBrowserEvidenceZip(manifest, artifacts) {
+      const text = (s) => new TextEncoder().encode(s);
+      const files = [];
+      for (const listed of manifest.artifacts) {
+        const art = artifacts.find((a) => a.id === listed.id);
+        if (!art) throw new Error(`${listed.id} is listed in the manifest but no longer loaded; run the pipeline again.`);
+        const bytes = new Uint8Array(await (await fetch(art.dataUrl)).arrayBuffer());
+        const actual = await computeSha256Hex(bytes);
+        if (actual !== listed.sha256) throw new Error(`${listed.id} does not match its recorded SHA-256; nothing was exported.`);
+        files.push({ name: `artifacts/${listed.id}.png`, bytes, sha256: actual });
+      }
+      const manifestBytes = text(JSON.stringify(manifest, null, 2));
+      const manifestSha = await computeSha256Hex(manifestBytes);
+      files.push({ name: 'manifest.json', bytes: manifestBytes, sha256: manifestSha });
+      const readme = text('MirrorLab browser-engine evidence bundle.\n'
+        + 'Check it with: sha256sum -c CHECKSUMS.sha256\n'
+        + 'Videos are not included: the browser keeps frames, not video files. Each video exported from the page is\n'
+        + 'a lossy viewing copy, listed with its SHA-256 under export_audit_log in manifest.json.\n');
+      files.push({ name: 'README.txt', bytes: readme, sha256: await computeSha256Hex(readme) });
+      const sums = text(files.map((f) => `${f.sha256}  ${f.name}\n`).join(''));
+      return buildStoredZip([...files, { name: 'CHECKSUMS.sha256', bytes: sums }, { name: 'manifest.sha256', bytes: text(`${manifestSha}  manifest.json\n`) }]);
     }
 
     // -------------------------------------------------------------------------
@@ -11145,6 +11729,7 @@
     // auto: called by the app itself (e.g. to read server RAM before an import) — no toast
     // and no automatic upload, so it never acts on the user's behalf beyond the health check.
     async function pingPythonApi({ auto = false } = {}) {
+      if (state.originProbe) await state.originProbe;  // a quick engine switch must not race the address choice
       const apiUrl = getApiUrl();
       const dot = $('api-status-dot');
       dot.className = 'w-2 h-2 rounded-full bg-amber-400 animate-pulse';
@@ -11157,6 +11742,10 @@
         $('meta-compute').textContent = `${data.hardware.gpu_name} (${data.hardware.free_vram_gb}GB free)`;
         updateWindowSeatGate();
         addLog(`Connected to MirrorLab Linux Backend v${data.version} (${data.hardware.gpu_name}).`, 'SUCCESS');
+        if (Number.isFinite(data.disk_free_gb)) {
+          addLog(`Linux backend disk: ${data.disk_free_gb.toFixed(1)} GB free for runs/ (${data.disk_reserve_gb} GB kept in reserve).`, data.disk_free_gb < 2 * (data.disk_reserve_gb || 2) ? 'WARN' : 'INFO');
+        }
+        resumeServerJobs();
         if (Number.isFinite(data.hardware.mem_available_gb)) {
           addLog(`Linux backend RAM: ${data.hardware.mem_available_gb.toFixed(2)} GB free of ${data.hardware.mem_total_gb.toFixed(2)} GB. Frames are streamed; large intermediates go to memmapped scratch files, so RAM use is bounded by frame size, not clip length.`, 'INFO');
         }
@@ -11179,6 +11768,23 @@
         if (!auto) showToast(`Linux API unreachable at ${apiUrl}`, 'error');
         return false;
       }
+    }
+
+    // A page served by a MirrorLab backend on another host or port should talk to that backend, not to the built-in
+    // default. An address the user has set is left alone, and so is the default when the page's server is not a backend.
+    async function adoptServingOrigin() {
+      const fallback = 'http://127.0.0.1:8000';
+      if (!/^https?:$/.test(location.protocol) || location.origin === fallback || getApiUrl() !== fallback) return false;
+      try {
+        const resp = await fetch(`${location.origin}/api/health`, { headers: getApiHeaders() });
+        if (!resp.ok || !(await resp.json()).version) return false;
+      } catch (_) {
+        return false;
+      }
+      if (getApiUrl() !== fallback) return false;  // typed while we were asking
+      $('api-url-input').value = location.origin;
+      state.apiUrl = location.origin;
+      return true;
     }
 
     // Python mode: fetch the server's current free RAM before the import memory check.
@@ -11253,6 +11859,7 @@
     // -------------------------------------------------------------------------
     document.addEventListener('DOMContentLoaded', () => {
       restoreUserSettings();
+      state.originProbe = adoptServingOrigin();
 
       document.querySelectorAll('.tab-btn').forEach(btn => {
         btn.addEventListener('click', () => switchTab(btn.dataset.tab));
@@ -11808,11 +12415,17 @@
         if (state.activeJobId) {
           try {
             const apiUrl = getApiUrl();
-            await fetch(`${apiUrl}/api/jobs/${state.activeJobId}/cancel`, {
+            const jid = state.activeJobId;
+            const cr = await fetch(`${apiUrl}/api/jobs/${jid}/cancel`, {
               method: 'POST',
               headers: getApiHeaders(),
             });
-            addLog(`Requested cancellation of job ${state.activeJobId}.`, 'WARN');
+            addLog(`Requested cancellation of job ${jid}.`, 'WARN');
+            if (cr.ok || cr.status === 404) {  // the server has it (or has forgotten it): nothing left to follow
+              forgetActiveJob();
+              state.activeJobId = null;
+              $('btn-cancel-job').classList.add('hidden');
+            }
           } catch (_) {}
         }
       });
@@ -11858,12 +12471,14 @@
           }
         }
 
-        if (state.resIsPlaying && state.artifacts.length > 0 && !$('tab-results').classList.contains('hidden')) {
+        const resTabShown = !$('tab-results').classList.contains('hidden');
+        const videoOwnsPlayhead = resTabShown && state.artifacts.length > 0 ? reconcileVideoPlayback() : (videoPlayback.active && (stopVideoPlayback(), false));
+        if (state.resIsPlaying && state.artifacts.length > 0 && resTabShown && !videoOwnsPlayhead) {
           const maxF = getMaxComparatorFrames();
           if (maxF > 1) {
             const baseFps = Math.max(1, Math.min(60, state.processedFps || state.fps || 15));
             const resInterval = 1000 / (baseFps * state.resSpeed);
-            if (now - lastResTick >= resInterval) {
+            if (now - lastResTick >= resInterval && !_reelWait) {  // slow decoding slows playback, never skips
               lastResTick = now;
               state.resFrameIdx = (state.resFrameIdx + 1) % maxF;
               renderCompareWipe();

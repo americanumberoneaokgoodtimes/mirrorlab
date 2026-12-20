@@ -95,7 +95,7 @@ test('compare loupe reports BANNER instead of sampling inside the banner strip',
 
 // T1.5
 test('result videos decode lazily and at most three stay decoded', async () => {
-  const ctx = page('ensureArtifactFrames', 'touchDecodedArtifact', 'MAX_DECODED_VIDEOS', '_decodedLru');
+  const ctx = page('ensureArtifactFrames', 'touchDecodedArtifact', 'MAX_DECODED_VIDEOS', '_decodedLru', 'makeFrameReel', 'decodeFrameBlob', 'REEL_CACHE_FRAMES', 'serverFrameReel');
   let decodes = 0;
   Object.assign(ctx, {
     getBrowserRamBudget: () => ({ bytes: 1e12, detail: 'test' }),
@@ -116,7 +116,7 @@ test('result videos decode lazily and at most three stay decoded', async () => {
 });
 
 test('a video over the tab RAM budget is refused with a reason, not decoded', async () => {
-  const ctx = page('ensureArtifactFrames', 'touchDecodedArtifact', 'MAX_DECODED_VIDEOS', '_decodedLru');
+  const ctx = page('ensureArtifactFrames', 'touchDecodedArtifact', 'MAX_DECODED_VIDEOS', '_decodedLru', 'makeFrameReel', 'decodeFrameBlob', 'REEL_CACHE_FRAMES', 'serverFrameReel');
   let decodes = 0;
   Object.assign(ctx, {
     getBrowserRamBudget: () => ({ bytes: 1000, detail: 'tiny' }),
@@ -190,7 +190,7 @@ test('backendTrimRange falls back to seconds when indices are missing or misalig
 
 // T1.11
 test('pinging the API never uploads a loaded file by itself', async () => {
-  const ctx = page('pingPythonApi');
+  const ctx = page('pingPythonApi', 'resumeServerJobs', 'watchRemoteJob', 'recalledActiveJob', 'forgetActiveJob', 'ACTIVE_JOB_KEY', 'OFFLINE_LIMIT_MS');
   ctx.fetch = async () => ({
     ok: true,
     json: async () => ({ version: 'x', hardware: { gpu_name: 'cpu', free_vram_gb: 0 } }),

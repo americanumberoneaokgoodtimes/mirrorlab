@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { loadPage } from './harness.mjs';
 
 // T4.7: export is lazy, single-session, cancellable, warns in a background tab and records a private canvas.
-const NAMES = ['EXPORT_BUTTON_IDS', 'exportSessionState', 'startExportSession', 'recordFramesToVideoDownload'];
+const NAMES = ['EXPORT_BUTTON_IDS', 'exportSessionState', 'startExportSession', 'recordFramesToVideoDownload', 'exportTiming'];
 
 function setup({ hiddenAfter = Infinity } = {}) {
   const ctx = loadPage(...NAMES);
