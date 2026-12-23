@@ -95,3 +95,22 @@ test('the frame-difference reference is the median neighbouring-frame difference
   assert.match(page, /method_note: B4_METHOD_NOTE/);
   assert.match(page, /method_note: B10_METHOD_NOTE/);
 });
+
+// Audit V-02: the browser stabiliser reports when the best shift sits on the edge of its search window.
+test('estimateFrameTranslation flags a shift at the search bound and not one inside it', () => {
+  const ctx = loadWorker();
+  const W2 = 120, H2 = 90;
+  const mk = (sx) => {
+    const d = new Uint8ClampedArray(W2 * H2 * 4);
+    for (let y = 0; y < H2; y++) for (let x = 0; x < W2; x++) {
+      const v = 128 + 70 * Math.sin((x + sx) / 5.1) * Math.cos(y / 4.3) + 40 * Math.sin((x + sx + y) / 11);
+      const i = (y * W2 + x) * 4; d[i] = d[i + 1] = d[i + 2] = v; d[i + 3] = 255;
+    }
+    return d;
+  };
+  const small = ctx.estimateFrameTranslation(mk(0), mk(4), W2, H2, null, 10);
+  assert.equal(small.atBound, false);
+  assert.equal(Math.abs(small[0]), 4);
+  const big = ctx.estimateFrameTranslation(mk(0), mk(25), W2, H2, null, 10);
+  assert.equal(big.atBound, true);
+});

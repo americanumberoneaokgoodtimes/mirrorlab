@@ -137,3 +137,13 @@ def test_b1_stays_quiet_when_nothing_registers_because_nothing_moved(M, client, 
     align = next(a for a in manifest["artifacts"] if a["id"] == "raw_baseline")["metrics"]["alignment"]
     assert align["unregistered_frame_count"] > 0 and align["unregistered_displaced_count"] == 0
     assert not any("could not register" in w for w in manifest["warnings"]), manifest["warnings"]
+
+
+def test_b8_artifact_states_its_model_and_the_auto_search_limits(M, tmp_path):
+    import numpy as np
+
+    rng = np.random.default_rng(9)
+    base = M.cv2.GaussianBlur(rng.integers(0, 255, (200, 260, 3), dtype=np.uint8), (0, 0), 2)
+    item = M.run_b8_ghost_deconv([base] * 3, tmp_path / "b8", {"b8_dx": 6, "b8_dy": 0, "b8_alpha": 0.2}, 15.0)[0]
+    note = item["metrics"]["method_note"]
+    assert "only the reflected layer is doubled" in note and "manual offset" in note

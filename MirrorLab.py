@@ -6863,6 +6863,14 @@ _GHOST_REASONS = {
     "residual_not_removed": "deconvolving at the candidate did not remove its correlation, so it is scene structure, not a ghost",
     "sparsity_not_improved": "deconvolving at the candidate made the image less sparse, so it is scene structure, not a ghost",
 }
+B8_METHOD_NOTE = (
+    "Model: the whole frame is the scene plus a faint copy of itself shifted by (dx, dy), removed with a Wiener inverse. "
+    "On real glass only the reflected layer is doubled (front and back surface), so the transmitted scene is not ghosted and is "
+    "distorted by this filter; the model fits best where the reflection dominates. The shift direction (+d or -d) is chosen from "
+    "gradient sparsity and is reported as ambiguous when the evidence is weak. On real photographs the automatic offset search often "
+    "finds nothing (scene structure outranks the ghost) and a ghost beyond about 5% of the frame width is outside its ring: use the "
+    "manual offset (up to 48 px) when a ghost is visible."
+)
 _GHOST_CAVEAT = " A faint or soft ghost can go undetected: no evidence is not the same as no ghost."
 
 
@@ -6950,6 +6958,7 @@ def run_b8_ghost_deconv(
         "source": source,
         "confidence": est["confidence"] if est else None,
         "direction_ambiguous": False,
+        "method_note": B8_METHOD_NOTE,
         # measured, not modelled: the filter divides the ghost's gain out, so flat levels drop by ~a / (1 + a)
         "mean_level_change": round(out_sum / in_sum - 1.0, 4) if in_sum > 0 else None,
     }

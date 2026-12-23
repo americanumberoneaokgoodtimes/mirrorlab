@@ -19,3 +19,21 @@ The paths inside the scripts point at the audit session's scratch directory; edi
   whether B1, B4 or B11 remove a reflection.
 - B8 automatic detection on 12 real clips (6 blended, 6 ground truth): no usable offset in 11, one ambiguous candidate (no output written).
   No false confident detection. This is a negative control only: no clip contained a real ghost.
+
+
+# SIR2 Postcard "Thick" subset (2026-12-23, second dataset)
+
+Data: **SIR2** (Wan et al., ICCV 2017), Postcard subset, folder `Thick`: 20 postcard pairs photographed through glass of 3, 5 and 10 mm
+(59 triplets of mixture `m`, ground-truth background `g`, reflection-only `r`; 540x400 px). Downloaded from the authors' page
+(<https://sir2data.github.io>); terms: academic use, cite the paper, acknowledge the ROSE Lab at NTU; do not redistribute. Not stored in the repo.
+Thicker glass gives a larger ghost of the reflection, which makes it a real, graded test of B8.
+
+- `sir2_independent_offset.py`: ghost offset of each reflection-only image from the autocorrelation of its Laplacian (independent of MirrorLab).
+  Result: 3 mm about (14, 0) px (15 of 19 images), 5 mm about (20, 5) (12 of 20), 10 mm 44 px or more (the search limit; 10 of 20). Offsets grow with
+  thickness, so the ghosts are real. Sign is not recoverable from an autocorrelation.
+- `sir2_ghost_autodetect.py`: `estimate_ghost` on every mixture and on every ground-truth background. **0 of 59 mixtures got an offset** (44
+  `periodic_structure`, 15 `no_peak`), and the ghost-free backgrounds got the identical verdicts, so the verdict follows the scene, not the ghost.
+  No false detections either.
+- `sir2_deconvolution.py`: `_deconvolve_ghost_wiener` at the true 3 mm offset, both signs, alpha 0.1 to 0.5, on the reflection-only images.
+  The ghost's autocorrelation peak fell in **19 of 19** (mean 0.43 to 0.11). The sign that works differs between sequences.
+  Caveat: the filter is built to remove that peak, so this shows the shifted-copy model fits real glass, not that the picture is "better".
