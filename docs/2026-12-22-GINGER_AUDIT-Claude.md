@@ -159,6 +159,21 @@ scale factors or use clip-level statistics. Metrics add `stretch: per_frame|clip
 6. Then the carry-over list: real-footage validation of B8 and B9, an Android Chrome run-through including WebGPU, the model branches, the
    `b1_lambda` and signature decisions, and a known-answer end-to-end test sealed and verified by an independent tool.
 
+## 5a. Decisions taken for you (2026-12-23)
+
+You asked for sensible decisions. The rule used: nothing that changes forensic output goes in without real footage to justify it, and every
+enhancement says what it does. Each can be reversed by asking.
+
+| Question | Decision | Reason |
+|---|---|---|
+| `b4_bg_weight` parameter | **Not added.** B4 keeps 0.60 local + 0.40 clip-wide background. | The weights are shared by the Python path, the browser CPU path and the WebGPU shader, and the engines are parity-tested within 3/255. A parameter in one engine would break that, and a page control needs range checks in both. The method note already tells the examiner to compare with the raw frames. Revisit if a real case shows a reflection lost in B4. |
+| B4 tier | **Stays FORENSIC**, with the method note. | The tier drives the UI, contact sheet and report grouping; moving it without a design for the "enhancement" group would hide B4 rather than explain it. |
+| B7 clip-level statistics | **Keep per-frame `dstretch`**, as disclosed. | Per-frame statistics are the usual DStretch convention. Clip-level would change every B7 video and the golden baselines for no evidenced gain. |
+| `b1_lambda` default | **Keep the current default.** | It changes B1 results; a better value can only be chosen against real footage with known ground truth, which does not exist here yet. |
+| Seal: HMAC or ed25519 | **Keep HMAC** (`MIRRORLAB_SEAL_KEY`). Add ed25519 only when a third party who must not hold the secret needs to verify. | Public-key signing needs a key-distribution decision that depends on who your examiners and reviewers are. Until then, write the logged `manifest_sha256` into the case notes; that covers a rewritten archive. |
+
+What still cannot be decided from here: validating the B8 and B9 thresholds on real footage, and an Android Chrome and WebGPU run-through.
+
 ## 6. Verification checklist for every change
 
 ```
