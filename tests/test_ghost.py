@@ -280,3 +280,13 @@ def test_sign_test_arithmetic_is_identical_in_both_engines(M):
         dec = M._ghost_wiener_plane(plane, 0, sgn * 24, 0.3)
         l1, l2 = M._gradient_sparsity(dec, None)
         assert l1 / l2 ** 0.5 == pytest.approx(js[key], rel=1e-6), key
+
+
+def test_ring_follows_the_frame_not_the_640_px_crop(M):
+    """Audit 2026-12-23: the ring was sized from the analysed crop (at most 640 px wide), so it never passed 32 px and a
+    thick pane on a 720p or 1080p clip (ghost of 40 px) could not be found automatically."""
+    import ghost_fixture as F
+
+    frames = F.clip_bgr(((40, 10, 35),), 0, n=8, w=1280, h=720)
+    est = M.estimate_ghost(frames)
+    assert est is not None and (abs(est["dx"]), abs(est["dy"])) == (40, 10), est

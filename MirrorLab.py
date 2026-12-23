@@ -6525,8 +6525,10 @@ GHOST_OFFSET_MAX = 48  # |dx|, |dy| limit of a manual offset (the sliders have t
 
 
 def ghost_ring_hi(cw: int) -> int:
-    """Outer search radius: 24 px up to ~480 px wide, then 5% of the analysed width, at most 48 px. A thick
-    double pane photographed at 1080p puts the ghost well beyond 24 px. Half rounds up, like Math.round."""
+    """Outer search radius: 24 px up to ~480 px wide, then 5% of the frame width, at most 48 px. A thick
+    double pane photographed at 1080p puts the ghost well beyond 24 px. Half rounds up, like Math.round.
+    Called with the width of the whole frame, not of the analysed crop (capped at 640 px, which held the ring
+    at 32 px for every large frame; audit 2026-12-23)."""
     return int(min(GHOST_OFFSET_MAX, max(GHOST_RING[1], math.floor(cw * 0.05 + 0.5))))
 GHOST_MAX_W, GHOST_MAX_H = 640, 384  # centred crop (not a resample, so pixel offsets stay exact)
 GHOST_MAX_FRAMES = 12  # frames sampled evenly from the clip (all of them when fewer)
@@ -6643,7 +6645,7 @@ def estimate_ghost(frames: Any, mask: np.ndarray | None = None, details: dict[st
     picks = _sample_indices(n, m)
     planes = [_ghost_luma(seq[i])[y0 : y0 + ch, x0 : x0 + cw] for i in picks]
 
-    ring_hi = ghost_ring_hi(cw)
+    ring_hi = ghost_ring_hi(fw)  # the FRAME width: the crop is a cut, not a resample, so a ghost keeps its source-pixel offset
     ph, pw = _next_pow2(ch + ring_hi + 1), _next_pow2(cw + ring_hi + 1)
     cnt = float(mk.sum()) if mk is not None else float(ch * cw)
 

@@ -3828,7 +3828,7 @@
           return p;
         });
 
-        const ringHi = ghostRingHi(cw);
+        const ringHi = ghostRingHi(w);  // the FRAME width: the crop is a cut, not a resample (audit 2026-12-23)
         const pw = nextPow2(cw + ringHi + 1), ph = nextPow2(ch + ringHi + 1);
         const re = new Float64Array(pw * ph), im = new Float64Array(pw * ph);
         // Laplacian whitening, mask-eroded and mean-removed, written into dst at the plane's top-left.

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- B8 automatic ghost search (V-08): the search ring was sized from the width of the analysed crop (at most 640 px), so it never passed 32 px and a thick-glass ghost of 40 px or more on a 720p or 1080p clip could not be found automatically, although the documented range is 48 px. The ring now follows the frame width (`ghost_ring_hi(frame width)` in Python, `ghostRingHi(w)` in the page), reaching 48 px from a 960 px wide frame. A known 40 px ghost on 1280x720 is found; no detection appears on the hostile no-ghost scenes, 59 ghost-free photos or 12 real clips. Two other ideas were tested and rejected on the evidence (a control-lag acceptance gate and a reflection-layer detector; tracker V-09, V-10). Tests: `tests/test_ghost.py`, `tests/js/ghost.test.mjs`. Capture protocol for a fixed-camera validation set: `docs/validation/FIELD_CAPTURE_PROTOCOL.md`.
+
 - Browser engine (V-02): the translation stabiliser (+-10 px, no rotation or perspective) now reports `frames_at_search_bound` and `search_bound_frame_indices` in the `raw_baseline` alignment metrics, and raises a warning when more than 10% of the frames sit on the edge of its search window (the camera moved further than it can follow; before, those frames were aligned partly and said nothing). Tests: `tests/js/b1_search_bound.test.mjs`, `tests/js/b2_flow.test.mjs`. Worker golden `metrics` hashes re-recorded (only they moved).
 - Second real-footage dataset (SIR2 Postcard, glass 3/5/10 mm; scripts and numbers in `docs/validation/`, tracker V-05 to V-07): B8's deconvolution removes real glass ghosts (19 of 19), but its automatic detection found none in 59 real mixtures. No code change to B8; documented.
 

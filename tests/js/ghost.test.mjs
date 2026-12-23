@@ -192,3 +192,13 @@ test('browser B8 on a lattice writes nothing and the log says a faint ghost can 
   assert.deepEqual([skips[0].auto_detected, skips[0].source], [false, 'automatic']);
   assert.ok(logs.some((l) => l.includes('faint or soft ghost can go undetected')));
 });
+
+// Audit 2026-12-23: the ring is sized from the frame width, not from the 640 px analysed crop.
+test('a 40 px ghost on a 1280x720 frame is found (the ring reaches 48 px)', async () => {
+  const { frame, toRgba } = await import('./ghost_fixture.mjs');
+  const grays = Array.from({ length: 8 }, (_, t) => frame(t, [[40, 10, 35]], 0, 1280, 720));
+  const details = {};
+  const r = worker.estimateGhost(toRgba(grays), 1280, 720, null, details);
+  assert.ok(r, JSON.stringify(details));
+  assert.deepEqual([Math.abs(r.dx), Math.abs(r.dy)], [40, 10]);
+});
