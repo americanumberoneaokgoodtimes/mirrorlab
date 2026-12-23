@@ -79,3 +79,12 @@ def test_enhancement_artifacts_carry_their_method_and_a_noise_reference(M, tmp_p
     b4 = M.run_b4_multiframe_sr(frames, tmp_path / "b4", {}, 15.0)[0][0]["metrics"]
     assert "Not super-resolution" in b4["method_note"]
     assert M.frame_difference_reference(frames[:1]) is None
+
+
+def test_b7_says_whether_its_colour_scale_follows_each_frame(M, tmp_path):
+    import numpy as np
+
+    frames = [np.random.default_rng(i).integers(0, 255, (64, 64, 3), dtype=np.uint8) for i in range(3)]
+    for mode, word in (("dstretch", "own colour statistics"), ("rb_skew", "fixed scale"), ("lab_chroma", "Fixed multiplier")):
+        note = M.run_b7_spectral_chroma(frames, tmp_path / mode, {"b7_mode": mode}, 15.0)[0]["metrics"]["method_note"]
+        assert word in note

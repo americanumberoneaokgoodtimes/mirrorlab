@@ -6311,6 +6311,13 @@ def _spectral_chroma_frame(frame_bgr: np.ndarray, mode: str, boost: float) -> np
     return np.clip(stretched.reshape(h, w, 3), 0, 255).astype(np.uint8)
 
 
+B7_METHOD_NOTES = {
+    "dstretch": "Decorrelation stretch computed from each frame's own colour statistics: the same colour can map to different output colours in different frames, so frame-to-frame colour changes in the video are not evidence of change in the scene. The stretch also amplifies sensor and codec noise.",
+    "rb_skew": "Per-pixel (R - B) / (R + B + 12) on a fixed scale, the same in every frame; noise in dark areas is damped by luminance weighting.",
+    "lab_chroma": "Fixed multiplier on the Lab a and b channels, the same in every frame; it amplifies colour noise along with colour.",
+}
+
+
 def run_b7_spectral_chroma(
     source_frames: Any,
     out_dir: Path,
@@ -6341,7 +6348,7 @@ def run_b7_spectral_chroma(
         "tier": "FORENSIC",
         "title": f"B7 · Spectral Chroma ({mode})",
         "path": out_path,
-        "metrics": {"mode": mode, "boost": boost},
+        "metrics": {"mode": mode, "boost": boost, "method_note": B7_METHOD_NOTES[mode]},
     }
     if vid_path is not None:
         item["video_path"] = vid_path

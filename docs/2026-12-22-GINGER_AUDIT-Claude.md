@@ -43,7 +43,7 @@ B8 and B9 thresholds were tuned on synthetic clips only.
 | R-06 | P2 | C | History viewer decodes server frames at 960 px wide and does not say so; with a token it buffers whole source files in RAM | **Fixed** 2026-12-23 |
 | R-07 | P1 | C | The viewer rework is uncommitted again and nothing has ever been pushed off the device (disk at 97%) | Open |
 | R-08 | P2 | S | The frame cap was removed (`MAX_ANALYSIS_FRAMES = 2**31 - 1`); for raw MJPEG with no frame count the RAM gate assumes 2000 frames while decoding may go to 10000 | **Reassessed** 2026-12-23: mostly refuted, see R-08 |
-| R-09 | P3 | C | B7 stretches each frame independently (flicker between frames); metrics record only mode and boost | Open |
+| R-09 | P3 | C | B7 stretches each frame independently (flicker between frames); metrics record only mode and boost | **Disclosed** 2026-12-23 (method note; stretch unchanged) |
 | R-10 | P3 | C | Docs and test ergonomics (line counts, stale plan status column, 10+ minute full pytest run with no slow marker) | **Fixed** 2026-12-23 |
 
 Carried over unchanged: N-16 (one unexplained B1 video hash), G-17 (plan tasks T15, T19, T20, T22 to T39 never verified),
@@ -140,7 +140,7 @@ unknown length as `MAX_UNREPORTED_STREAM_FRAMES`. Give request models a sane upp
 ### R-09 (P3 [C]): B7 per-frame stretch
 `_spectral_chroma_frame` is applied per frame, so statistics (and therefore colours) can change between frames. Record the per-frame
 scale factors or use clip-level statistics. Metrics add `stretch: per_frame|clip`.
-- [ ] Decide. [ ] Implement.
+- [x] Method note in both engines. [ ] Clip-level statistics: not done, it would change B7 output (your decision).
 
 ### R-10 (P3 [C]): Documentation and test ergonomics
 - `CLAUDE.md` says `index.html` about 12.4k lines and `MirrorLab.py` about 9.1k; both are now 12.9k and 9.3k.

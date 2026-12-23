@@ -4866,6 +4866,11 @@
       // Same notes as the Python engine (B4_METHOD_NOTE, B10_METHOD_NOTE); audit R-04, R-05.
       const B4_METHOD_NOTE = 'Not super-resolution: no detail is recovered. Each frame is 0.60 x the median of its neighbouring frames + 0.40 x a clip-wide median of up to 45 frames spread over the whole clip, upscaled bilinearly, bilateral-filtered and unsharp-masked. Anything present in fewer than half of the sampled frames (a person crossing a reflection, a moving light) is pulled toward the background in every frame, and the sharpening adds edge contrast that is not in the source. Compare with the raw frames before drawing conclusions from what appears or disappears.';
       const B10_METHOD_NOTE = 'Temporal band-pass of the stabilised frames, multiplied by the gain and added back (soft-limited). The gain is applied to sensor and codec noise as well as to real motion, so visible shimmer is not evidence of motion on its own. frame_difference_reference is the median mean absolute difference between neighbouring frames, an upper bound on the noise level; energy_over_reference near or below 1 means the amplified energy is not distinguishable from it.';
+      const B7_METHOD_NOTES = {
+        dstretch: "Decorrelation stretch computed from each frame's own colour statistics: the same colour can map to different output colours in different frames, so frame-to-frame colour changes in the video are not evidence of change in the scene. The stretch also amplifies sensor and codec noise.",
+        rb_skew: 'Per-pixel (R - B) / (R + B + 12) on a fixed scale, the same in every frame; noise in dark areas is damped by luminance weighting.',
+        lab_chroma: 'Fixed multiplier on the Lab a and b channels, the same in every frame; it amplifies colour noise along with colour.',
+      };
       function frameDifferenceReference(frames, pairs = 16) {
         const n = frames.length;
         if (n < 2) return null;
@@ -5884,7 +5889,7 @@
               h: rectH,
               still: b7VideoFrames[Math.floor(b7VideoFrames.length / 2)],
               videoFrames: b7VideoFrames,
-              metrics: { mode: b7Mode, boost: b7Boost },
+              metrics: { mode: b7Mode, boost: b7Boost, method_note: B7_METHOD_NOTES[b7Mode] || '' },
             });
             postLog('B7 complete: Spectral chroma video generated (' + b7Mode + ', boost=' + b7Boost + 'x).', 'SUCCESS');
           });
