@@ -4863,6 +4863,22 @@
       // separately, on synthetic clips only.
       const B2_DIV_FULL_SCALE = 1.0, B2_LOW_SIGNAL_P99 = 0.6, B2_LOW_SIGNAL_CONTRAST = 1.8;
 
+      // Same notes as the Python engine (B4_METHOD_NOTE, B10_METHOD_NOTE); audit R-04, R-05.
+      const B4_METHOD_NOTE = 'Not super-resolution: no detail is recovered. Each frame is 0.60 x the median of its neighbouring frames + 0.40 x a clip-wide median of up to 45 frames spread over the whole clip, upscaled bilinearly, bilateral-filtered and unsharp-masked. Anything present in fewer than half of the sampled frames (a person crossing a reflection, a moving light) is pulled toward the background in every frame, and the sharpening adds edge contrast that is not in the source. Compare with the raw frames before drawing conclusions from what appears or disappears.';
+      const B10_METHOD_NOTE = 'Temporal band-pass of the stabilised frames, multiplied by the gain and added back (soft-limited). The gain is applied to sensor and codec noise as well as to real motion, so visible shimmer is not evidence of motion on its own. frame_difference_reference is the median mean absolute difference between neighbouring frames, an upper bound on the noise level; energy_over_reference near or below 1 means the amplified energy is not distinguishable from it.';
+      function frameDifferenceReference(frames, pairs = 16) {
+        const n = frames.length;
+        if (n < 2) return null;
+        const idx = [...new Set(Array.from({ length: Math.min(pairs, n - 1) }, (_, k) => Math.round(k * (n - 2) / Math.max(1, Math.min(pairs, n - 1) - 1))))];
+        const vals = idx.map((i) => {
+          const a = frames[i], b = frames[i + 1];
+          let sum = 0, cnt = 0;
+          for (let p = 0; p < a.length; p++) { sum += Math.abs(b[p] - a[p]); cnt++; }
+          return sum / Math.max(1, cnt);
+        }).sort((x, y) => x - y);
+        return Number(vals[vals.length >> 1].toFixed(4));
+      }
+
       function computeOpticalFlowDivergence(stack, w, h, gain, planeOpts) {
         const n = w * h;
         const acc = new Float32Array(n);
@@ -5831,7 +5847,7 @@
             const srVideoFrames = srRes.frames;
             const srW = srRes.w, srH = srRes.h;
             const srStill = srVideoFrames[Math.floor(srVideoFrames.length / 2)];
-            outputs.push({ id: 'b4_sr', branch: 'B4_MULTIFRAME_SR', tier: 'FORENSIC', title: 'B4 · Multi-Frame 2× Restoration (Video)', w: srW, h: srH, still: srStill, videoFrames: srVideoFrames, metrics: { compute: b4Compute } });
+            outputs.push({ id: 'b4_sr', branch: 'B4_MULTIFRAME_SR', tier: 'FORENSIC', title: 'B4 · Multi-Frame 2× Restoration (Video)', w: srW, h: srH, still: srStill, videoFrames: srVideoFrames, metrics: { compute: b4Compute, method_note: B4_METHOD_NOTE } });
             if (b6Pick === 'b4' || (b6Pick === 'auto' && !candidateStill)) {
               candidateStill = srStill; candidateW = srW; candidateH = srH;
               candidateFrames = srVideoFrames;
@@ -6016,6 +6032,7 @@
             const ampFps = params.adjust_fps ? Math.max(1.0, clipFps / Math.max(1.0, effectiveStep)) : clipFps;
             const { outFrames, meanEnergy } = runTemporalMicroAmplifier(warpedStack, rectW, rectH, ampGain, ampBand, ampFps);
             b10VideoFrames = outFrames;
+            const b10Ref = frameDifferenceReference(warpedStack);
             outputs.push({
               id: 'b10_temporal_amp',
               branch: 'B10_TEMPORAL_AMP',
@@ -6025,7 +6042,7 @@
               h: rectH,
               still: outFrames[Math.floor(outFrames.length / 2)],
               videoFrames: outFrames,
-              metrics: { band: ampBand, gain: ampGain, mean_temporal_energy: meanEnergy, fps: Number(ampFps.toFixed(3)), fast_hz: B10_FAST_HZ, slow_hz: B10_SLOW_HZ },
+              metrics: { band: ampBand, gain: ampGain, mean_temporal_energy: meanEnergy, fps: Number(ampFps.toFixed(3)), fast_hz: B10_FAST_HZ, slow_hz: B10_SLOW_HZ, frame_difference_reference: b10Ref, energy_over_reference: b10Ref ? Number((meanEnergy / b10Ref).toFixed(3)) : null, method_note: B10_METHOD_NOTE },
             });
             postLog('B10 complete: Eulerian temporal amplification (' + ampBand + ', gain=' + ampGain + 'x, energy=' + meanEnergy + ').', 'SUCCESS');
           });
@@ -11981,6 +11998,8 @@
       return a.url;
     }
 
+    const HV_CONFIRM_BYTES = 200 * 1024 * 1024;
+
     // A time is shown only where the file supplies it: its own timestamps (`pts`) or a constant container rate.
     // Raw MJPEG and variable-rate files without readable timestamps get the frame number alone.
     function hvFrameLabel(info, n) {
@@ -12012,7 +12031,9 @@
         slider.max = String(info.count - 1);
         slider.value = '0';
         const label = hvEl('span', 'text-[10px] font-mono text-slate-400');
-        let index = 0, playing = false, busy = false, wanted = null, frameUrl = null;
+        let index = 0, playing = false, busy = false, wanted = null, frameUrl = null, frameW = 960, shown = '';
+        // What the examiner is looking at: the decoded size against the file's own (audit R-06).
+        img.addEventListener('load', () => { label.textContent = `${shown} · shown at ${img.naturalWidth}×${img.naturalHeight} of ${info.width}×${info.height} px`; });
         const show = async (i) => {
           wanted = Math.max(0, Math.min(info.count - 1, i));
           if (busy) return;  // one request at a time; the latest position wins
@@ -12021,7 +12042,7 @@
             while (wanted !== null) {
               const n = wanted;
               wanted = null;
-              const r = await fetch(`${base}/video_frame?${q}&index=${n}&w=960`, { headers: getApiHeaders() });
+              const r = await fetch(`${base}/video_frame?${q}&index=${n}&w=${frameW}`, { headers: getApiHeaders() });
               if (!r.ok) throw new Error(await httpErrorText(r));
               const next = URL.createObjectURL(await r.blob());
               if (frameUrl) { URL.revokeObjectURL(frameUrl); urls.delete(frameUrl); }
@@ -12030,7 +12051,8 @@
               img.src = next;
               index = n;
               slider.value = String(n);
-              label.textContent = hvFrameLabel(info, n);
+              shown = hvFrameLabel(info, n);
+              label.textContent = shown;
             }
           } catch (err) {
             playing = false;
@@ -12052,7 +12074,8 @@
         });
         slider.addEventListener('input', () => { playing = false; show(Number(slider.value)); });
         const row = hvEl('div', 'flex items-center gap-3');
-        row.append(hvButton('◀', () => { playing = false; show(index - 1); }), play, hvButton('▶', () => { playing = false; show(index + 1); }), label);
+        const sizeBtn = hvButton('Larger', () => { frameW = frameW === 960 ? 2560 : 960; sizeBtn.textContent = frameW === 960 ? 'Larger' : 'Smaller'; show(index); });
+        row.append(hvButton('◀', () => { playing = false; show(index - 1); }), play, sizeBtn, hvButton('▶', () => { playing = false; show(index + 1); }), label);
         box.append(img, slider, row);
         await show(0);
       } catch (err) {
@@ -12087,7 +12110,12 @@
         }
       };
       // With a token the whole file has to be fetched first, so only on request.
-      if (state.apiToken) box.appendChild(hvButton('▶ Load video', () => embed(true), 'text-emerald-400'));
+      if (state.apiToken) {
+        box.appendChild(hvButton(`▶ Load video (${hvSize(f.size_bytes)})`, () => {
+          if (f.size_bytes > HV_CONFIRM_BYTES && !window.confirm(`This downloads ${hvSize(f.size_bytes)} into the browser's memory first because the server needs a token. Continue? (Frame by frame needs no download.)`)) return;
+          embed(true);
+        }, 'text-emerald-400'));
+      }
       const actions = hvEl('div', 'flex items-center gap-3');
       actions.append(
         hvButton('Frame by frame', () => fallback('Frames decoded by the server.')),

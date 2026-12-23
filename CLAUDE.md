@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 MirrorLab Forensic Optical Workbench: a tool for examining two-way mirrors and reflections in video. It has two main parts, each a single large file, and there is no package manifest or linter config. Small side builds: the inlined CSS (`tailwind/rebuild.sh`) and the optional Vulkan helper (`gpu/build.sh`).
 
-- `index.html` (~12.4k lines): the whole frontend (inlined Tailwind build, vanilla JS in one IIFE). It also contains a complete **in-browser CV engine**.
-- `MirrorLab.py` (~9.1k lines): an optional FastAPI backend (`APP_VERSION = "0.9.3"`).
+- `index.html` (~12.9k lines): the whole frontend (inlined Tailwind build, vanilla JS in one IIFE). It also contains a complete **in-browser CV engine**.
+- `MirrorLab.py` (~9.3k lines): an optional FastAPI backend (`APP_VERSION = "0.9.3"`).
 
 Versioning convention: releases are tracked in git, and files are edited in place (up to 0.9.2 each release was a new `serverNNN.py` copy). Keep `APP_VERSION` in the backend and frontend (`'0.9.3-browser'`, plus the `<title>` and header badge) in sync when bumping.
 

@@ -5953,6 +5953,7 @@ def run_b4_multiframe_sr(
             "video_path": vid_path,
             "metrics": {
                 "compute": compute,
+                "method_note": B4_METHOD_NOTE,
                 # Same input, parameters and hardware give the same bytes: the device per frame is a fixed function
                 # of the frame index. False only if the GPU failed part-way (the fallback point is timing dependent).
                 "reproducible": not state.get("compute_error"),
@@ -7201,6 +7202,33 @@ def b10_tap_span(fps: float) -> int:
     return max(1, int(round(float(fps) / 15.0)))
 
 
+B10_METHOD_NOTE = (
+    "Temporal band-pass of the stabilised frames, multiplied by the gain and added back (soft-limited). The gain is "
+    "applied to sensor and codec noise as well as to real motion, so visible shimmer is not evidence of motion on its "
+    "own. frame_difference_reference is the median mean absolute difference between neighbouring frames, an upper bound "
+    "on the noise level; energy_over_reference near or below 1 means the amplified energy is not distinguishable from it."
+)
+B4_METHOD_NOTE = (
+    "Not super-resolution: no detail is recovered. Each frame is 0.60 x the median of its neighbouring frames "
+    "+ 0.40 x a clip-wide median of up to 45 frames spread over the whole clip, upscaled bilinearly, bilateral-filtered "
+    "and unsharp-masked. Anything present in fewer than half of the sampled frames (a person crossing a reflection, "
+    "a moving light) is pulled toward the background in every frame, and the sharpening adds edge contrast that is not "
+    "in the source. Compare with the raw frames before drawing conclusions from what appears or disappears."
+)
+
+
+def frame_difference_reference(frames: Any, pairs: int = 16) -> float | None:
+    """Median over up to `pairs` evenly spaced neighbouring-frame pairs of the mean absolute difference (levels).
+    Sensor and codec noise is part of it, and so is any real motion: it is an upper bound on the noise, a scale to
+    read the enhancement metrics against, not a measured noise floor."""
+    n = len(frames)
+    if n < 2:
+        return None
+    idx = sorted({int(i) for i in np.linspace(0, n - 2, min(pairs, n - 1))})
+    vals = [float(np.mean(np.abs(frames[i + 1].astype(np.float32) - frames[i].astype(np.float32)))) for i in idx]
+    return float(np.median(vals))
+
+
 def run_b10_temporal_amp(
     stabilized: Any,
     out_dir: Path,
@@ -7265,6 +7293,7 @@ def run_b10_temporal_amp(
         vid_path, mid, _ = out.finish()
 
     mean_energy = round(energy_acc / max(1, T_n), 3)
+    ref = frame_difference_reference(frames)
     out_path = out_dir / f"temporal_amp_{band}.png"
     cv2.imwrite(str(out_path), mid)
 
@@ -7279,6 +7308,9 @@ def run_b10_temporal_amp(
             "metrics": {
                 "band": band, "gain": gain, "mean_temporal_energy": mean_energy,
                 "fps": round(float(fps), 3), "fast_hz": B10_FAST_HZ, "slow_hz": B10_SLOW_HZ,
+                "frame_difference_reference": None if ref is None else round(ref, 4),
+                "energy_over_reference": None if not ref else round(mean_energy / ref, 3),
+                "method_note": B10_METHOD_NOTE,
             },
         }
     ]

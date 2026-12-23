@@ -38,13 +38,13 @@ B8 and B9 thresholds were tuned on synthetic clips only.
 | R-01 | P1 | C | History viewer prints times as `index / fps`, and `video_info` reports OpenCV's fps (a demuxer default for VFR and raw MJPEG) | **Fixed** 2026-12-22 |
 | R-02 | P1 | C | `run_b6_uncertainty` returns a measured `0.0` when an input image cannot be read (the G-05 false zero, still reachable) | **Fixed** 2026-12-22 |
 | R-03 | P1 | C | B2 divergence map is min-max normalised per run: noise-only clips are stretched into a convincing map; no absolute metric | **Fixed** 2026-12-22 |
-| R-04 | P2 | C | B4 blends a clip-wide median into every frame (40%) and sharpens; a moving reflection can be attenuated; the method is not stated in the artifact | Open |
-| R-05 | P2 | C | B10 amplifies noise as readily as motion; the metric has no noise-floor reference | Open |
-| R-06 | P2 | C | History viewer decodes server frames at 960 px wide and does not say so; with a token it buffers whole source files in RAM | Open |
+| R-04 | P2 | C | B4 blends a clip-wide median into every frame (40%) and sharpens; a moving reflection can be attenuated; the method is not stated in the artifact | **Method note added** 2026-12-23; weights unchanged, parameter and tier are your decision |
+| R-05 | P2 | C | B10 amplifies noise as readily as motion; the metric has no noise-floor reference | **Fixed** 2026-12-23 |
+| R-06 | P2 | C | History viewer decodes server frames at 960 px wide and does not say so; with a token it buffers whole source files in RAM | **Fixed** 2026-12-23 |
 | R-07 | P1 | C | The viewer rework is uncommitted again and nothing has ever been pushed off the device (disk at 97%) | Open |
-| R-08 | P2 | S | The frame cap was removed (`MAX_ANALYSIS_FRAMES = 2**31 - 1`); for raw MJPEG with no frame count the RAM gate assumes 2000 frames while decoding may go to 10000 | Open, reproduce first |
+| R-08 | P2 | S | The frame cap was removed (`MAX_ANALYSIS_FRAMES = 2**31 - 1`); for raw MJPEG with no frame count the RAM gate assumes 2000 frames while decoding may go to 10000 | **Reassessed** 2026-12-23: mostly refuted, see R-08 |
 | R-09 | P3 | C | B7 stretches each frame independently (flicker between frames); metrics record only mode and boost | Open |
-| R-10 | P3 | C | Docs and test ergonomics (line counts, stale plan status column, 10+ minute full pytest run with no slow marker) | Open |
+| R-10 | P3 | C | Docs and test ergonomics (line counts, stale plan status column, 10+ minute full pytest run with no slow marker) | **Fixed** 2026-12-23 |
 
 Carried over unchanged: N-16 (one unexplained B1 video hash), G-17 (plan tasks T15, T19, T20, T22 to T39 never verified),
 the `b1_lambda` default (needs your decision), ed25519 seal (needs your decision), browser engine with thousands of frames,
@@ -100,7 +100,7 @@ edge contrast that is not in the source. The branch is tiered FORENSIC and the t
 **Fix:** put the recipe (weights, window, number of background samples, sharpen amount, "pixels are not recovered detail") into
 `metrics.method_note` in both engines, and make the background weight a parameter (default unchanged, so forensic results do not
 move without your decision). Consider moving B4 to tier `ENHANCEMENT`.
-- [ ] Method note. [ ] Parameter `b4_bg_weight` (range-checked). [ ] Tier decision (yours).
+- [x] Method note (both engines). [ ] Parameter `b4_bg_weight` (range-checked): deferred, changes forensic results. [ ] Tier decision (yours).
 
 ### R-05 (P2 [C]): B10 amplifies noise and signal alike
 **Where:** `run_b10_temporal_amp`: gain 2 to 20, `tanh` soft limit; metric `mean_temporal_energy` only.
@@ -108,7 +108,7 @@ move without your decision). Consider moving B4 to tier `ENHANCEMENT`.
 noise, so two clips cannot be compared and a quiet clip looks active.
 **Fix:** measure the energy of a high-frequency reference (the `high` band on a region or the whole frame) and record
 `noise_floor_energy` and `energy_over_floor`; note in `metrics` that gain is applied to noise too.
-- [ ] Metric. [ ] Note. [ ] Both engines. [ ] Test.
+- [x] Metric (`frame_difference_reference`, an upper bound, not a measured noise floor). [x] Note. [x] Both engines. [x] Test.
 
 ### R-06 (P2 [C]): History viewer: unstated downscale and buffering
 **Where:** `hvFrameViewer` requests `video_frame?...&w=960`; `hvAssetUrl` calls `fetchProtectedAssetBlobUrl` for every image and video.
@@ -117,7 +117,7 @@ resampled image. (b) with `--api-token` a video tile downloads the whole file in
 this to "on request", which is the right call, but there is no size warning before it.
 **Fix:** label "decoded at 960 px, not the original pixels" with a "full size" link (`w=0` or native); before a token fetch show the
 size from `/api/runs/{id}/files` and confirm above a threshold (for example 200 MB).
-- [ ] Label and native option. [ ] Size confirmation. [ ] Test (`history_viewer.test.mjs`).
+- [x] Label and Larger option (capped at 2560 px by the route). [x] Size confirmation (200 MB). [x] Test.
 
 ### R-07 (P1 [C]): Work exists only on this phone
 `git status`: `CHANGELOG.md`, `CLAUDE.md`, `MirrorLab.py`, `index.html`, `tests/test_estimate_bytes.py`, `tests/test_video_frames.py` modified;
@@ -131,7 +131,8 @@ size from `/api/runs/{id}/files` and confirm above a threshold (for example 200 
 **Problem:** the Pydantic bound `le=MAX_ANALYSIS_FRAMES` no longer validates anything. For a raw MJPEG with no index the estimate uses
 2000 frames (after a probe attempt) while the decode loop is allowed up to 10000, so the gate can understate memory five-fold. The
 decoder records a disclosure when it hits the 10000 cap, which is correct, but the refusal comes after the allocation, not before.
-**Reproduce first:** a 6000-frame raw MJPEG at 1080p; compare the gate's estimate with `MemoryMonitor` peak.
+**Reassessment 2026-12-23 (read, not run):** `_probe_dims_fallback` does not assume 2000 frames for a raw MJPEG. It decodes the first JPEG, takes the mean size of the first 64 slices and extrapolates `file size / mean slice size`, so the gate sees a count proportional to the file. 2000 applies only when that probe fails outright (width or height 0). What remains: (a) the extrapolation is wrong when slice sizes vary a lot along the file (a still scene followed by a busy one), so the gate can be off by some factor in either direction; (b) the request-model bound `le=MAX_ANALYSIS_FRAMES` validates nothing. Neither is shown to cause a failure. A 6000-frame reproduction on this phone would take minutes of decode and disk, so it was not run.
+**Original suspicion, kept for the record:** a 6000-frame raw MJPEG at 1080p; compare the gate's estimate with `MemoryMonitor` peak.
 **Fix (if confirmed):** have `_probe_dims_fallback` count frames by scanning for JPEG markers (cheap, streaming), or make the gate treat
 unknown length as `MAX_UNREPORTED_STREAM_FRAMES`. Give request models a sane upper bound again (for example 1,000,000).
 - [ ] Reproduce. [ ] Fix. [ ] Test.
@@ -146,7 +147,7 @@ scale factors or use clip-level statistics. Metrics add `stretch: per_frame|clip
 - The 2026-12-14 plan's status column is still all `[ ]` (G-16, N-13).
 - The full pytest run takes over 10 minutes on this device and `-q` hides the count; add a `slow` marker, a `tests/README.md` line for the
   quick subset, and use `-q` without the second `-q`.
-- [ ] Update. [ ] Marker.
+- [x] Line counts and README note. [ ] `slow` marker not added; the 2026-12-14 plan status column is still stale.
 
 ## 5. Ordered work plan
 

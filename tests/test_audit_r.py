@@ -63,3 +63,19 @@ def test_b2_divergence_map_is_on_a_fixed_scale_and_flags_noise(M, tmp_path):
     assert still["low_signal"] is True and moving["low_signal"] is False
     assert still["divergence_p99"] < moving["divergence_p99"]
     assert still["display_full_scale"] == moving["display_full_scale"]
+
+
+def test_enhancement_artifacts_carry_their_method_and_a_noise_reference(M, tmp_path):
+    import numpy as np
+
+    rng = np.random.default_rng(2)
+    frames = [rng.integers(100, 140, (96, 128, 3), dtype=np.uint8) for _ in range(12)]
+    ref = M.frame_difference_reference(frames)
+    assert ref is not None and 10 < ref < 25  # two independent uniform(100..140) draws differ by about 13 levels
+    b10 = M.run_b10_temporal_amp(frames, tmp_path / "b10", {}, 15.0)[0]["metrics"]
+    assert b10["frame_difference_reference"] == pytest.approx(ref, abs=1e-3)
+    assert b10["energy_over_reference"] == pytest.approx(b10["mean_temporal_energy"] / ref, rel=0.02)
+    assert "noise" in b10["method_note"]
+    b4 = M.run_b4_multiframe_sr(frames, tmp_path / "b4", {}, 15.0)[0][0]["metrics"]
+    assert "Not super-resolution" in b4["method_note"]
+    assert M.frame_difference_reference(frames[:1]) is None

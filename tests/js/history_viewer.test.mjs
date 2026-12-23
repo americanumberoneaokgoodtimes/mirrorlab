@@ -31,3 +31,11 @@ test('a frame time is shown only where the file supplies it', () => {
     assert.doesNotMatch(label, / s[ (]/);
   }
 });
+
+test('the frame viewer states the decoded size and a token download over the limit asks first (audit R-06)', async () => {
+  const fs = await import('node:fs');
+  const page = fs.readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
+  assert.match(page, /shown at \$\{img\.naturalWidth\}×\$\{img\.naturalHeight\} of \$\{info\.width\}×\$\{info\.height\} px/);
+  assert.match(page, /f\.size_bytes > HV_CONFIRM_BYTES && !window\.confirm/);
+  assert.match(page, /video_frame\?\$\{q\}&index=\$\{n\}&w=\$\{frameW\}/);
+});

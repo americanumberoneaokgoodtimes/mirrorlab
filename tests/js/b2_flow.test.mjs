@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import { loadWorker } from './harness.mjs';
@@ -82,4 +83,15 @@ test('a static noisy clip is flagged low contrast and a clear shear is not; the 
   assert.ok(still.stats.divergence_p99 < moving.stats.divergence_p99);
   const level = (d) => { let m = 0; for (let i = 0; i < d.length; i += 4) m += d[i] + d[i + 1] + d[i + 2]; return m / (d.length / 4); };
   assert.notEqual(level(still.summaryData), level(moving.summaryData));  // not both stretched to the same range
+});
+
+test('the frame-difference reference is the median neighbouring-frame difference, and a single frame has none', () => {
+  const ctx = loadWorker();
+  const mk = (v) => new Float32Array(12).fill(v);
+  assert.equal(ctx.frameDifferenceReference([mk(0), mk(10), mk(20), mk(30)]), 10);
+  assert.equal(ctx.frameDifferenceReference([mk(0)]), null);
+  // The notes are constants in the worker source; the artifacts must carry them.
+  const page = fs.readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
+  assert.match(page, /method_note: B4_METHOD_NOTE/);
+  assert.match(page, /method_note: B10_METHOD_NOTE/);
 });
