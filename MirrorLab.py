@@ -235,7 +235,12 @@ ALLOWED_RETINEX_CKPTS = {
     "LOL_v2_synthetic.pth",
 }
 MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB safety cap
-MAX_ANALYSIS_FRAMES = 2000
+# No cap on how many frames an import or run may hold (0 = every frame in the selected range). What limits a
+# job is memory: `estimate_decode_bytes` + `ram_gate` refuse an import that would not fit. The name is kept for
+# the many clamps that use it; the value is simply "larger than any clip".
+MAX_ANALYSIS_FRAMES = 2**31 - 1
+# Only a guess at the length of a clip whose decoder reports none (raw MJPEG without an index).
+UNKNOWN_CLIP_FRAMES = 2000
 MAX_UNREPORTED_STREAM_FRAMES = 10000
 RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
@@ -794,7 +799,7 @@ def estimate_decode_bytes(
     fps: float | None = cap_fps if cap_fps > 0 else None
     if w <= 0 or h <= 0 or (total <= 0 and path.suffix.lower() in MJPEG_EXTENSIONS):
         # OpenCV could not open the file, or opened a raw MJPEG stream without a frame count (it would be
-        # assumed to be MAX_ANALYSIS_FRAMES long): probe instead.
+        # assumed to be UNKNOWN_CLIP_FRAMES long): probe instead.
         pw, ph, ptotal, probe_fps = _probe_dims_fallback(path)
         if pw > 0 and ph > 0:
             w, h, total = pw, ph, ptotal
@@ -807,7 +812,7 @@ def estimate_decode_bytes(
     if end_frame is None and end_sec is not None:
         end_frame = max(0, int(round(float(end_sec) * fps)))
     s_f = start_frame or 0
-    e_f = end_frame if end_frame is not None else (total - 1 if total > 0 else s_f + MAX_ANALYSIS_FRAMES)
+    e_f = end_frame if end_frame is not None else (total - 1 if total > 0 else s_f + UNKNOWN_CLIP_FRAMES)
     if total > 0:
         e_f = min(e_f, total - 1)
     n = max(1, (max(0, e_f - s_f) // max(1, frame_step)) + 1)
@@ -3943,7 +3948,7 @@ class AnalysisCollector:
 
     def __call__(self, frame: np.ndarray) -> None:
         if self.planned is None:  # every decoder calls begin(); stay correct if one does not
-            self.begin(MAX_ANALYSIS_FRAMES)
+            self.begin(UNKNOWN_CLIP_FRAMES)
         i = self.count
         self.count += 1
         h, w = frame.shape[:2]
@@ -5233,6 +5238,13 @@ def flow_strain_magnitude(flow: np.ndarray) -> np.ndarray:
     return np.sqrt(du_dx * du_dx + dv_dy * dv_dy + du_dy * du_dy + dv_dx * dv_dx)
 
 
+# B2 divergence map display. Synthetic calibration (240x320, Farneback on stabilised frames): a static clip with sensor
+# noise sigma 6 gives p99 0.63 and p99/mean 1.5; a clip with a moving patch gives p99 0.9 to 1.0 (threshold 0.7 sits between) and p99/mean 2 to 8.
+B2_DIV_FULL_SCALE = 1.5
+B2_LOW_SIGNAL_P99 = 0.7
+B2_LOW_SIGNAL_CONTRAST = 1.8
+
+
 # ---- B2 two-plane motion segmentation (sequential RANSAC over homographies of the flow field) ----
 # The browser engine has the same algorithm (segmentPlanes in CV_WORKER_SOURCE): same grid, same seeded sampler, same
 # normalised DLT, same thresholds. The flow fields themselves differ per engine, so the masks do too.
@@ -5550,10 +5562,19 @@ def run_b2_optical_flow(
                 plane_out.add(plane_last)  # keep the input frame count
             plane_vid, _, _ = plane_out.finish()
 
-    div_norm = cv2.normalize(div_accum / max(len(frames) - 1, 1), None, 0, 255, cv2.NORM_MINMAX)
-    div_u8 = np.clip(div_norm * gain * 0.7, 0, 255).astype(np.uint8)
+    # Fixed physical scale (strain units of the flow Jacobian), not min-max: a clip with no motion must look dark,
+    # not be stretched to full range. Calibrated on synthetic clips only (see B2_DIV_FULL_SCALE).
+    div_mean = div_accum / max(len(frames) - 1, 1)
+    div_u8 = np.clip(div_mean / B2_DIV_FULL_SCALE * 255.0 * (gain / 1.8), 0, 255).astype(np.uint8)
+    div_p99, div_avg, div_max = float(np.percentile(div_mean, 99)), float(div_mean.mean()), float(div_mean.max())
+    div_contrast = div_p99 / max(div_avg, 1e-6)
+    low_signal = div_p99 < B2_LOW_SIGNAL_P99 or div_contrast < B2_LOW_SIGNAL_CONTRAST
+    div_img = cv2.applyColorMap(div_u8, cv2.COLORMAP_TURBO)
+    if low_signal:
+        cv2.putText(div_img, "LOW CONTRAST: motion not clearly above noise", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 3, cv2.LINE_AA)
+        cv2.putText(div_img, "LOW CONTRAST: motion not clearly above noise", (8, 22), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 1, cv2.LINE_AA)
     div_path = out_dir / "parallax_divergence_map.png"
-    cv2.imwrite(str(div_path), cv2.applyColorMap(div_u8, cv2.COLORMAP_TURBO))
+    cv2.imwrite(str(div_path), div_img)
 
     solver_tag = "RAFT-GPU" if use_raft and not raft_note else ("RAFT-GPU/Farneback (GPU out of memory)" if use_raft else "Farneback")
 
@@ -5565,6 +5586,19 @@ def run_b2_optical_flow(
             "title": f"B2 · Optical Flow & Parallax Divergence ({solver_tag})",
             "path": div_path,
             "video_path": h264_flow_vid,
+            "metrics": {
+                "divergence_mean": round(div_avg, 4),
+                "divergence_p99": round(div_p99, 4),
+                "divergence_max": round(div_max, 4),
+                "divergence_contrast": round(div_contrast, 3),
+                "display_full_scale": B2_DIV_FULL_SCALE,
+                "low_signal": bool(low_signal),
+                "method_note": (
+                    "Colour is on a fixed scale (the same value is the same colour in every run), not stretched to the "
+                    f"clip's own maximum. low_signal (a conservative contrast flag, not proof of no motion) is set when the 99th percentile is below {B2_LOW_SIGNAL_P99} or "
+                    f"less than {B2_LOW_SIGNAL_CONTRAST}x the mean; thresholds come from synthetic clips, not real footage."
+                ),
+            },
         }
     ]
     if want_planes and plane_acc is not None and plane_stats:
@@ -6190,12 +6224,13 @@ def run_b6_uncertainty(
     cand_frames: Any = None,
     fps: float = 15.0,
     cancel_check: Callable[[], None] | None = None,
-) -> tuple[list[dict[str, Any]], float, list[float]]:
+) -> tuple[list[dict[str, Any]], float | None, list[float]]:
     out_dir.mkdir(parents=True, exist_ok=True)
     ref_bgr = cv2.imread(str(forensic_ref_path), cv2.IMREAD_COLOR)
     cand_bgr = cv2.imread(str(cand_path), cv2.IMREAD_COLOR)
     if ref_bgr is None or cand_bgr is None:
-        return [], 0.0, []
+        # None, never 0.0: a zero would read as "no unverified edges found" for an input that was never compared.
+        return [], None, []
 
     blended_still, hallucination_ratio = _coherence_frame(ref_bgr, cand_bgr)
     out_path = out_dir / f"coherence_vs_{label}.png"
@@ -7770,6 +7805,8 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                         cancel_check=cancel_cb,
                     )
                 log_note(st.summary())
+                if not b6_res and not any(e["branch"] == "B6_UNCERTAINTY_MAP" for e in branch_errors):
+                    branch_errors.append({"branch": "B6_UNCERTAINTY_MAP", "error": "B6 produced no output (an input image could not be read)"})
                 if b6_res:
                     wanted = {"b1_rpca": "B1_RPCA_vs_Raw", "b3": "B3_Retinex", "b4": "B4_SR", "b5": "B5_WindowSeat"}.get(b6_pick)
                     fell_back = wanted is not None and cand_label != wanted
@@ -8926,10 +8963,51 @@ def api_list_runs() -> dict[str, Any]:
         )
     return {
         "runs": runs,
+        "root_files": _runs_root_files(),
         "total_size_mb": round(total_bytes / (1024**2), 2),
         "max_runs_gb": MAX_RUNS_GB,
         "quota_action": QUOTA_ACTION,
     }
+
+
+# Records the server keeps beside the run workspaces (deletions.log and the like). Only these text types are
+# listed or served, so a --runs-dir pointed at a folder with other files does not publish them.
+RUNS_ROOT_SUFFIXES = frozenset({".log", ".txt", ".json", ".jsonl", ".csv"})
+VIDEO_SUFFIXES = frozenset({".mp4", ".mov", ".m4v", ".mkv", ".webm", ".avi", ".mjpg", ".mjpeg"})
+
+
+def _file_entry(path: Path, rel: str) -> dict[str, Any] | None:
+    try:
+        st = path.stat()
+    except OSError:
+        return None
+    return {
+        "path": rel,
+        "size_bytes": st.st_size,
+        "modified_utc": datetime.fromtimestamp(st.st_mtime, tz=timezone.utc).isoformat(),
+    }
+
+
+def _is_runs_root_file(path: Path) -> bool:
+    return (
+        path.is_file()
+        and not path.is_symlink()
+        and not path.name.startswith(".")
+        and path.suffix.lower() in RUNS_ROOT_SUFFIXES
+    )
+
+
+def _runs_root_files() -> list[dict[str, Any]]:
+    entries = [_file_entry(p, p.name) for p in sorted(RUNS_DIR.iterdir()) if _is_runs_root_file(p)]
+    return [e for e in entries if e]
+
+
+@app.get("/api/runs_root/{name}")
+def api_serve_runs_root_file(name: str) -> FileResponse:
+    target = RUNS_DIR / name
+    if Path(name).name != name or not _is_runs_root_file(target):
+        raise HTTPException(status_code=404, detail="File not found.")
+    return FileResponse(target, headers={"Cache-Control": "no-store"})
 
 
 @app.get("/api/runs/{run_id}/bundle.zip")
@@ -9007,11 +9085,54 @@ def _public_artifact(run_id: str, file_path: str) -> Path:
     return target
 
 
+def _source_file(run_id: str, name: str) -> Path:
+    """The stored source media of a run, for viewing it. `name` is a bare file name inside 00_source."""
+    source_dir = safe_run_dir(run_id) / "00_source"
+    target = (source_dir / name).resolve()
+    if target.parent != source_dir or not target.is_file() or name.startswith(".") or name.endswith(".part"):
+        raise HTTPException(status_code=404, detail="Source file not found.")
+    return target
+
+
 def _video_artifact(run_id: str, path: str) -> Path:
-    target = _public_artifact(run_id, path)
-    if target.suffix.lower() != ".mp4":
+    """A video whose single frames may be decoded: a result video, or the run's own source media."""
+    parts = Path(path).parts
+    if len(parts) == 2 and parts[0] == "00_source":
+        target = _source_file(run_id, parts[1])
+    else:
+        target = _public_artifact(run_id, path)
+    if target.suffix.lower() not in VIDEO_SUFFIXES:
         raise HTTPException(status_code=404, detail="Artifact not found.")
     return target
+
+
+# The two routes below are registered before the generic artifact route, like video_info.
+@app.get("/api/runs/{run_id}/files")
+def api_run_files(run_id: str) -> dict[str, Any]:
+    """Every viewable file of a run: the source media and all artifacts, without internal working files."""
+    run_root = safe_run_dir(run_id)
+    if not run_root.is_dir():
+        raise HTTPException(status_code=404, detail=f"Run workspace '{run_id}' not found.")
+    files: list[dict[str, Any]] = []
+    for dirpath, dirnames, filenames in os.walk(run_root):
+        dirnames[:] = sorted(d for d in dirnames if d not in INTERNAL_ARTIFACT_DIRS and not d.startswith("."))
+        for name in sorted(filenames):
+            if name.startswith(".") or name.endswith(".part"):
+                continue
+            path = Path(dirpath) / name
+            if not path.resolve().is_relative_to(run_root):
+                continue  # a link out of the workspace is not part of it
+            entry = _file_entry(path, path.relative_to(run_root).as_posix())
+            if entry:
+                files.append(entry)
+    return {"run_id": run_id, "files": files}
+
+
+@app.get("/api/runs/{run_id}/source/{name}")
+def api_serve_source(run_id: str, name: str) -> FileResponse:
+    target = _source_file(run_id, name)
+    _acquire_run_use(run_id)
+    return HeldFileResponse(target, headers={"Cache-Control": "no-store"}, run_id=run_id)
 
 
 # Registered before the generic artifact route, which would otherwise take these names for file paths.
@@ -9019,9 +9140,22 @@ def _video_artifact(run_id: str, path: str) -> Path:
 def api_video_info(run_id: str, path: str) -> dict[str, Any]:
     target = _video_artifact(run_id, path)
     try:
-        return VIDEO_FRAMES.info(target)
+        info = VIDEO_FRAMES.info(target)
     except (OSError, ValueError) as exc:
         raise HTTPException(status_code=422, detail=f"Video not readable: {exc}") from exc
+    # Where a time comes from is stated, never assumed (see CLAUDE.md): a source file's OpenCV fps is a demuxer
+    # default for raw MJPEG and wrong for variable-rate files, so only constant-rate files get `index / fps`.
+    info["timing_basis"] = "container_fps"
+    if Path(path).parts[:1] == ("00_source",):
+        if target.suffix.lower() in MJPEG_EXTENSIONS:
+            info["timing_basis"], info["fps"] = "unknown", 0.0
+        else:
+            times = _variable_rate_timestamps(target)
+            if times is not None and len(times) == info["count"]:
+                info["timing_basis"], info["times"] = "pts", [round(t, 6) for t in times]
+            elif times is not None:
+                info["timing_basis"], info["fps"] = "unknown", 0.0
+    return info
 
 
 @app.get("/api/runs/{run_id}/video_frame")

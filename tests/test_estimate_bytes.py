@@ -33,3 +33,12 @@ def test_raw_mjpeg_is_estimated_not_skipped(M, tmp_path):
     assert (w, h) == (128, 96)
     assert need > 0
     assert 8 <= n <= 16  # extrapolated from the mean slice size
+
+
+def test_there_is_no_frame_cap_on_an_import(M, tmp_path):
+    """A clip longer than the old 2000-frame cap is imported whole; only the RAM gate can refuse it."""
+    video = write_video(M, tmp_path / "long.avi", n=2300, fps=30, w=32, h=24)
+    assert M.estimate_decode_bytes(video, 0, 1, None, None)[3] == 2300
+    frames, _info = M.decode_media_frames(video, max_frames=0)
+    assert len(frames) == 2300
+    assert len(M.decode_media_frames(video, max_frames=2100)[0]) == 2100

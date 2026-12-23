@@ -78,7 +78,7 @@ def test_two_videos_can_be_read_at_once_without_mixing(M, h264, tmp_path):
         assert np.array_equal(frame, want[i]), f"frame {i}"
 
 
-def test_the_routes_serve_only_result_videos(M, client, tmp_path):
+def test_the_routes_serve_only_videos_of_the_run(M, client, tmp_path):
     manifest = run_job(client, write_video(M, tmp_path / "c.mp4", 12, 15.0), ["B1_HOMOGRAPHY_RPCA"])
     run_id = manifest["run_id"]
     video = next(a["video_url"] for a in manifest["artifacts"] if a.get("video_url"))
@@ -88,5 +88,8 @@ def test_the_routes_serve_only_result_videos(M, client, tmp_path):
     res = client.get(f"/api/runs/{run_id}/video_frame", params={"path": rel, "index": 11})
     assert res.status_code == 200 and res.headers["content-type"] == "image/png"
     assert client.get(f"/api/runs/{run_id}/video_frame", params={"path": rel, "index": 12}).status_code == 404
-    for bad in ["00_source/c.mp4", "../../etc/passwd", "manifest.json", "nope.mp4"]:
+    # The stored source can be viewed (Historic Viewer), but the artifact route still refuses to hand it out.
+    assert client.get(f"/api/runs/{run_id}/video_frame", params={"path": "00_source/c.mp4", "index": 0}).status_code == 200
+    assert client.get(f"/api/runs/{run_id}/00_source/c.mp4").status_code == 404
+    for bad in ["00_source/nope.mp4", "../../etc/passwd", "manifest.json", "nope.mp4"]:
         assert client.get(f"/api/runs/{run_id}/video_frame", params={"path": bad, "index": 0}).status_code == 404, bad

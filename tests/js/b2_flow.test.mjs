@@ -43,16 +43,43 @@ test('a single-scale step cannot find 6 px (why the pyramid is needed)', () => {
   assert.ok(Math.abs(v[v.length >> 1] - 6) > 1.5);
 });
 
-test('the B2 map peaks along the shear boundary (du/dy), not inside the moving halves', () => {
+test('the B2 map is strongest along the shear boundary (du/dy), not inside the moving halves', () => {
   const ctx = loadWorker();
   const [f0, f1] = pair();
-  const { summaryData } = ctx.computeOpticalFlowDivergence([f0, f1], W, H, 1);
-  const peak = ctx.colormapTurbo(0.65);
-  const rows = new Set();
-  for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-    const o = (y * W + x) * 4;
-    if (summaryData[o] === peak[0] && summaryData[o + 1] === peak[1] && summaryData[o + 2] === peak[2]) rows.add(y);
-  }
-  assert.ok(rows.size > 0, 'no maximum found');
-  for (const y of rows) assert.ok(Math.abs(y - H / 2) <= 5, `maximum at row ${y}, boundary is row ${H / 2}`);
+  const { summaryData } = ctx.computeOpticalFlowDivergence([f0, f1], W, H, 0.09);  // about 10 units of strain = full scale
+  const level = new Map();
+  for (let k = 0; k <= 1000; k++) { const c = ctx.colormapTurbo(k / 1000); level.set(c[0] * 65536 + c[1] * 256 + c[2], k / 1000); }
+  const rowMean = (y0, y1) => {
+    let sum = 0, cnt = 0;
+    for (let y = y0; y < y1; y++) for (let x = 12; x < W - 12; x++) {
+      const o = (y * W + x) * 4, v = level.get(summaryData[o] * 65536 + summaryData[o + 1] * 256 + summaryData[o + 2]);
+      if (v !== undefined) { sum += v; cnt++; }
+    }
+    return sum / cnt;
+  };
+  const boundary = rowMean(H / 2 - 4, H / 2 + 4), top = rowMean(14, 26), bottom = rowMean(54, 66);
+  assert.ok(boundary > 1.4 * top && boundary > 1.4 * bottom, `boundary ${boundary}, top ${top}, bottom ${bottom}`);
+});
+
+// Audit R-03: the map is on a fixed scale, so a clip with no motion is dark and says so.
+test('a static noisy clip is flagged low contrast and a clear shear is not; the scale does not follow the clip', () => {
+  const ctx = loadWorker();
+  const [f0, f1] = pair();
+  const moving = ctx.computeOpticalFlowDivergence([f0, f1], W, H, 1.8);
+  assert.equal(moving.stats.low_signal, false);
+  let seed = 5;
+  const noisy = () => {
+    const f = new Float32Array(W * H * 3);
+    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
+      seed = (seed * 1664525 + 1013904223) >>> 0;
+      const v = tex(x, y) + 4 * (seed / 4294967296 - 0.5);
+      const i = (y * W + x) * 3; f[i] = f[i + 1] = f[i + 2] = v;
+    }
+    return f;
+  };
+  const still = ctx.computeOpticalFlowDivergence([noisy(), noisy(), noisy()], W, H, 1.8);
+  assert.equal(still.stats.low_signal, true);
+  assert.ok(still.stats.divergence_p99 < moving.stats.divergence_p99);
+  const level = (d) => { let m = 0; for (let i = 0; i < d.length; i += 4) m += d[i] + d[i + 1] + d[i + 2]; return m / (d.length / 4); };
+  assert.notEqual(level(still.summaryData), level(moving.summaryData));  // not both stretched to the same range
 });

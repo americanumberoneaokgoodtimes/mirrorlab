@@ -40,7 +40,7 @@
    "still": "9e9bbee99cf0d74dcd1bf9381c680a21f844bd0784eec372deec72e45869e07e",
    "frames": "c4a11b6f1c859f0c7d91c07696bbbfc287f24799d4aa0fd1265f85fbe17ed999",
    "count": 12,
-   "metrics": "ee4bb66dacc6e7f5670b79f28a8f56335faaf514d06a9e51c44af5ddc753d286"
+   "metrics": "e20c436eafa6b3f29269b0ac065a6686003621ebf1b6da2d4bf1ad80c3f15f8a"
   },
   "b3_retinex": {
    "still": "7fb78e7d5a7c8c874631057749b5937b5d8ddcdb5dcfb9f597838c0f959ae0a0",
@@ -138,7 +138,7 @@
    "still": "9e9bbee99cf0d74dcd1bf9381c680a21f844bd0784eec372deec72e45869e07e",
    "frames": "3e65379d26d99569b2fb8f856ae3a26f6fc1fca4b911a0c9da438d327ed3406c",
    "count": 60,
-   "metrics": "ee4bb66dacc6e7f5670b79f28a8f56335faaf514d06a9e51c44af5ddc753d286"
+   "metrics": "f785bdcf6482893749a047e946386b4cd44ce3554bfe3c95bf382f27b85789ab"
   },
   "b3_retinex": {
    "still": "81994551395faee397d6c2558b0c546cc77bde38ba37c859482ee822ba47172e",
@@ -236,7 +236,7 @@
    "still": "9e9bbee99cf0d74dcd1bf9381c680a21f844bd0784eec372deec72e45869e07e",
    "frames": "fd56b4c67c65fa5cca9cc0226b9503e8c52a1c0eee45b38b536dd6a7646bb452",
    "count": 61,
-   "metrics": "ee4bb66dacc6e7f5670b79f28a8f56335faaf514d06a9e51c44af5ddc753d286"
+   "metrics": "4c5dd5935dd387ff69ce5850013ab7d86cac25c1772040fbba6bacdec68b3983"
   },
   "b3_retinex": {
    "still": "7612c964a4323f57bf252e11b132e0015b7e8d3e12e4e49acaf1ffa337d0025e",
@@ -334,7 +334,7 @@
    "still": "9e9bbee99cf0d74dcd1bf9381c680a21f844bd0784eec372deec72e45869e07e",
    "frames": "88cd480e3b7a59b3cf388269205044ebe92ebedb287ca02fd73b7c9427be40eb",
    "count": 90,
-   "metrics": "ee4bb66dacc6e7f5670b79f28a8f56335faaf514d06a9e51c44af5ddc753d286"
+   "metrics": "e096a86577493f4cda6ed9d64bb306f2a7e72312ca1e08f2c353deb6fda6b669"
   },
   "b3_retinex": {
    "still": "367a7f4196cca088f7210e856051c94073fb152394a4ca3e1f0d1bd0d8fec4a4",

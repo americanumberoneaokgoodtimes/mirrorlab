@@ -1,0 +1,171 @@
+# MirrorLab 0.9.3: Third Field-Readiness Audit and Remediation Tracker
+
+Audit date: 2026-12-22. Auditor: Claude (Sonnet 5.5). Branch `audit-fixes`, HEAD `debe5a8` plus an uncommitted working tree
+(6 modified, 4 untracked files). Follows `2026-12-16-GINGER_AUDIT-Claude.md` (G-) and `2026-12-20-GINGER_AUDIT-Claude.md` (N-).
+This file uses the prefix **R-**. No code was changed by this audit; the only file written is this tracker.
+
+## 1. Scope, method and limits
+
+**Read in this pass:** the uncommitted diff (`MirrorLab.py` +101, `index.html` +392: history viewer, run-file and source routes,
+frame viewer), the Python bodies of B2, B4, B6, B7, B8, B10, B11, B12, and the B6 / manifest / composite section of `execute_job`.
+
+**Not read in this pass:** B1 internals, B3, B5, B9, `estimate_ghost`, `decode_media_frames`, `gpu/`, and most of the 12.8k-line
+page (import modal, comparator, report, `CV_WORKER_SOURCE`). Their status rests on the passing tests and the two earlier audits.
+Neither source file has been read line by line by any audit so far. **This is not a proof of correctness.**
+
+**Evidence tags:** [R] reproduced by running code. [C] confirmed by reading code. [S] suspected, reproduce first.
+**Severity:** P0 wrong or altered evidence, data loss, dead tool. P1 forensic validity, provenance, or a job the user cannot
+control. P2 functional bug or robustness. P3 polish and performance.
+
+## 2. What was executed
+
+| Check | Result |
+|---|---|
+| `python -m py_compile MirrorLab.py` | passes |
+| `node --check` on the extracted page script | passes |
+| `node --test --test-timeout=300000 tests/js/` | **314 of 314 pass** |
+| `OPENBLAS_CORETYPE=ARMV8 /usr/bin/python -m pytest tests -q -p no:cacheprovider` | runs to 100%, no `F` / `E` in the output (the quiet flags suppressed the summary line, so no count) |
+| Server running at audit start | none |
+| Host disk | 32 GB free of 936 GB (97% used); `runs/` holds 2.2 GB in 10 runs |
+
+**Still not executed anywhere:** WebGPU, live capture, a touch device, RAFT, Retinexformer, WindowSeat weights, any real footage.
+B8 and B9 thresholds were tuned on synthetic clips only.
+
+## 3. Summary
+
+| ID | Sev | Ev | Title | Status |
+|---|---|---|---|---|
+| R-01 | P1 | C | History viewer prints times as `index / fps`, and `video_info` reports OpenCV's fps (a demuxer default for VFR and raw MJPEG) | **Fixed** 2026-12-22 |
+| R-02 | P1 | C | `run_b6_uncertainty` returns a measured `0.0` when an input image cannot be read (the G-05 false zero, still reachable) | **Fixed** 2026-12-22 |
+| R-03 | P1 | C | B2 divergence map is min-max normalised per run: noise-only clips are stretched into a convincing map; no absolute metric | **Fixed** 2026-12-22 |
+| R-04 | P2 | C | B4 blends a clip-wide median into every frame (40%) and sharpens; a moving reflection can be attenuated; the method is not stated in the artifact | Open |
+| R-05 | P2 | C | B10 amplifies noise as readily as motion; the metric has no noise-floor reference | Open |
+| R-06 | P2 | C | History viewer decodes server frames at 960 px wide and does not say so; with a token it buffers whole source files in RAM | Open |
+| R-07 | P1 | C | The viewer rework is uncommitted again and nothing has ever been pushed off the device (disk at 97%) | Open |
+| R-08 | P2 | S | The frame cap was removed (`MAX_ANALYSIS_FRAMES = 2**31 - 1`); for raw MJPEG with no frame count the RAM gate assumes 2000 frames while decoding may go to 10000 | Open, reproduce first |
+| R-09 | P3 | C | B7 stretches each frame independently (flicker between frames); metrics record only mode and boost | Open |
+| R-10 | P3 | C | Docs and test ergonomics (line counts, stale plan status column, 10+ minute full pytest run with no slow marker) | Open |
+
+Carried over unchanged: N-16 (one unexplained B1 video hash), G-17 (plan tasks T15, T19, T20, T22 to T39 never verified),
+the `b1_lambda` default (needs your decision), ed25519 seal (needs your decision), browser engine with thousands of frames,
+tab memory 585 MB against a 400 MB target.
+
+## 4. Tasks
+
+### R-01 (P1 [C]): History viewer shows invented times
+**Where:** `index.html` `hvFrameViewer` label: `(n / info.fps).toFixed(2) s`. `VideoFrameServer` (`MirrorLab.py` about 2361 to 2411) returns
+`fps` from `cap.get(cv2.CAP_PROP_FPS)` and no per-frame timestamps.
+**Problem:** CLAUDE.md states that times for variable-frame-rate sources come from file timestamps (`_variable_rate_timestamps`) and that
+a time is never `index / fps` in Python, and that OpenCV's 25 fps for raw MJPEG is a demuxer default, not file metadata. The new viewer
+does both. An examiner reading "frame 412, 16.48 s" off a VFR phone clip or a `.mjpg` file gets a time the file does not contain.
+**Fix:** `video_info` returns `timing_basis` (`pts`, `container_fps`, `unknown`) and, for `pts`, a `times` array (or a route
+`/video_frame_time`); the page prints "frame n / N" only, adding a time when the basis is `pts` or `container`, and says "time not
+recorded in file" otherwise. Reuse `_variable_rate_timestamps`.
+**Test:** VFR clip fixture from `tests/test_variable_frame_rate.py`: `video_info` carries `timing_basis: "pts"`; a raw MJPEG gives
+`unknown` and the page label has no seconds.
+- [x] Backend fields. [x] Page label. [x] Tests. [x] CHANGELOG.
+
+### R-02 (P1 [C]): False `0.0` from B6 when an image cannot be read
+**Where:** `run_b6_uncertainty`: `if ref_bgr is None or cand_bgr is None: return [], 0.0, []`. `execute_job` guards exceptions with
+`guarded(..., ([], None, []), ...)` but this path does not raise, so `hallucination_ratio = 0.0` is written to
+`manifest.metrics.unverified_edge_fraction` with no artifact behind it.
+**Problem:** this is exactly the defect G-05 closed for "B6 did not run". A damaged or missing reference PNG reads as "no unverified
+edges found".
+**Fix:** return `None` in the first slot (`return [], None, []`); in `execute_job` add a `branch_errors` entry when B6 was requested
+and produced no artifact.
+**Test:** point B6 at a non-image file; assert `metrics["unverified_edge_fraction"] is None` and `branch_errors` names B6.
+- [x] Fix. [x] Branch error. [x] Test.
+
+### R-03 (P1 [C]): B2 divergence map cannot show "nothing here"
+**Where:** `run_b2_optical_flow`: `cv2.normalize(div_accum / n, None, 0, 255, NORM_MINMAX)` then `* gain * 0.7`, colour-mapped.
+**Problem:** whatever the flow field is, even Farneback noise on a static, perfectly flat scene, is rescaled to the full 0 to 255 range.
+The flow video has a smoothed global scale (good), but the still that goes into reports and the contact sheet has no absolute
+reference, and the artifact `metrics` carry no flow magnitude at all. A viewer sees structure either way. This is a false-positive
+generator in a tool whose output is read as evidence.
+**Fix:** normalise against a fixed physical scale (pixels of divergence per pair), write `max`, `p99` and `mean` of the divergence and
+of the flow magnitude into `metrics`, and when p99 is below the Farneback noise floor measured on the same clip (flow between a
+frame and a copy of itself with the clip's own noise level) stamp the image "below noise floor". Mirror in the browser engine (parity
+note in `BRANCH_METHODS_*`).
+**Test:** static clip with noise: output carries the below-floor marker; moving-plane clip: it does not, and the metrics scale with the
+imposed motion.
+- [x] Python. [x] Browser engine (page-level `computeOpticalFlowDivergence`). [x] Metrics. [x] Tests. Done differently from the plan: a fixed display scale plus a contrast flag, not a self-measured noise floor; thresholds are calibrated on synthetic clips only, and the flag can also fire on a strongly noisy clip with weak motion.
+
+### R-04 (P2 [C]): B4 blends a clip-wide median into every frame
+**Where:** `run_b4_multiframe_sr`: `fused_bg` is the median over up to 45 frames spread across the whole clip; each output frame is
+`0.60 * local_median + 0.40 * fused_bg`, then upscaled, bilateral-filtered and unsharp-masked.
+**Problem:** anything that exists in fewer than half of the sampled frames (a person walking through a reflection, a moving light) is
+pulled toward the background in every frame, so B4 can weaken the very reflection an examiner is looking for; the unsharp mask adds
+edge contrast that is not in the source. The branch is tiered FORENSIC and the title says "Temporal Restoration"; `metrics` hold only
+`compute` and `reproducible`. The method is documented in a code comment and `CLAUDE.md`, not in the artifact.
+**Fix:** put the recipe (weights, window, number of background samples, sharpen amount, "pixels are not recovered detail") into
+`metrics.method_note` in both engines, and make the background weight a parameter (default unchanged, so forensic results do not
+move without your decision). Consider moving B4 to tier `ENHANCEMENT`.
+- [ ] Method note. [ ] Parameter `b4_bg_weight` (range-checked). [ ] Tier decision (yours).
+
+### R-05 (P2 [C]): B10 amplifies noise and signal alike
+**Where:** `run_b10_temporal_amp`: gain 2 to 20, `tanh` soft limit; metric `mean_temporal_energy` only.
+**Problem:** with gain 20 sensor noise and H.264 flicker become visible "micro-motion". Nothing records how much of the energy is
+noise, so two clips cannot be compared and a quiet clip looks active.
+**Fix:** measure the energy of a high-frequency reference (the `high` band on a region or the whole frame) and record
+`noise_floor_energy` and `energy_over_floor`; note in `metrics` that gain is applied to noise too.
+- [ ] Metric. [ ] Note. [ ] Both engines. [ ] Test.
+
+### R-06 (P2 [C]): History viewer: unstated downscale and buffering
+**Where:** `hvFrameViewer` requests `video_frame?...&w=960`; `hvAssetUrl` calls `fetchProtectedAssetBlobUrl` for every image and video.
+**Problem:** (a) the examiner looks at a 960 px frame without being told; zoom judgements on a 1080p or 4K source are made on a
+resampled image. (b) with `--api-token` a video tile downloads the whole file into a blob (a source can be 2 GB). The code defers
+this to "on request", which is the right call, but there is no size warning before it.
+**Fix:** label "decoded at 960 px, not the original pixels" with a "full size" link (`w=0` or native); before a token fetch show the
+size from `/api/runs/{id}/files` and confirm above a threshold (for example 200 MB).
+- [ ] Label and native option. [ ] Size confirmation. [ ] Test (`history_viewer.test.mjs`).
+
+### R-07 (P1 [C]): Work exists only on this phone
+`git status`: `CHANGELOG.md`, `CLAUDE.md`, `MirrorLab.py`, `index.html`, `tests/test_estimate_bytes.py`, `tests/test_video_frames.py` modified;
+`tests/js/header_collapse.test.mjs`, `tests/js/history_viewer.test.mjs`, `tests/test_history_viewer.py` untracked. The last push was
+`07f3c04`; six later commits exist only locally.
+- [ ] You decide: commit the viewer work (suites are green: 314 JS tests, pytest clean) and push to a remote.
+
+### R-08 (P2 [S]): Removed frame cap and the RAM gate on unknown-length streams
+**Where:** `MAX_ANALYSIS_FRAMES = 2**31 - 1` (`MirrorLab.py:241`), `UNKNOWN_CLIP_FRAMES = 2000`, `MAX_UNREPORTED_STREAM_FRAMES = 10000`,
+`estimate_decode_bytes`.
+**Problem:** the Pydantic bound `le=MAX_ANALYSIS_FRAMES` no longer validates anything. For a raw MJPEG with no index the estimate uses
+2000 frames (after a probe attempt) while the decode loop is allowed up to 10000, so the gate can understate memory five-fold. The
+decoder records a disclosure when it hits the 10000 cap, which is correct, but the refusal comes after the allocation, not before.
+**Reproduce first:** a 6000-frame raw MJPEG at 1080p; compare the gate's estimate with `MemoryMonitor` peak.
+**Fix (if confirmed):** have `_probe_dims_fallback` count frames by scanning for JPEG markers (cheap, streaming), or make the gate treat
+unknown length as `MAX_UNREPORTED_STREAM_FRAMES`. Give request models a sane upper bound again (for example 1,000,000).
+- [ ] Reproduce. [ ] Fix. [ ] Test.
+
+### R-09 (P3 [C]): B7 per-frame stretch
+`_spectral_chroma_frame` is applied per frame, so statistics (and therefore colours) can change between frames. Record the per-frame
+scale factors or use clip-level statistics. Metrics add `stretch: per_frame|clip`.
+- [ ] Decide. [ ] Implement.
+
+### R-10 (P3 [C]): Documentation and test ergonomics
+- `CLAUDE.md` says `index.html` about 12.4k lines and `MirrorLab.py` about 9.1k; both are now 12.9k and 9.3k.
+- The 2026-12-14 plan's status column is still all `[ ]` (G-16, N-13).
+- The full pytest run takes over 10 minutes on this device and `-q` hides the count; add a `slow` marker, a `tests/README.md` line for the
+  quick subset, and use `-q` without the second `-q`.
+- [ ] Update. [ ] Marker.
+
+## 5. Ordered work plan
+
+1. **Protect the work:** R-07 (needs your decision on commit and push).
+2. **Stop false or invented values:** R-02, R-01, R-03 (all small, all P1).
+3. **Say what the enhancements do:** R-04, R-05, R-09, then R-06.
+4. **Check the gate:** R-08 (reproduce first).
+5. **Housekeeping:** R-10.
+6. Then the carry-over list: real-footage validation of B8 and B9, an Android Chrome run-through including WebGPU, the model branches, the
+   `b1_lambda` and signature decisions, and a known-answer end-to-end test sealed and verified by an independent tool.
+
+## 6. Verification checklist for every change
+
+```
+python -m py_compile MirrorLab.py
+# extract the page script, then: node --check page.js
+node --test --test-timeout=300000 tests/js/
+OPENBLAS_CORETYPE=ARMV8 /usr/bin/python -m pytest tests -p no:cacheprovider
+sh tailwind/rebuild.sh        # after adding utility classes
+```
+Run the determinism check (same job twice, compare `sha256` / `video_sha256`) after any change to a branch, the scheduler or the encoder.
+Update `CHANGELOG.md` and keep `APP_VERSION` in sync. Do not run the full suites while a user job is active on the same device.
