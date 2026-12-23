@@ -149,6 +149,21 @@ scale factors or use clip-level statistics. Metrics add `stretch: per_frame|clip
   quick subset, and use `-q` without the second `-q`.
 - [x] Line counts and README note. [ ] `slow` marker not added; the 2026-12-14 plan status column is still stale.
 
+## 4a. Real-footage validation (2026-12-23)
+
+First test on real footage, using the public S2R-Bench dataset (method and scripts in `docs/validation/`). Six 4K clips of a hand-held camera
+filmed through glass, each with a ground-truth reflection-free video.
+
+| ID | Sev | Ev | Finding | Status |
+|---|---|---|---|---|
+| V-01 | P1 | R | B1 uses frames it could not register, unaligned, without a warning (ORB registered 8 of 47 frames on `DSC_0006`; `warnings` was empty, `separation_meaningful` true) | **Fixed** 2026-12-23: `registration_fraction`, `unregistered_frame_indices`, `unregistered_displaced_*`, and a manifest warning when more than 10% of frames failed to register and are displaced from the reference (a static camera, a flat window or a small moving overlay stays quiet: an earlier version warned on those and was narrowed). Re-run on the real clip: warning names frames 9 to 47. Outputs are unchanged (the frames are still used, now disclosed). Tests: `tests/test_audit_r.py` |
+| V-02 | P2 | C | The browser engine's stabiliser only searches ±10 px of translation (no homography); a moving camera is silently out of range | Open (G-17 T22): add a "search bound reached" count and warning |
+| V-03 | P2 | R | These clips cannot validate reflection removal: the camera moves through a scene with depth, and the reflection is very weak (raw frame vs ground truth ZNCC 0.997) | Limitation of the dataset, not a defect. A useful test set needs a fixed camera and glass with a strong reflection, with a ground-truth transmission frame |
+| V-04 | info | R | B8 automatic detection on 12 real clips: no usable offset in 11, one ambiguous candidate that writes no output; no false confident detection | Negative control only; no clip had a real ghost, so the true-positive side of B8 and all of B9 are still unvalidated on real footage |
+
+Also observed on `DSC_0006`: B1 median and mean of a panning clip look plausible at a glance (banded chairs, smeared curtain) but are wrong. The new
+warning is the only thing that tells an examiner so; any future "separation meaningful" claim should depend on registration as well.
+
 ## 5. Ordered work plan
 
 1. **Protect the work:** R-07 (needs your decision on commit and push).
@@ -172,7 +187,7 @@ enhancement says what it does. Each can be reversed by asking.
 | `b1_lambda` default | **Keep the current default.** | It changes B1 results; a better value can only be chosen against real footage with known ground truth, which does not exist here yet. |
 | Seal: HMAC or ed25519 | **Keep HMAC** (`MIRRORLAB_SEAL_KEY`). Add ed25519 only when a third party who must not hold the secret needs to verify. | Public-key signing needs a key-distribution decision that depends on who your examiners and reviewers are. Until then, write the logged `manifest_sha256` into the case notes; that covers a rewritten archive. |
 
-What still cannot be decided from here: validating the B8 and B9 thresholds on real footage, and an Android Chrome and WebGPU run-through.
+What still cannot be decided from here: validating the B8 (true positives) and B9 thresholds on real footage with a fixed camera and a strong reflection, and an Android Chrome and WebGPU run-through.
 
 ## 6. Verification checklist for every change
 

@@ -4376,6 +4376,9 @@ def _spd_solve_packed(gram: np.ndarray, reg: np.ndarray, rhs: np.ndarray, k: int
 
 B1_MAX_RANK = 6
 B1_IRLS_ITERS = 8  # robust refit iterations (Huber weights) of the full-resolution spatial basis
+B1_REG_WARN_FRACTION = 0.9  # B1 warns when more than 1 - this share of frames failed to register and have moved (audit V-01)
+B1_REG_CHANGED_LEVELS = 8  # an unregistered frame is 'displaced' when more than B1_REG_CHANGED_FRACTION of its blurred
+B1_REG_CHANGED_FRACTION = 0.35  # pixels differ from the reference's by more than this many levels (camera motion, not an overlay)
 B1_MIN_SEPARATION_FRAMES = 8  # below this a low-rank / sparse split is not meaningful
 B1_RESIDUAL_LABEL = "sparse residual (reflections and moving objects)"
 B1_MAX_ANCHORS = 160
@@ -4477,6 +4480,8 @@ class _B1Aligner:
         self.sketch: np.ndarray | None = None
         self.sharpness: list[tuple[float, int]] = []
         self.orb_ok = 0
+        self.orb_failed: list[int] = []  # frames (in clip order) that fell back to the identity transform
+        self.orb_failed_moved: list[int] = []  # of those, the ones that measurably differ in position from the reference
         self.ecc_ok = 0
         self.ecc_corr_px = 0.0
         self._tls = threading.local()  # ORB/BFMatcher are not shared between worker threads
@@ -4505,6 +4510,7 @@ class _B1Aligner:
             mask = build_quad_mask(fh, fw, quad, erode_px=4) if self.mask_outside else None
         if mask is not None and mask.shape[:2] != gray.shape[:2]:
             mask = cv2.resize(mask, (gray.shape[1], gray.shape[0]), interpolation=cv2.INTER_NEAREST)
+        self.ref_gray = gray
         self.ref_kp, self.ref_des = self.orb.detectAndCompute(gray, mask)
         if self.anchor != "interior" and len(self.ref_kp) < 10:
             # Nothing to hold on to around the glass (a flat wall): fall back to the glass interior, as before.
@@ -4597,15 +4603,28 @@ class _B1Aligner:
             )
             if self.subpixel:
                 self.ref_small = self._ecc_small(warped)
-            self._fanout((warped, False, None))
+            self._fanout((warped, False, None, False))
             return
         # Later frames are aligned on the worker pool (independent given the reference) and
         # fanned out in their original order.
         for res in self.pool.submit(self._align_one, frame):
             self._fanout(res)
 
-    def _align_one(self, frame: np.ndarray) -> tuple[np.ndarray, bool, float | None]:
+    def _moved_without_registration(self, frame: np.ndarray) -> bool:
+        """For a frame ORB could not register: has most of the picture changed against the reference at zero shift?
+        A static camera and a featureless window fail ORB too, and for them the identity transform is right; a
+        moving reflection or object changes only part of the frame. Camera motion (or unrelated content) changes
+        most of it, and using such a frame unaligned is what smears the mean, median and RPCA outputs."""
+        try:
+            a = cv2.GaussianBlur(self.ref_gray.astype(np.float32), (0, 0), 2.0)
+            b = cv2.GaussianBlur(self._orb_gray(frame).astype(np.float32), (0, 0), 2.0)
+        except cv2.error:
+            return False
+        return float(np.mean(np.abs(a - b) > B1_REG_CHANGED_LEVELS)) > B1_REG_CHANGED_FRACTION
+
+    def _align_one(self, frame: np.ndarray) -> tuple[np.ndarray, bool, float | None, bool]:
         H_f2r, orb_ok = self._orb_homography(frame)
+        moved = (not orb_ok) and self._moved_without_registration(frame)
         H = self.H_init @ H_f2r
         size = self.rect
         warped = cv2.warpPerspective(frame, H, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE)
@@ -4617,11 +4636,15 @@ class _B1Aligner:
                 warped = cv2.warpPerspective(
                     frame, np.linalg.inv(W) @ H, size, flags=cv2.INTER_LINEAR, borderMode=cv2.BORDER_REPLICATE
                 )
-        return warped, orb_ok, ecc_px
+        return warped, orb_ok, ecc_px, moved
 
-    def _fanout(self, res: tuple[np.ndarray, bool, float | None]) -> None:
-        warped, orb_ok, ecc_px = res
+    def _fanout(self, res: tuple[np.ndarray, bool, float | None, bool]) -> None:
+        warped, orb_ok, ecc_px, moved = res
         self.orb_ok += int(orb_ok)
+        if not orb_ok and self.count > 0:  # frame 0 is the reference itself
+            self.orb_failed.append(self.count)
+            if moved:
+                self.orb_failed_moved.append(self.count)
         if ecc_px is not None:
             self.ecc_ok += 1
             self.ecc_corr_px += ecc_px
@@ -4983,7 +5006,25 @@ def run_b1_homography_rpca(
         "subpixel_refined_frames": aligner.ecc_ok,
         "mean_subpixel_correction_px": round(aligner.ecc_corr_px / max(1, aligner.ecc_ok), 3),
         "frame_store": stab.backend,
+        "registration_fraction": round(aligner.orb_ok / max(1, T_n - 1), 4),
+        "unregistered_frame_count": len(aligner.orb_failed),
+        "unregistered_frame_indices": aligner.orb_failed[:500],
+        "unregistered_displaced_count": len(aligner.orb_failed_moved),
+        "unregistered_displaced_indices": aligner.orb_failed_moved[:500],
     }
+    reg_warning: str | None = None
+    if T_n > 1 and len(aligner.orb_failed_moved) > (1.0 - B1_REG_WARN_FRACTION) * (T_n - 1):
+        reg_warning = (
+            f"B1 could not register {len(aligner.orb_failed)} of {T_n - 1} frames to the reference (ORB found too few "
+            f"consistent matches), and {len(aligner.orb_failed_moved)} of them are displaced from it. They were used as "
+            "they are, with no alignment, in the mean, median and RPCA outputs, so those outputs are smeared or ghosted "
+            "and must not be read as evidence. B1 aligns on one plane: a moving camera in a scene with depth cannot be "
+            "stabilised this way."
+        )
+        align_metrics["registration_warning"] = reg_warning
+        say(f"WARNING: {reg_warning}")
+        if warnings is not None:
+            warnings.append(reg_warning)
     say(
         f"B1 aligned {T_n} frames into a {rect_w}x{rect_h} ROI: ORB registered {aligner.orb_ok}/{max(0, T_n - 1)}, "
         + (
