@@ -4,6 +4,7 @@ The audit's findings these tests pin: blurred and textured scenes without a ghos
 real ghosts were missed on blurred scenes, the sign of the offset was lost ((-12, 6) came back (12, -6)),
 and B8 auto mode applied a filter and reported auto_detected true with no evidence."""
 
+import functools
 import json
 import shutil
 import subprocess
@@ -233,7 +234,10 @@ def test_job_manifest_records_a_skipped_b8_and_a_manual_one(M, client, tmp_path)
 
 # ---- engine parity ----------------------------------------------------------------------------------
 
+@functools.lru_cache(maxsize=1)
 def node_dump():
+    """The browser engine's fixtures, offsets and sign test (one Node run, about 15 s; the output is deterministic, so the
+    three tests that read it share it)."""
     node = shutil.which("node")
     if node is None:
         pytest.skip("node is not installed")

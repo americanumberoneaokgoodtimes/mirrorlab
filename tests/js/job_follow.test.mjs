@@ -18,7 +18,7 @@ function page() {
   });
   const ctx = loadPage('runPipelineOnPythonBackend', 'rememberActiveJob', 'forgetActiveJob', 'recalledActiveJob',
     'cancelRemoteJob', 'httpErrorText', 'watchRemoteJob', 'resumeServerJobs', 'ACTIVE_JOB_KEY', 'OFFLINE_LIMIT_MS', 'assertSameSource',
-    'backendTrimRange');
+    'backendTrimRange', 'readCaseFields');
   const store = new Map();
   const logs = [];
   const toasts = [];

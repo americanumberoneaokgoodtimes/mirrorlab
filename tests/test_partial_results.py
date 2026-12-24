@@ -67,3 +67,23 @@ def test_contact_sheet_header_band_names_the_evidence(M, tmp_path):
     assert tuple(arr[2, 2]) == (24, 32, 46)  # the band colour, left of the first character
     assert arr[0:70, 0:400].std() > 5  # and there is text on it
     assert tuple(arr[2, b.width - 3]) == (24, 32, 46)
+
+
+def test_case_and_examiner_are_recorded_in_the_sealed_manifest_and_cleaned(M, client, tmp_path):
+    from conftest import run_job, write_video
+    video = write_video(M, tmp_path / "c.avi", 8, 10)
+    man = run_job(client, video, ["B1_HOMOGRAPHY_RPCA"], case_id="  2026-0142\n(rev 2)\t ", examiner="A. Examiner\x00")
+    assert man["case"] == {"case_id": "2026-0142 (rev 2)", "examiner": "A. Examiner"}
+    bare = run_job(client, video, ["B1_HOMOGRAPHY_RPCA"])
+    assert bare["case"] == {"case_id": None, "examiner": None}
+    blank = run_job(client, video, ["B1_HOMOGRAPHY_RPCA"], case_id="   ", examiner="")
+    assert blank["case"] == {"case_id": None, "examiner": None}
+
+
+def test_case_text_over_the_limit_is_refused_not_truncated(M, client, tmp_path):
+    from conftest import write_video
+    video = write_video(M, tmp_path / "c.avi", 8, 10)
+    with video.open("rb") as fh:
+        a = client.post("/api/analyze", files={"file": (video.name, fh, "application/octet-stream")}).json()
+    res = client.post("/api/run", json={"run_id": a["run_id"], "roi_quad": a["analysis"]["roi_quad"], "branches": ["B1_HOMOGRAPHY_RPCA"], "case_id": "x" * 121})
+    assert res.status_code == 422

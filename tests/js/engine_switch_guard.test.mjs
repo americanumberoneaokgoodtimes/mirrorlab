@@ -80,3 +80,20 @@ test('typing in the API URL does not drop the run id; committing a different URL
   assert.doesNotMatch(fnBody(onInput), /pythonRunId = null/);
   assert.match(fnBody(onChange), /pythonRunId = null/);
 });
+
+test('readCaseFields cleans the typed case number and examiner the way the server does (plan task 37)', async () => {
+  const { loadPage } = await import('./harness.mjs');
+  const ctx = loadPage('readCaseFields');
+  const els = { 'case-id-input': { value: '  2026-0142\n(rev 2)\t ' }, 'examiner-input': { value: 'A. Examiner\u0000' } };
+  ctx.$ = (id) => els[id];
+  assert.deepEqual({ ...ctx.readCaseFields() }, { case_id: '2026-0142 (rev 2)', examiner: 'A. Examiner' });
+  els['case-id-input'].value = '   '; els['examiner-input'].value = '';
+  assert.deepEqual({ ...ctx.readCaseFields() }, { case_id: null, examiner: null });
+  els['case-id-input'].value = 'x'.repeat(300);
+  assert.equal(ctx.readCaseFields().case_id.length, 120);
+  // the browser manifest, the contact sheet and the report all carry it
+  assert.match(page, /case: caseInfo,\n\s+analysis_resolution/);
+  assert.match(page, /Case \$\{caseInfo\.case_id \|\| 'not recorded'\} · Examiner/);
+  assert.match(page, /\['Case number', d\.case\.case_id \|\| 'not recorded'\]/);
+  assert.match(page, /case: man\.case \|\| null,/);
+});

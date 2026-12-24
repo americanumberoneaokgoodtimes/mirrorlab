@@ -528,6 +528,12 @@
           </div>
         </div>
 
+        <!-- Case and examiner: recorded in the manifest, the contact sheet and the report; never used by an analysis -->
+        <div class="flex gap-2">
+          <input id="case-id-input" type="text" maxlength="120" placeholder="Case number (optional)" aria-label="Case number" class="w-full px-2.5 py-1.5 rounded-lg bg-lab-850 border border-lab-700 text-xs text-slate-200" />
+          <input id="examiner-input" type="text" maxlength="120" placeholder="Examiner (optional)" aria-label="Examiner" class="w-full px-2.5 py-1.5 rounded-lg bg-lab-850 border border-lab-700 text-xs text-slate-200" />
+        </div>
+
         <!-- Run / Cancel Buttons & Live Progress -->
         <div class="flex gap-2">
           <button id="btn-run-pipeline" type="button" class="flex-1 py-2.5 px-4 rounded-xl bg-gradient-to-r from-cyan-500 to-emerald-500 hover:from-cyan-400 hover:to-emerald-400 text-lab-950 font-bold text-xs tracking-wide uppercase shadow-lg shadow-cyan-950/50 transition">
@@ -1324,6 +1330,7 @@
           showGrid: $('chk-show-grid').checked,
           adjustFps: $('chk-adjust-fps').checked,
           samplingMode: $('param-sampling-mode').value,
+          caseId: $('case-id-input').value, examiner: $('examiner-input').value,
           preset: collectPresetSettings(),
         };
         localStorage.setItem(STORAGE_KEY_SETTINGS, JSON.stringify(payload));
@@ -1340,6 +1347,8 @@
           $('api-url-input').value = s.apiUrl;
           state.apiUrl = s.apiUrl;
         }
+        if (typeof s.caseId === 'string') $('case-id-input').value = s.caseId.slice(0, 120);
+        if (typeof s.examiner === 'string') $('examiner-input').value = s.examiner.slice(0, 120);
         if (typeof s.maskOutside === 'boolean') $('chk-mask-outside').checked = s.maskOutside;
         if (typeof s.showGrid === 'boolean') $('chk-show-grid').checked = s.showGrid;
         if (typeof s.adjustFps === 'boolean') $('chk-adjust-fps').checked = s.adjustFps;
@@ -1957,8 +1966,15 @@
       return state.manifest && state.manifest.mode === 'preview'
         ? 'These results come from a NON-FORENSIC preview run and cannot be exported as evidence. Run again without Preview.' : null;
     }
+    // The case number and examiner the user typed, cleaned the way the server cleans them (control characters and
+    // line breaks become spaces, ends trimmed, empty is null) so both engines record the same text.
+    function readCaseFields() {
+      const clean = (v) => { const t = String(v || '').replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120); return t || null; };
+      const c = $('case-id-input'), x = $('examiner-input');
+      return { case_id: clean(c && c.value), examiner: clean(x && x.value) };
+    }
     const MANIFEST_COMMON_KEYS = ['manifest_schema', 'mode', 'version', 'environment', 'source_mode', 'source_file', 'source_sha256', 'source_integrity', 'source_decode',
-      'branch_errors', 'branch_skips', 'warnings', 'time_range_sec', 'output_fps', 'roi_quad', 'mask_outside_roi', 'selected_branches', 'parameters',
+      'case', 'branch_errors', 'branch_skips', 'warnings', 'time_range_sec', 'output_fps', 'roi_quad', 'mask_outside_roi', 'selected_branches', 'parameters',
       'metrics', 'engine_notes', 'artifacts'];
 
     // Hashes a file the user exported from the browser (MediaRecorder output) and records it, so the session has a
@@ -8981,6 +8997,7 @@
 
         const effStep = Math.max(1.0, Number(workerRes.effectiveStep || params.frame_step || 1));
         const outputFps = params.adjust_fps ? Math.max(1.0, clipFps / effStep) : clipFps;
+        const caseInfo = readCaseFields();  // read once: the sheet and the manifest must agree
         const keep = async (...args) => {
           const art = await registerArtifact(...args);
           runArtifacts.push(art);
@@ -9026,6 +9043,7 @@
           setProgress('Rendering Annotated Forensic Contact Sheet...', 96);
           const sheetImg = buildContactSheetImageData(runArtifacts, [
             `MirrorLab ${APP_VERSION} (browser engine) · contact sheet${params.preview ? ' · NON-FORENSIC PREVIEW' : ''}`,
+            ...(caseInfo.case_id || caseInfo.examiner ? [`Case ${caseInfo.case_id || 'not recorded'} · Examiner ${caseInfo.examiner || 'not recorded'}`] : []),
             `Source ${source.fileName} · SHA-256 ${source.sha256 || 'not recorded (synthetic or live capture)'}`,
             `Made ${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC · ${rangeLabel} · ${workerRes.T_n} frames`,
           ]);
@@ -9075,6 +9093,7 @@
           source_fps: source.fps,
           source_fps_origin: source.fpsOrigin,
           source_decode: source.decode,
+          case: caseInfo,
           analysis_resolution: describeAnalysisResolution(q, rectW, rectH),
           engine_notes: [
             'B4 and B8 use the same method in the browser and Python engines (parity-tested within 3/255).',
@@ -9280,6 +9299,7 @@
           params,
           ...backendTrimRange(state.trimStartIdx, state.trimEndIdx),
           mask_outside_roi: maskOutside,
+          ...readCaseFields(),
         }),
       });
       if (!resp.ok) throw new Error(`Backend ${await httpErrorText(resp)}`);
@@ -10228,6 +10248,7 @@
       parts.push('<h2>1. Source and run</h2><table>');
       const src = d.source || {};
       const kv = [
+        ...(d.case && (d.case.case_id || d.case.examiner) ? [['Case number', d.case.case_id || 'not recorded'], ['Examiner', d.case.examiner || 'not recorded']] : []),
         ['Source file', src.file], ['Source SHA-256', '<code>' + e(src.sha256) + '</code>', true], ['Frame rate', src.fps !== null && src.fps !== undefined ? src.fps + ' fps (' + (src.fpsOrigin || 'origin not recorded') + ')' : 'not recorded'],
         ['Run id', d.runId], ['Branches run', (d.branches || []).join(', ') || 'none'], ['ROI quad (decoded frame px)', d.roiQuad ? d.roiQuad.map((p) => '(' + p[0] + ', ' + p[1] + ')').join(' ') : 'n/a'],
         ['Time range', d.timeRange ? d.timeRange : 'n/a'],
@@ -10741,6 +10762,7 @@
       }
       const html = buildForensicReportHtml({
         generatedUtc: new Date().toISOString(), version: APP_VERSION, engine: state.engineMode,
+        case: man.case || null,
         source: { file: man.source_file, sha256: man.source_sha256, fps: man.source_fps ?? null, fpsOrigin: man.source_fps_origin || null },
         sourceIntegrity: man.source_integrity ? (man.source_integrity.status || JSON.stringify(man.source_integrity)) : null,
         runId: man.run_id, branches: man.selected_branches, roiQuad: man.roi_quad,
@@ -12682,6 +12704,7 @@
           $('api-status-dot').className = 'w-2 h-2 rounded-full bg-slate-500';
         }
       };
+      for (const id of ['case-id-input', 'examiner-input']) $(id).addEventListener('change', saveUserSettings);
       $('api-url-input').addEventListener('input', onApiUrlInput);
       $('api-url-input').addEventListener('change', onApiUrlChange);
       $('api-token-input').addEventListener('input', () => { state.apiToken = $('api-token-input').value.trim(); });

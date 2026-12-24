@@ -12,6 +12,7 @@ function setup(stored = null) {
   el('param-b1-step', { value: '1' }); el('param-frame-step', { value: '1' });
   el('chk-mask-outside'); el('chk-show-grid'); el('chk-adjust-fps'); el('param-sampling-mode', { value: 'step' });
   el('api-url-input', { value: 'http://127.0.0.1:8000' });
+  el('case-id-input', { value: '' }); el('examiner-input', { value: '' });
   el('api-token-input', { value: 'SECRET-TOKEN' });
   ctx.$ = (id) => els[id];
   ctx.state = { apiUrl: 'http://127.0.0.1:8000', apiToken: 'SECRET-TOKEN' };

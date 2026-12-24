@@ -401,6 +401,17 @@ PARAM_CHOICES: dict[str, Any] = {
 }
 
 
+CASE_FIELD_MAX = 120
+
+
+def clean_case_field(v: str | None) -> str | None:
+    """Case number / examiner text: control characters and line breaks become spaces, ends trimmed, empty means none."""
+    if v is None:
+        return None
+    text = " ".join("".join(ch if ch.isprintable() else " " for ch in v).split())
+    return text or None
+
+
 class RunRequest(BaseModel):
     """Payload submitted by the Web UI or CLI to start selected processing branches."""
 
@@ -413,6 +424,15 @@ class RunRequest(BaseModel):
     start_frame: int | None = Field(default=None, ge=0)
     end_frame: int | None = Field(default=None, ge=0)
     mask_outside_roi: bool = True
+    # Who and what this run is for. Free text typed by the examiner; recorded in the manifest and on the contact sheet,
+    # never used by an analysis.
+    case_id: str | None = Field(default=None, max_length=CASE_FIELD_MAX)
+    examiner: str | None = Field(default=None, max_length=CASE_FIELD_MAX)
+
+    @field_validator("case_id", "examiner")
+    @classmethod
+    def clean_case_text(cls, v: str | None) -> str | None:
+        return clean_case_field(v)
 
     @field_validator("run_id")
     @classmethod
@@ -8017,6 +8037,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                     "OUT_CONTACT_SHEET", None, build_contact_sheet, artifacts, comp_dir / "forensic_contact_sheet.png",
                     header=[
                         f"MirrorLab {APP_VERSION} (Python engine) · contact sheet of run {req.run_id}, job {job_id}",
+                        *([f"Case {req.case_id or 'not recorded'} · Examiner {req.examiner or 'not recorded'}"] if (req.case_id or req.examiner) else []),
                         f"Source {video_path.name} · SHA-256 {integrity.get('sha256_at_job_start') or 'not recorded'}",
                         f"Made {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC · {range_label} · {mask_label}"
                         + (f" · integrity {integrity['status']}" if integrity.get("status") else ""),
@@ -8112,6 +8133,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             "source_fps_origin": req.params.get("source_fps_origin"),
             "roi_quad": req.roi_quad,
             "mask_outside_roi": req.mask_outside_roi,
+            "case": {"case_id": req.case_id, "examiner": req.examiner},
             "selected_branches": req.branches,
             "parameters": req.params,
             "hardware": hw,

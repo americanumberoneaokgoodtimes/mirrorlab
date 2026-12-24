@@ -27,7 +27,7 @@ const oldArtifact = () => ({ id: 'old', dataUrl: 'blob:old', isObjectUrl: true, 
 function page(...names) {
   const ctx = loadPage('resetUploadState', 'clearArtifactsAndRevokeUrls', 'revokeArtifactUrls',
     'snapshotSource', 'rehashSource', 'sourceIntegrityRecord', 'countVideoOutputs', 'estimateRunBytes', 'maxRunFramesWithin', 'STREAM_MIN_FRAMES', 'STREAM_FIXED_BYTES_PER_PIXEL', 'sourceFpsProvenance', 'isImageSource', 'assertSameSource', 'setRunActive', 'httpErrorText', 'rememberActiveJob', 'forgetActiveJob', 'recalledActiveJob', 'cancelRemoteJob', 'ACTIVE_JOB_KEY', 'OFFLINE_LIMIT_MS',
-    'publishRunResults', 'backendTrimRange', 'MANIFEST_SCHEMA', 'MANIFEST_COMMON_KEYS',
+    'publishRunResults', 'backendTrimRange', 'readCaseFields', 'MANIFEST_SCHEMA', 'MANIFEST_COMMON_KEYS',
     'B1_BEZEL_RING_PX', 'B1_ANCHOR_MIN_TEXTURE', 'resolveB1Anchor', 'anchorTexture', 'buildAnchorMaskUint8', ...names);
   const els = {};
   const revoked = [];
@@ -68,6 +68,7 @@ function browserRun(stateExtra = {}, overrides = {}) {
     orderQuadClockwise: (q) => q,
     computeRectifiedDimensions: () => [4, 4],
     describeAnalysisResolution: () => ({ analysis_size_px: [4, 4] }),
+    readCaseFields: () => ({ case_id: null, examiner: null }),
     getRamBudget: () => ({ bytes: 1e9, detail: '' }),
     pickWorkerFrameIndices: () => ({ indices: [0, 1], effectiveStep: 1 }),
     roiCropBox: () => ({ x: 0, y: 0, w: 4, h: 4 }),
