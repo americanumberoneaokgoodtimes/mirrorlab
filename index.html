@@ -505,7 +505,7 @@
           <div class="bg-lab-950/70 border border-indigo-500/25 rounded-xl p-3 flex flex-col gap-2">
             <label class="flex items-center gap-2 cursor-pointer">
               <input id="chk-b6" type="checkbox" checked class="rounded accent-indigo-400" />
-              <span class="font-medium text-slate-200">B6 · Coherence vs Hallucination Video</span>
+              <span class="font-medium text-slate-200">B6 · Edge Disagreement (heuristic) Video</span>
             </label>
             <div class="flex items-center gap-2 text-[10px] font-mono text-slate-400">
               <span>Audit</span>
@@ -6208,7 +6208,7 @@
             }
             const midB6 = b6VideoFrames[Math.floor(b6VideoFrames.length / 2)] || computeUncertaintyMapRgba(b6RefStill, rectW, rectH, b6CandStill, b6CandW, b6CandH).data;
             unverifiedFraction = Number((ratioSum / Math.max(1, nB6)).toFixed(4));
-            outputs.push({ id: 'b6_uncertainty', branch: 'B6_UNCERTAINTY_MAP', tier: 'REPORT', title: 'B6 · Coherence vs Hallucination (' + candidateLabel + ')', w: rectW, h: rectH, still: midB6, videoFrames: b6VideoFrames, metrics: { unverified_edge_fraction: unverifiedFraction, candidate: candidateLabel, candidate_requested: b6Pick, candidate_fallback: b6FellBack, per_frame: b6Series, similarity_method: 'luminance SSIM on non-overlapping 8x8 blocks, PSNR on luminance (capped at 100 dB), edge_recall = share of reference edge pixels (normalised Sobel > 0.25) that are also candidate edges; the candidate is resized to the reference size (bilinear) when they differ' } });
+            outputs.push({ id: 'b6_uncertainty', branch: 'B6_UNCERTAINTY_MAP', tier: 'REPORT', title: 'B6 · Edge Disagreement, heuristic (' + candidateLabel + ')', w: rectW, h: rectH, still: midB6, videoFrames: b6VideoFrames, metrics: { unverified_edge_fraction: unverifiedFraction, candidate: candidateLabel, candidate_requested: b6Pick, candidate_fallback: b6FellBack, per_frame: b6Series, similarity_method: 'luminance SSIM on non-overlapping 8x8 blocks, PSNR on luminance (capped at 100 dB), edge_recall = share of reference edge pixels (normalised Sobel > 0.25) that are also candidate edges; the candidate is resized to the reference size (bilinear) when they differ' } });
             postLog('B6 complete: Mean unverified edge fraction = ' + (unverifiedFraction * 100).toFixed(1) + '%.', 'INFO');
           }))) {
             perFrameRatios.length = 0;

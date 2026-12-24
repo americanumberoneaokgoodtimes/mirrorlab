@@ -43,6 +43,7 @@ import math
 import gc
 import mmap
 import os
+import select
 import platform
 import re
 import shutil
@@ -2093,14 +2094,29 @@ class VulkanHelper:
             raise RuntimeError(f"GPU helper returned {len(body)} bytes, expected {expect}")
         return body
 
-    @staticmethod
-    def _read_exact(proc: subprocess.Popen[bytes], n: int) -> bytes:
+    # A driver hang must not hold a job forever: a read that gets no byte for this long kills the helper, and the
+    # caller's existing handler runs that frame (and the rest) on the CPU.
+    REQUEST_TIMEOUT_S = float(os.environ.get("MIRRORLAB_GPU_TIMEOUT", "60") or 60)
+
+    @classmethod
+    def _read_exact(cls, proc: subprocess.Popen[bytes], n: int) -> bytes:
+        fd = proc.stdout.fileno()  # type: ignore[union-attr]
         buf = bytearray()
+        deadline = time.monotonic() + cls.REQUEST_TIMEOUT_S
         while len(buf) < n:
-            chunk = proc.stdout.read(n - len(buf))  # type: ignore[union-attr]
+            left = deadline - time.monotonic()
+            ready = select.select([fd], [], [], max(0.0, left))[0] if left > 0 else []
+            if not ready:
+                try:
+                    proc.kill()
+                except OSError:
+                    pass
+                raise RuntimeError(f"GPU helper gave no answer within {cls.REQUEST_TIMEOUT_S:.0f} s; it was stopped")
+            chunk = os.read(fd, n - len(buf))
             if not chunk:
                 raise RuntimeError("GPU helper exited unexpectedly")
             buf.extend(chunk)
+            deadline = time.monotonic() + cls.REQUEST_TIMEOUT_S  # progress resets the clock
         return bytes(buf)
 
     def ensure_started(self) -> None:
@@ -3189,6 +3205,20 @@ def extract_frames_via_ffmpeg(
         got = 0
         deadline = time.monotonic() + 180.0
         proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+        # A stalled ffmpeg never returns from the blocking read below, so the deadline test after each frame is not
+        # enough: this timer kills the process, which ends the read.
+        timed_out = threading.Event()
+
+        def _watchdog() -> None:
+            timed_out.set()
+            try:
+                proc.kill()
+            except OSError:
+                pass
+
+        watchdog = threading.Timer(max(1.0, deadline - time.monotonic()), _watchdog)
+        watchdog.daemon = True
+        watchdog.start()
         try:
             assert proc.stdout is not None
             while got < plan:
@@ -3207,6 +3237,7 @@ def extract_frames_via_ffmpeg(
                     logger.warning("FFmpeg frame extraction timed out after %d frames", got)
                     break
         finally:
+            watchdog.cancel()
             if proc.poll() is None:
                 proc.kill()
             err = proc.stderr.read().decode("utf-8", "replace").strip() if proc.stderr else ""
@@ -3214,6 +3245,8 @@ def extract_frames_via_ffmpeg(
             for stream in (proc.stdout, proc.stderr):
                 if stream:
                     stream.close()
+        if timed_out.is_set():
+            logger.warning("FFmpeg frame extraction stalled and was stopped after %d frames", got)
         if err and got == 0:
             logger.warning("FFmpeg frame extraction failed: %s", err)
             return [], eff_step
@@ -6185,7 +6218,8 @@ def run_b5_windowseat(
 
 
 # ==============================================================================
-# Branch B6: Cross-Branch Coherence & Hallucination Heatmap (Video + Still)
+# Branch B6: Cross-Branch Edge-Disagreement Heatmap (Video + Still). Edges that appear in a candidate but not in the
+# stabilised reference are flagged; this is a heuristic and does not show that content was invented.
 # ==============================================================================
 def _normalized_sobel(img_bgr: np.ndarray) -> np.ndarray:
     gray = cv2.cvtColor(img_bgr, cv2.COLOR_BGR2GRAY).astype(np.float32) / 255.0
@@ -6300,7 +6334,7 @@ def run_b6_uncertainty(
         "id": "b6_uncertainty",
         "branch": "B6_UNCERTAINTY_MAP",
         "tier": "REPORT",
-        "title": f"B6 · Coherence vs Hallucination ({label})",
+        "title": f"B6 · Edge Disagreement, heuristic ({label})",
         "path": out_path,
         "metrics": {
             "candidate": label,

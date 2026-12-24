@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Hang protection (G-17, plan task 34): the GPU helper read has a deadline (`MIRRORLAB_GPU_TIMEOUT`, default 60 s without a byte); a silent helper is killed and B4 continues on the CPU instead of waiting forever. The ffmpeg frame reader has a watchdog that kills a stalled ffmpeg at its 180 s limit. B6 outputs are titled "Edge Disagreement, heuristic" (was "Coherence vs Hallucination") in both engines. Tests: `tests/test_g17_waits.py`. No analysis output changed.
+
 - Browser page (G-17, plan tasks 24, 30, 35, 38): (1) a browser run on the Python server's lossy preview frames is refused, because those frames would have been attributed to the original file's SHA-256 (`state.framesServerPreview`); a Python run with no uploaded source no longer falls through to the browser engine on demo frames. (2) The browser manifest has `analysis_resolution` (analysis size, window size in the loaded frames, scale, the 440x340 cap, and that `analysis_res` is Python-only). (3) The WebGPU B4 path runs inside `out-of-memory` and `validation` error scopes; an error throws and the CPU path runs, where a queue error could read back zeros as a result. (4) Raw MJPEG probes read the frame size from the first slice (`jpegDimensions`), so the browser RAM gate no longer assumes 640x480. Tests: `tests/js/engine_switch_guard.test.mjs`. Tracker section 4b. No output bytes changed.
 
 - Tests: a `slow` pytest marker (registered in `tests/conftest.py`) on the three tests that run the Node engine beside Python in `tests/test_ghost.py`; `-m 'not slow'` skips about 48 s. No product change.

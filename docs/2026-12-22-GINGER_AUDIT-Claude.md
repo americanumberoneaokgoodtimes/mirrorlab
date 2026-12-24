@@ -191,9 +191,9 @@ Method: each task's named identifiers and behaviour were looked up in the curren
 | T26 B10 bands, T27 B4 background, T28 flicker/MSR, T29 labels, T32 B5 cap, T33 executor and 429 | Present in code (`b10_ema_alpha` with Hz constants, `b4` noise-gated blend, MSR naming, `BRANCH_METHODS_*`, `b5_max_frames`, `ThreadPoolExecutor` and a 429). Their tests exist for B10 (`test_b10_fps.py`); the others were not re-run against the plan's exact test text. |
 | T25 B2 | Done in R-03 (fixed scale, statistics, low-signal flag). The plan's `px_per_second` field is not present. |
 | T23 registration | Sharpness is recorded per frame and unregistered indices are reported (V-01). Whether the reference is chosen as the sharpest of the first 30 was not confirmed. |
-| T22 browser stabiliser | `atBound` added (V-02). The plan's `reliable` flag, sub-pixel fit and pyramid are **not** present; the tracker keeps the +-10 px limit as a documented, warned limit. |
-| T20 B6 naming | Still titled "Coherence & Hallucination Heatmap" in the code; the plan asked for "edge disagreement (heuristic)". Open. |
-| T34 uncancellable waits | `VulkanHelper` read timeout and cancel-during-upload not found by search. Open, needs a read of `_read_exact` and the upload path. |
+| T22 browser stabiliser | `atBound` added (V-02). The plan's `reliable` flag, sub-pixel fit and pyramid are **not** present. Decision 2026-12-23: kept as a documented limit with a warning; a pyramid would change browser output and there is no real footage to validate it. Revisit if a field clip shows the browser engine failing inside +-10 px. |
+| T20 B6 naming | **Fixed 2026-12-23:** titles now read "B6 · Edge Disagreement, heuristic" in both engines and the page label. The reference-frame and per-candidate parts of the task were not re-checked. |
+| T34 uncancellable waits | **GPU helper fixed 2026-12-23:** `_read_exact` now waits with `select` and a deadline (`MIRRORLAB_GPU_TIMEOUT`, default 60 s per silent gap), kills the helper and raises, and B4's existing handler continues on the CPU. The ffmpeg frame reader gets a watchdog timer that kills a stalled ffmpeg at its 180 s deadline (before, the deadline was only tested after a frame arrived). Tests cover the helper; the watchdog is not tested (its deadline is fixed at 180 s). Cancel-during-upload in the page: not checked. |
 | T15, T19, T36, T37, T39 | Not checked in this pass. |
 
 ## 5. Ordered work plan
