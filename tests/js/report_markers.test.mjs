@@ -3,7 +3,7 @@ import assert from 'node:assert/strict';
 import { loadPage } from './harness.mjs';
 
 // T6.6: marker coordinates, the manifest sync rule and the report's content and escaping.
-const P = loadPage('REPORT_SCHEMA', 'escapeHtml', 'applyH3', 'invertH3', 'annotationMapping', 'makeAnnotation', 'annotationPoint', 'buildForensicReportHtml', 'nativeToCompare', 'compareToNative', 'solveHomographyRectToQuad', 'computeRectifiedDimensions');
+const P = loadPage('BROWSER_RECT_CAP', 'REPORT_SCHEMA', 'escapeHtml', 'applyH3', 'invertH3', 'annotationMapping', 'makeAnnotation', 'annotationPoint', 'buildForensicReportHtml', 'nativeToCompare', 'compareToNative', 'solveHomographyRectToQuad', 'computeRectifiedDimensions');
 
 const QUAD = [[100, 50], [500, 80], [480, 380], [90, 340]];  // a skewed ROI in the decoded frame
 

@@ -81,6 +81,7 @@ const uploadPage = () => {
     computeSha256Hex: async (buf) => `sha-of-${new Uint8Array(buf)[0]}`.padEnd(64, '0'),
     computeSha256OfFileStreaming: async () => 'streamed'.padEnd(64, '0'),
     indexMjpegSlicesInBrowser: (buf) => [[0, buf.byteLength]],
+    jpegDimensions: () => null,
     fpsReportLine: () => '',
     opened: 0,
     openImportRangeModal() { ctx.opened++; },

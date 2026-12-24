@@ -178,6 +178,24 @@ the three follow-ups were taken on 2026-12-23: (a) the ring (V-08, fixed: it was
 Also observed on `DSC_0006`: B1 median and mean of a panning clip look plausible at a glance (banded chairs, smeared curtain) but are wrong. The new
 warning is the only thing that tells an examiner so; any future "separation meaningful" claim should depend on registration as well.
 
+## 4b. G-17 verification pass over the 2026-12-14 plan (started 2026-12-23)
+
+Method: each task's named identifiers and behaviour were looked up in the current code. "Present" below means the code does what the task asked, judged by reading the named function; it is not a measurement.
+
+| Task | Result |
+|---|---|
+| T24 browser resolution | **Was open, now disclosed.** The 440x340 cap stays (it protects memory and speed, and raising it would move every browser output and golden hash). The manifest now carries `analysis_resolution` (analysis size, window size in the loaded frames, scale, cap, note that `analysis_res` is Python-only). |
+| T30 engine switch | **Two defects were open, now fixed.** Switching engines no longer re-uploads (so the ROI is not replaced). A Python run with no source no longer falls through to the browser engine on demo frames; it stops with a message. A browser run on the server's lossy preview frames (`state.framesServerPreview`) is refused, because it would have been attributed to the original file's SHA-256. |
+| T35 WebGPU | Present: buffer-limit checks, parity self-test, CPU fallback, `gpu_mode`. **Added:** `out-of-memory` and `validation` error scopes around the B4 GPU run; an error now throws and the CPU path runs, where before a queue error could read back zeros as a result. Not tested against a real or mock device (no GPU here); the test pins the source. |
+| T38 RAM gate for raw MJPEG | **Was open, now fixed.** `jpegDimensions` reads the first slice's SOF marker; both raw-MJPEG probes set `nativeW/H` instead of 0, so the gate no longer assumes 640x480. |
+| T26 B10 bands, T27 B4 background, T28 flicker/MSR, T29 labels, T32 B5 cap, T33 executor and 429 | Present in code (`b10_ema_alpha` with Hz constants, `b4` noise-gated blend, MSR naming, `BRANCH_METHODS_*`, `b5_max_frames`, `ThreadPoolExecutor` and a 429). Their tests exist for B10 (`test_b10_fps.py`); the others were not re-run against the plan's exact test text. |
+| T25 B2 | Done in R-03 (fixed scale, statistics, low-signal flag). The plan's `px_per_second` field is not present. |
+| T23 registration | Sharpness is recorded per frame and unregistered indices are reported (V-01). Whether the reference is chosen as the sharpest of the first 30 was not confirmed. |
+| T22 browser stabiliser | `atBound` added (V-02). The plan's `reliable` flag, sub-pixel fit and pyramid are **not** present; the tracker keeps the +-10 px limit as a documented, warned limit. |
+| T20 B6 naming | Still titled "Coherence & Hallucination Heatmap" in the code; the plan asked for "edge disagreement (heuristic)". Open. |
+| T34 uncancellable waits | `VulkanHelper` read timeout and cancel-during-upload not found by search. Open, needs a read of `_read_exact` and the upload path. |
+| T15, T19, T36, T37, T39 | Not checked in this pass. |
+
 ## 5. Ordered work plan
 
 1. **Protect the work:** R-07 (needs your decision on commit and push).

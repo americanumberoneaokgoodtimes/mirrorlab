@@ -67,6 +67,7 @@ function browserRun(stateExtra = {}, overrides = {}) {
     collectSelectedBranchesAndParams: () => ({ branches: ['B7_SPECTRAL_CHROMA'], params: { frame_step: 1 }, maskOutside: false }),
     orderQuadClockwise: (q) => q,
     computeRectifiedDimensions: () => [4, 4],
+    describeAnalysisResolution: () => ({ analysis_size_px: [4, 4] }),
     getRamBudget: () => ({ bytes: 1e9, detail: '' }),
     pickWorkerFrameIndices: () => ({ indices: [0, 1], effectiveStep: 1 }),
     roiCropBox: () => ({ x: 0, y: 0, w: 4, h: 4 }),

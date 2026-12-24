@@ -1213,6 +1213,7 @@
       importCancelRequested: false,
       pythonRunId: null,
       uploadGeneration: 0,   // bumped by resetUploadState; async upload/import work checks it
+      framesServerPreview: false, // true while state.frames are the Python server's lossy JPEG previews, not a decode of the file
       deleteConfirmPending: false,
       deleteConfirmTimer: null,
       activeJobId: null,
@@ -2554,6 +2555,25 @@
       return out;
     }
 
+    // Browser analysis works on the rectified window, capped at 440 x 340 for memory and speed (the analysis_res control
+    // is a Python-engine setting). Plan task 24: say so in the manifest instead of leaving the loss implicit.
+    const BROWSER_RECT_CAP = Object.freeze({ w: 440, h: 340 });
+    function describeAnalysisResolution(quad, rectW, rectH) {
+      const wTop = Math.hypot(quad[1][0] - quad[0][0], quad[1][1] - quad[0][1]);
+      const wBot = Math.hypot(quad[2][0] - quad[3][0], quad[2][1] - quad[3][1]);
+      const hLeft = Math.hypot(quad[3][0] - quad[0][0], quad[3][1] - quad[0][1]);
+      const hRight = Math.hypot(quad[2][0] - quad[1][0], quad[2][1] - quad[1][1]);
+      const rawW = Math.max(64, wTop, wBot), rawH = Math.max(64, hLeft, hRight);
+      return {
+        analysis_size_px: [rectW, rectH],
+        window_size_in_loaded_frames_px: [Math.round(rawW), Math.round(rawH)],
+        scale_applied: Number(Math.min(rectW / rawW, rectH / rawH).toFixed(4)),
+        cap_px: [BROWSER_RECT_CAP.w, BROWSER_RECT_CAP.h],
+        note: 'The browser engine analyses the rectified window at no more than ' + BROWSER_RECT_CAP.w + 'x' + BROWSER_RECT_CAP.h
+          + ' px; detail finer than that is not in any output. The analysis_res setting applies to the Python engine only.',
+      };
+    }
+
     function computeRectifiedDimensions(quad) {
       const wTop = Math.hypot(quad[1][0] - quad[0][0], quad[1][1] - quad[0][1]);
       const wBot = Math.hypot(quad[2][0] - quad[3][0], quad[2][1] - quad[3][1]);
@@ -2561,7 +2581,7 @@
       const hRight = Math.hypot(quad[2][0] - quad[1][0], quad[2][1] - quad[1][1]);
       const rawW = Math.max(64, Math.max(wTop, wBot));
       const rawH = Math.max(64, Math.max(hLeft, hRight));
-      const scale = Math.min(1.0, 440 / rawW, 340 / rawH);
+      const scale = Math.min(1.0, BROWSER_RECT_CAP.w / rawW, BROWSER_RECT_CAP.h / rawH);
       const rectW = Math.max(64, Math.round((rawW * scale) / 2) * 2);
       const rectH = Math.max(64, Math.round((rawH * scale) / 2) * 2);
       return [rectW, rectH];
@@ -4418,6 +4438,17 @@
         if (lim.maxBufferSize && biggest > lim.maxBufferSize) {
           throw new Error('a ' + w + 'x' + h + ' frame needs a ' + Math.round(biggest / 1048576) + ' MiB buffer; this device allows ' + Math.round(lim.maxBufferSize / 1048576) + ' MiB');
         }
+        // Errors raised inside the queue (validation, out of memory) do not throw at the call site; the readback would
+        // then return zeros as if they were a result. The scopes turn them into an exception, which the caller answers
+        // by running the same frames on the CPU path.
+        const scopeNames = typeof device.pushErrorScope === 'function' ? ['out-of-memory', 'validation'] : [];
+        scopeNames.forEach((n) => device.pushErrorScope(n));
+        let scopesOpen = scopeNames.length;
+        const closeScopes = async () => {
+          const found = [];
+          while (scopesOpen > 0) { scopesOpen--; const e = await device.popErrorScope(); if (e) found.push(e.message || String(e)); }
+          return found;
+        };
         const bufs = {
           uni: mkBuf(32, U.UNIFORM | U.COPY_DST),
           win: mkBuf(5 * plane, U.STORAGE | U.COPY_DST),
@@ -4472,8 +4503,11 @@
             if (idx > 0) await collect(idx - 1);
           }
           await collect(T - 1);
+          const gpuErrors = await closeScopes();
+          if (gpuErrors.length) throw new Error('WebGPU reported ' + gpuErrors[0]);
           return { frames: result, w: w2, h: h2 };
         } finally {
+          try { await closeScopes(); } catch (e) { /* device lost: nothing left to pop */ }
           for (const k in bufs) bufs[k].destroy();
         }
       }
@@ -6544,6 +6578,7 @@
       // Frames appear only together with their hash, so a run can never start on an unhashed clip.
       state.uploadedSha = sha;
       state.frames = frames;
+      state.framesServerPreview = false;
       state.frameTimes = Array.from({ length: numFrames }, (_, idx) => idx / state.fps);
       state.roiQuad = [[48, 28], [432, 28], [432, 292], [48, 292]];
       state.currentFrameIdx = 0;
@@ -6669,6 +6704,29 @@
       } finally {
         URL.revokeObjectURL(url);
       }
+    }
+
+    // Frame size from the first start-of-frame marker (SOF0..SOF15 except DHT/JPG/DAC) of one JPEG slice, or null.
+    // A raw MJPEG stream has no header with the size, and the RAM gate needs it before anything is decoded.
+    function jpegDimensions(bytes, start = 0, end = bytes.length) {
+      let i = start + 2;  // past SOI
+      while (i + 4 <= end && bytes[i] === 0xFF) {
+        while (i < end && bytes[i] === 0xFF) i++;
+        const marker = bytes[i++];
+        if (marker === 0xD8 || marker === 0x01 || (marker >= 0xD0 && marker <= 0xD7)) continue;  // no length field
+        if (marker === 0xD9 || marker === 0xDA) return null;  // reached the scan without a frame header
+        if (i + 2 > end) return null;
+        const len = (bytes[i] << 8) | bytes[i + 1];
+        const isSof = marker >= 0xC0 && marker <= 0xCF && marker !== 0xC4 && marker !== 0xC8 && marker !== 0xCC;
+        if (isSof) {
+          if (i + 7 > end) return null;
+          const h = (bytes[i + 3] << 8) | bytes[i + 4], w = (bytes[i + 5] << 8) | bytes[i + 6];
+          return w > 0 && h > 0 ? { w, h } : null;
+        }
+        if (len < 2) return null;
+        i += len;
+      }
+      return null;
     }
 
     function indexMjpegSlicesInBrowser(arrayBuffer, maxIndex = 50000) {
@@ -7489,6 +7547,7 @@
           if (stale()) return;
           if (!res.frames.length) throw new Error(`No valid JPEG frames decoded in selected range. ${res.summary.reason}`);
           state.frames = res.frames;
+          state.framesServerPreview = false;
           state.fps = (probe.detectedFps || 15.0) / importOpts.frameStep;
           state.totalDurationSec = Math.max(0, (res.totalFound - 1) / (probe.detectedFps || 15.0));
           state.frameTimes = res.frameTimes;
@@ -7528,6 +7587,7 @@
             if (stale()) return;
             if (!res.frames.length) throw new Error(`No frames extracted from HTML5 video. ${res.summary.reason}`);
             state.frames = res.frames;
+            state.framesServerPreview = false;
             state.totalDurationSec = res.duration;
             // Presented times may set the rate; requested times are the grid itself (circular).
             state.fps = res.timesPresented && res.frames.length > 1
@@ -7559,7 +7619,8 @@
             }
             const fb = await describeFpsForFile(file);
             if (stale()) return;
-            state.uploadedProbe = { isMjpeg: true, nativeW: 0, nativeH: 0, duration: (spans.length - 1) / fb.fps, totalFrames: spans.length, mjpegSpans: spans, detectedFps: fb.fps, fpsSource: fb.fpsSource, fpsDetail: fb.fpsDetail };
+            const jd = jpegDimensions(new Uint8Array(scanBuf), spans[0][0], spans[0][1]) || { w: 0, h: 0 };
+            state.uploadedProbe = { isMjpeg: true, nativeW: jd.w, nativeH: jd.h, duration: (spans.length - 1) / fb.fps, totalFrames: spans.length, mjpegSpans: spans, detectedFps: fb.fps, fpsSource: fb.fpsSource, fpsDetail: fb.fpsDetail };
             addLog(fpsReportLine(state.uploadedProbe), fb.fpsSource === 'container' ? 'SUCCESS' : 'WARN');
             const mjpegRes = await extractMjpegFramesRangeInBrowser(scanBuf, spans, {
               startFrame: 0,
@@ -7575,6 +7636,7 @@
             if (stale()) return;
             if (!mjpegRes.frames.length) throw new Error(`No valid MJPEG frames recovered. ${mjpegRes.summary.reason}`);
             state.frames = mjpegRes.frames;
+            state.framesServerPreview = false;
             state.fps = fb.fps / importOpts.frameStep;
             state.totalDurationSec = Math.max(0, (mjpegRes.totalFound - 1) / fb.fps);
             state.frameTimes = mjpegRes.frameTimes;
@@ -7680,6 +7742,7 @@
           const decoded = await decodeBlobToImageData(file, 960);
           if (stale()) return;
           state.frames = [decoded.imageData];
+          state.framesServerPreview = false;
           state.frameTimes = [0];
           state.fps = 1.0;
           state.totalDurationSec = 0;
@@ -7716,10 +7779,11 @@
         if (stale()) return;
         state.uploadedBuffer = buf;
         const spans = indexMjpegSlicesInBrowser(buf);
+        const jd0 = spans.length ? jpegDimensions(new Uint8Array(buf), spans[0][0], spans[0][1]) : null;
         state.uploadedProbe = {
           isMjpeg: true,
-          nativeW: 0,
-          nativeH: 0,
+          nativeW: jd0 ? jd0.w : 0,
+          nativeH: jd0 ? jd0.h : 0,
           duration: Math.max(0, (spans.length - 1) / 15.0),
           detectedFps: 15.0,
           fpsSource: 'assumed_default',
@@ -7909,6 +7973,7 @@
       if (!previewFrames.length) throw new Error('Server returned no preview frames.');
       $('stage-error-banner').classList.add('hidden');
       state.frames = previewFrames;
+      state.framesServerPreview = true;
       // Absolute source-frame index of every preview frame: used instead of rounded seconds when the
       // trim window is sent back (at 29.97 fps idx -> sec -> frame drifts by one).
       const sel = data.media.selected_frame_indices;
@@ -8676,7 +8741,15 @@
             await runPipelineOnPythonBackend(branches, params, maskOutside, source.generation);
             return;
           }
-          showToast('Upload a media file to process on Linux Python API (running Browser Engine on synthetic demo).', 'warn');
+          showToast('Linux Python API needs an uploaded media file. Nothing was run: the browser engine will not analyse demo frames in its place.', 'error');
+          return;
+        }
+        if (state.framesServerPreview) {
+          // The previews are JPEG re-encodes at the server's preview width. Analysing them under the original file's
+          // SHA-256 would present a lossy copy as that file, so the browser engine needs its own decode.
+          showToast('These frames are the Python server\'s lossy previews. Re-import the file in Browser mode (Import) before running the browser engine.', 'error');
+          addLog('Browser run refused: the loaded frames are server previews, not a decode of the source file.', 'ERROR');
+          return;
         }
 
         if (params.preview) {
@@ -8879,6 +8952,7 @@
           source_fps: source.fps,
           source_fps_origin: source.fpsOrigin,
           source_decode: source.decode,
+          analysis_resolution: describeAnalysisResolution(q, rectW, rectH),
           engine_notes: [
             'B4 and B8 use the same method in the browser and Python engines (parity-tested within 3/255).',
             'B1, B2, B3 and B5 use different algorithms per engine; compare outputs only within one engine.',
@@ -10268,6 +10342,7 @@
         note: 'Frames were drawn from a live video element at the recorded size; timestamps are the camera frame callbacks, so the frame rate is measured, not read from a container.',
       };
       state.frames = cap.frames;
+      state.framesServerPreview = false;
       state.frameTimes = cap.times.slice();
       const mx = Math.round(cap.w * 0.08), my = Math.round(cap.h * 0.08);
       state.roiQuad = [[mx, my], [cap.w - mx, my], [cap.w - mx, cap.h - my], [mx, cap.h - my]];
