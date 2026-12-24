@@ -50,3 +50,20 @@ def test_b1_results_are_listed_while_b2_is_still_running(M, client, tmp_path, mo
     for a in part:
         assert a["id"] in final and final[a["id"]]["sha256"]  # every early entry is in the sealed record, now hashed
     assert any(a["branch"] == "B2_OPTICAL_FLOW" for a in final.values())
+
+
+def test_contact_sheet_header_band_names_the_evidence(M, tmp_path):
+    import numpy as np
+    from PIL import Image
+    p = tmp_path / "a.png"
+    Image.fromarray(np.full((40, 60, 3), 120, np.uint8)).save(p)
+    arts = [{"title": "A", "path": p}]
+    plain = M.build_contact_sheet(arts, tmp_path / "plain.png")
+    head = M.build_contact_sheet(arts, tmp_path / "head.png", header=["MirrorLab x", "Source clip.avi · SHA-256 " + "ab" * 32, "Made now UTC"])
+    assert plain and head
+    a, b = Image.open(tmp_path / "plain.png"), Image.open(tmp_path / "head.png")
+    assert b.width == a.width and b.height == a.height + 12 + 20 * 3
+    arr = np.asarray(b)
+    assert tuple(arr[2, 2]) == (24, 32, 46)  # the band colour, left of the first character
+    assert arr[0:70, 0:400].std() > 5  # and there is text on it
+    assert tuple(arr[2, b.width - 3]) == (24, 32, 46)

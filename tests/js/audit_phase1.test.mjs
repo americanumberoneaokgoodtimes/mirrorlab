@@ -170,6 +170,20 @@ test('a valid profile quad is applied', async () => {
   assert.deepEqual(JSON.parse(JSON.stringify(ctx.state.roiQuad[2])), [Math.round(0.9 * 100), Math.round(0.9 * 80)]);
 });
 
+test('a profile choice that is not an option of its control is refused and named, a valid one is applied', async () => {
+  const ctx = profilePage();
+  const select = (values, value) => ({ ...fakeEl(), options: values.map((v) => ({ value: v })), value });
+  ctx.els['param-sampling-mode'] = select(['step', 'autofit'], 'step');
+  ctx.els['param-b7-mode'] = select(['dstretch', 'rb_skew'], 'dstretch');
+  ctx.els['param-b10-band'] = select(['low', 'mid', 'high'], 'mid');
+  await ctx.importSessionProfile(profileFile({ params: { sampling_mode: 'every_other', b7_mode: 'rb_skew', b10_band: 'ultra' } }));
+  assert.equal(ctx.els['param-sampling-mode'].value, 'step', 'an unknown mode leaves the control as it was');
+  assert.equal(ctx.els['param-b10-band'].value, 'mid');
+  assert.equal(ctx.els['param-b7-mode'].value, 'rb_skew', 'a valid choice is applied');
+  const toast = ctx.calls.toasts.map(([m]) => m).find((m) => /ignored/.test(m));
+  assert.ok(toast && /sampling_mode = "every_other"/.test(toast) && /b10_band = "ultra"/.test(toast) && !/b7_mode/.test(toast), toast);
+});
+
 // T2.2
 test('backendTrimRange sends exact source-frame indices when the previews carry them', () => {
   const ctx = page('backendTrimRange');

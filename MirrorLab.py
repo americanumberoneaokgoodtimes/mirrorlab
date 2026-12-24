@@ -4027,11 +4027,14 @@ def finish_analysis(
         raise RuntimeError("No frames were decoded for analysis.")
     mid_frame = col.mid_frame if col.mid_frame is not None else col.last_frame
     fh, fw = mid_frame.shape[:2]  # type: ignore[union-attr]
+    detect_info: dict[str, Any] = {}
     roi_quad = (
         clamp_quad_to_frame(roi_override, fw, fh)
         if roi_override is not None
-        else detect_mirror_quad(mid_frame)  # type: ignore[arg-type]
+        else detect_mirror_quad(mid_frame, detect_info)  # type: ignore[arg-type]
     )
+    # Where the ROI came from. A failed detection returns the 8% inset: it must not be presented as a found mirror.
+    roi_source = "user_override" if roi_override is not None else ("detected" if detect_info.get("found") else "default_inset")
     roi_mask = build_quad_mask(fh, fw, roi_quad, erode_px=4)
 
     # ORB motion profile over <=48 evenly spaced frames (kept as grayscale by the collector)
@@ -4117,6 +4120,7 @@ def finish_analysis(
         "median_parallax_px": round(median_shift, 2),
         "inlier_ratio": round(mean_inlier, 3),
         "roi_quad": roi_quad,
+        "roi_source": roi_source,
         "dark_floor_p10": round(dark_p10, 2),
         "blockiness_index": round(blockiness, 3),
         "ghosting": ghosting,
@@ -7412,7 +7416,11 @@ def run_b10_temporal_amp(
 # ==============================================================================
 # Report Compositors (Contact Sheet PNG & Synchronized Comparison Video)
 # ==============================================================================
-def build_contact_sheet(artifacts: list[dict[str, Any]], out_path: Path) -> dict[str, Any] | None:
+def build_contact_sheet(
+    artifacts: list[dict[str, Any]], out_path: Path, header: list[str] | None = None
+) -> dict[str, Any] | None:
+    """A grid of every still. `header` lines (run, job, source SHA-256, time, engine) are printed on a band above the
+    grid, so a sheet that is printed or pasted into a report still says which evidence and which run it came from."""
     panels = [
         (a["title"], Path(a["path"]))
         for a in artifacts
@@ -7425,12 +7433,18 @@ def build_contact_sheet(artifacts: list[dict[str, Any]], out_path: Path) -> dict
     cell_w, cell_h, banner_h = 640, 420, 36
     cols = min(3, len(panels))
     rows = math.ceil(len(panels) / cols)
-    sheet = Image.new("RGB", (cols * cell_w, rows * (cell_h + banner_h)), (16, 20, 28))
-    draw = ImageDraw.Draw(sheet)
     font = _load_font(13)
+    head_lines = [str(line) for line in (header or []) if line]
+    head_h = 12 + 20 * len(head_lines) if head_lines else 0
+    sheet = Image.new("RGB", (cols * cell_w, head_h + rows * (cell_h + banner_h)), (16, 20, 28))
+    draw = ImageDraw.Draw(sheet)
+    if head_lines:
+        draw.rectangle([0, 0, sheet.width, head_h - 2], fill=(24, 32, 46))
+        for k, line in enumerate(head_lines):
+            draw.text((10, 8 + 20 * k), line[:200], fill=(125, 211, 252) if k == 0 else (203, 213, 225), font=font)
 
     for i, (title, path) in enumerate(panels):
-        x, y = (i % cols) * cell_w, (i // cols) * (cell_h + banner_h)
+        x, y = (i % cols) * cell_w, head_h + (i // cols) * (cell_h + banner_h)
         with Image.open(path) as src:  # one source image in memory at a time
             im = src.convert("RGB")
         scale = min(cell_w / im.width, cell_h / im.height)
@@ -7974,7 +7988,15 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         if "OUT_CONTACT_SHEET" in req.branches:
             log_step("Rendering Annotated Forensic Contact Sheet...", 93)
             with stage("contact sheet") as st:
-                sheet_art = guarded("OUT_CONTACT_SHEET", None, build_contact_sheet, artifacts, comp_dir / "forensic_contact_sheet.png")
+                sheet_art = guarded(
+                    "OUT_CONTACT_SHEET", None, build_contact_sheet, artifacts, comp_dir / "forensic_contact_sheet.png",
+                    header=[
+                        f"MirrorLab {APP_VERSION} (Python engine) · contact sheet of run {req.run_id}, job {job_id}",
+                        f"Source {video_path.name} · SHA-256 {integrity.get('sha256_at_job_start') or 'not recorded'}",
+                        f"Made {datetime.now(timezone.utc).strftime('%Y-%m-%d %H:%M:%S')} UTC · {range_label} · {mask_label}"
+                        + (f" · integrity {integrity['status']}" if integrity.get("status") else ""),
+                    ],
+                )
             log_note(st.summary())
             if sheet_art:
                 artifacts.append(sheet_art)

@@ -56,3 +56,23 @@ def test_bright_mirror_still_found_and_blank_frame_falls_back(M):
     quad = M.detect_mirror_quad(blank, info)
     assert info["found"] is False
     assert quad[0] == [int(W * 0.08), int(H * 0.08)]
+
+
+def _analyze(client, tmp_path, frame, name):
+    path = tmp_path / name
+    vw = cv2.VideoWriter(str(path), cv2.VideoWriter_fourcc(*"MJPG"), 10, (W, H))
+    for _ in range(8):
+        vw.write(frame)
+    vw.release()
+    with path.open("rb") as fh:
+        res = client.post("/api/analyze", files={"file": (name, fh, "application/octet-stream")})
+    assert res.status_code == 200, res.text
+    return res.json()["analysis"]
+
+
+def test_analysis_says_whether_the_roi_was_found_or_is_the_default_inset(M, client, tmp_path):
+    found = _analyze(client, tmp_path, _dark_mirror(), "mirror.avi")
+    assert found["roi_source"] == "detected"
+    flat = _analyze(client, tmp_path, np.full((H, W, 3), 90, np.uint8), "flat.avi")
+    assert flat["roi_source"] == "default_inset"  # nothing to find: the page must not call this a detection
+    assert flat["roi_quad"][0] == [int(W * 0.08), int(H * 0.08)]

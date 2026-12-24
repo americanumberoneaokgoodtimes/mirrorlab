@@ -7951,6 +7951,10 @@
     }
 
     function applyAnalysisMetadataToUi(analysis) {
+      if (analysis.roi_source === 'default_inset') {
+        addLog('No mirror outline was found in the frame: the ROI is a default 8% inset, not a detection. Drag the four corners onto the window before running.', 'WARN');
+        showToast('No mirror outline found: the ROI is a default inset. Set the corners yourself.', 'warn');
+      }
       $('meta-motion').textContent = `${analysis.motion_profile} (${analysis.median_parallax_px}px)`;
       const blk = analysis.blockiness_index !== undefined ? Number(analysis.blockiness_index).toFixed(1) : '--';
       $('meta-darkfloor').textContent = `P10 ${analysis.dark_floor_p10} · Blk ${blk}`;
@@ -8509,25 +8513,38 @@
     // -------------------------------------------------------------------------
     // Contact Sheet & Side-by-Side Compositors
     // -------------------------------------------------------------------------
-    function buildContactSheetImageData(artifactsList) {
+    // `headerLines` are printed on a band above the grid (source, hash, time, engine), so the sheet identifies its
+    // evidence and run even when it is printed or pasted into a report.
+    function buildContactSheetImageData(artifactsList, headerLines = []) {
       const list = artifactsList.filter(a => a.imageData); // every still, in a 3-column grid
       if (!list.length) return null;
       const cols = Math.min(3, list.length);
       const rows = Math.ceil(list.length / cols);
       const cellW = 320, cellH = 210, headerH = 28;
+      const lines = headerLines.filter(Boolean);
+      const bandH = lines.length ? 10 + 16 * lines.length : 0;
       const c = document.createElement('canvas');
       c.width = cols * cellW;
-      c.height = rows * (cellH + headerH);
+      c.height = bandH + rows * (cellH + headerH);
       const ctx = c.getContext('2d');
       ctx.fillStyle = '#0d131f';
       ctx.fillRect(0, 0, c.width, c.height);
+      if (bandH) {
+        ctx.fillStyle = '#18202e';
+        ctx.fillRect(0, 0, c.width, bandH - 2);
+        ctx.font = '11px "JetBrains Mono", monospace';
+        lines.forEach((line, k) => {
+          ctx.fillStyle = k === 0 ? '#7dd3fc' : '#cbd5e1';
+          ctx.fillText(String(line).slice(0, 180), 8, 16 + 16 * k, c.width - 16);
+        });
+      }
 
       const tmp = document.createElement('canvas');
       list.forEach((art, idx) => {
         const col = idx % cols;
         const row = Math.floor(idx / cols);
         const x = col * cellW;
-        const y = row * (cellH + headerH);
+        const y = bandH + row * (cellH + headerH);
         ctx.fillStyle = '#131b2b';
         ctx.fillRect(x, y, cellW, headerH);
         ctx.fillStyle = '#e2e8f0';
@@ -8977,7 +8994,11 @@
 
         if (branches.includes('OUT_CONTACT_SHEET')) await guardReport('OUT_CONTACT_SHEET', async () => {
           setProgress('Rendering Annotated Forensic Contact Sheet...', 96);
-          const sheetImg = buildContactSheetImageData(runArtifacts);
+          const sheetImg = buildContactSheetImageData(runArtifacts, [
+            `MirrorLab ${APP_VERSION} (browser engine) · contact sheet${params.preview ? ' · NON-FORENSIC PREVIEW' : ''}`,
+            `Source ${source.fileName} · SHA-256 ${source.sha256 || 'not recorded (synthetic or live capture)'}`,
+            `Made ${new Date().toISOString().replace('T', ' ').slice(0, 19)} UTC · ${rangeLabel} · ${workerRes.T_n} frames`,
+          ]);
           if (sheetImg) {
             await keep('out_contact_sheet', 'OUT_CONTACT_SHEET', 'REPORT', 'Report · Annotated Forensic Contact Sheet (PNG)', sheetImg);
           }
@@ -11943,6 +11964,7 @@
 
     async function importSessionProfile(file) {
       if (!file) return;
+      let profileRefused = [];
       try {
         const txt = await file.text();
         const prof = JSON.parse(txt);
@@ -11996,6 +12018,16 @@
             if (st && Number.isFinite(lo)) out = Math.round((out - lo) / st) * st + lo;
             return Number(Math.max(lo, Math.min(hi, out)).toFixed(6));
           };
+          // A choice is applied only when it is one of the control's own options; an unknown value would blank the
+          // control and the run would read an empty string. What was refused is listed in the final message.
+          const refused = [];
+          const choose = (id, v, name) => {
+            const el = $(id);
+            if (v === undefined || v === null || !el) return;
+            if (Array.from(el.options || []).some((o) => o.value === v)) { el.value = v; return; }
+            refused.push(`${name} = ${JSON.stringify(v)}`);
+          };
+          profileRefused = refused;
           const slider = (id, valId, v, fmt = String) => {
             const c = clampTo(id, v);
             if (c === null) return;
@@ -12012,30 +12044,30 @@
             const c = clampTo('param-frame-step', p.frame_step);
             if (c !== null) { $('param-frame-step').value = String(c); $('param-b1-step').value = String(c); }
           }
-          if (p.sampling_mode) $('param-sampling-mode').value = p.sampling_mode;
+          choose('param-sampling-mode', p.sampling_mode, 'sampling_mode');
           if (typeof p.adjust_fps === 'boolean') $('chk-adjust-fps').checked = p.adjust_fps;
           slider('param-b1-clahe', 'val-b1-clahe', p.b1_clahe);
-          if (typeof p.analysis_res === 'string' && $('param-analysis-res')) $('param-analysis-res').value = p.analysis_res;
+          choose('param-analysis-res', p.analysis_res, 'analysis_res');
           if (['auto', 'bezel_ring', 'exterior', 'interior'].includes(p.b1_anchor)) $('param-b1-anchor').value = p.b1_anchor;
           slider('param-b1-lambda', 'val-b1-lambda', p.b1_lambda);
           slider('param-b2-gain', 'val-b2-gain', p.b2_gain, (v) => `${v}×`);
           if (typeof p.b2_planes === 'boolean') $('chk-b2-planes').checked = p.b2_planes;
           slider('param-b2-plane-thresh', 'val-b2-plane-thresh', p.b2_plane_thresh, (v) => `${Number(v).toFixed(1)} px`);
-          if (p.b3_ckpt) $('param-b3-ckpt').value = p.b3_ckpt;
+          choose('param-b3-ckpt', p.b3_ckpt, 'b3_ckpt');
           if (typeof p.b1_subpixel === 'boolean') $('chk-b1-subpixel').checked = p.b1_subpixel;
           if (p.gpu_mode === 'off' || p.gpu_mode === 'auto') $('chk-b4-gpu').checked = p.gpu_mode === 'auto';
           slider('param-b3-gamma', 'val-b3-gamma', p.b3_gamma);
           slider('param-b4-sharp', 'val-b4-sharp', p.b4_sharp);
           slider('param-b5-strength', 'val-b5-strength', p.b5_strength);
           if (p.b6_candidate && Array.from($('param-b6-candidate').options).some((o) => o.value === p.b6_candidate)) $('param-b6-candidate').value = p.b6_candidate;
-          if (p.b7_mode) $('param-b7-mode').value = p.b7_mode;
+          choose('param-b7-mode', p.b7_mode, 'b7_mode');
           slider('param-b7-boost', 'val-b7-boost', p.b7_boost, (v) => `${v}×`);
           slider('param-b8-dx', 'val-b8-dx', p.b8_dx, (v) => (v === 0 ? 'Auto' : String(v)));
           slider('param-b8-dy', 'val-b8-dy', p.b8_dy);
           slider('param-b8-alpha', 'val-b8-alpha', p.b8_alpha);
           if (typeof p.b8_alpha_auto === 'boolean') $('chk-b8-alpha-auto').checked = p.b8_alpha_auto;
           slider('param-b9-sens', 'val-b9-sens', p.b9_sensitivity, (v) => `${v}×`);
-          if (p.b10_band) $('param-b10-band').value = p.b10_band;
+          choose('param-b10-band', p.b10_band, 'b10_band');
           slider('param-b10-gain', 'val-b10-gain', p.b10_gain, (v) => `${v}×`);
           slider('param-b11-pct', 'val-b11-pct', p.b11_percentile, (v) => `P${v}`);
           if (p.b12_view && Array.from($('param-b12-view').options).some((o) => o.value === p.b12_view)) $('param-b12-view').value = p.b12_view;
@@ -12044,7 +12076,12 @@
         updateSamplingSummaryUi();
         renderStageFrame();
         if (state.engineMode === 'browser') runBrowserPreAnalysis();
-        showToast(`Loaded session profile from ${file.name}.`, 'success');
+        if (profileRefused.length) {
+          addLog(`Session profile ${file.name}: these values are not options of the control and were ignored: ${profileRefused.join(', ')}.`, 'WARN');
+          showToast(`Loaded ${file.name}, but ignored ${profileRefused.length} value(s) that are not valid options: ${profileRefused.join(', ')}.`, 'warn');
+        } else {
+          showToast(`Loaded session profile from ${file.name}.`, 'success');
+        }
       } catch (err) {
         showToast(`Invalid profile JSON: ${err.message}`, 'error');
       }
@@ -12937,9 +12974,10 @@
             renderCompareWipe();
           }
         } else if (e.key === 'i' || e.key === 'I') {
-          $('btn-set-in').click();
+          // Trim points belong to the Stage tab; on Results a stray key must not change the range of the next run.
+          if (!$('tab-stage').classList.contains('hidden')) $('btn-set-in').click();
         } else if (e.key === 'o' || e.key === 'O') {
-          $('btn-set-out').click();
+          if (!$('tab-stage').classList.contains('hidden')) $('btn-set-out').click();
         } else if (e.key === 'z' || e.key === 'Z') {
           $('chk-loupe').checked = !$('chk-loupe').checked;
           state.loupeEnabled = $('chk-loupe').checked;
