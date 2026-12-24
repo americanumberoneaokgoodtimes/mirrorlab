@@ -97,3 +97,15 @@ test('readCaseFields cleans the typed case number and examiner the way the serve
   assert.match(page, /\['Case number', d\.case\.case_id \|\| 'not recorded'\]/);
   assert.match(page, /case: man\.case \|\| null,/);
 });
+
+test('the forensic report prints the case number and examiner, and the Python request carries them (plan task 37)', async () => {
+  const { loadPage } = await import('./harness.mjs');
+  const ctx = loadPage('REPORT_SCHEMA', 'escapeHtml', 'applyH3', 'invertH3', 'annotationMapping', 'makeAnnotation', 'annotationPoint', 'buildForensicReportHtml');
+  const base = { generatedUtc: 'x', version: 'v', engine: 'browser', source: { file: 'a.avi', sha256: 'ab', fps: 25, fpsOrigin: 'container' }, runId: 'r', branches: [], roiQuad: null, artifacts: [], annotations: [], exports: [], engineNotes: [] };
+  const withCase = ctx.buildForensicReportHtml({ ...base, case: { case_id: '2026-0142', examiner: 'A. Examiner' } });
+  assert.match(withCase, /Case number[\s\S]{0,80}2026-0142/);
+  assert.match(withCase, /Examiner[\s\S]{0,80}A\. Examiner/);
+  assert.doesNotMatch(ctx.buildForensicReportHtml({ ...base, case: { case_id: null, examiner: null } }), /Case number/);
+  assert.doesNotMatch(ctx.buildForensicReportHtml(base), /Case number/);
+  assert.match(page, /mask_outside_roi: maskOutside,\n\s+\.\.\.readCaseFields\(\),/);
+});
