@@ -41,7 +41,7 @@ B8 and B9 thresholds were tuned on synthetic clips only.
 | R-04 | P2 | C | B4 blends a clip-wide median into every frame (40%) and sharpens; a moving reflection can be attenuated; the method is not stated in the artifact | **Method note added** 2026-12-23; weights unchanged, parameter and tier are your decision |
 | R-05 | P2 | C | B10 amplifies noise as readily as motion; the metric has no noise-floor reference | **Fixed** 2026-12-23 |
 | R-06 | P2 | C | History viewer decodes server frames at 960 px wide and does not say so; with a token it buffers whole source files in RAM | **Fixed** 2026-12-23 |
-| R-07 | P1 | C | The viewer rework is uncommitted again and nothing has ever been pushed off the device (disk at 97%) | Open |
+| R-07 | P1 | C | The viewer rework is uncommitted again and nothing has ever been pushed off the device (disk at 97%) | **Closed 2026-12-24:** committed and pushed; pull request #1 |
 | R-08 | P2 | S | The frame cap was removed (`MAX_ANALYSIS_FRAMES = 2**31 - 1`); for raw MJPEG with no frame count the RAM gate assumes 2000 frames while decoding may go to 10000 | **Reassessed** 2026-12-23: mostly refuted, see R-08 |
 | R-09 | P3 | C | B7 stretches each frame independently (flicker between frames); metrics record only mode and boost | **Disclosed** 2026-12-23 (method note; stretch unchanged) |
 | R-10 | P3 | C | Docs and test ergonomics (line counts, stale plan status column, 10+ minute full pytest run with no slow marker) | **Fixed** 2026-12-23 |
