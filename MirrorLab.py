@@ -7530,9 +7530,12 @@ def _check_cancelled(job_id: str) -> None:
             raise JobCancelledError("Job cancelled by user.")
 
 
-def _artifact_manifest_entries(item: dict[str, Any], run_dir: Path, run_id: str) -> list[dict[str, Any]]:
+def _artifact_manifest_entries(
+    item: dict[str, Any], run_dir: Path, run_id: str, with_hash: bool = True
+) -> list[dict[str, Any]]:
     """Manifest entries for one branch artifact: the artifact itself, plus B5's unstamped internal
-    image as its own EXPLORATORY entry so its hash is on record."""
+    image as its own EXPLORATORY entry so its hash is on record. `with_hash=False` is for the provisional
+    entries a running job shows: no SHA-256 (the sealed manifest at the end carries them) and `provisional: true`."""
     p = Path(item["path"])
     rel = p.relative_to(run_dir).as_posix()
     branch = item["branch"]
@@ -7547,15 +7550,19 @@ def _artifact_manifest_entries(item: dict[str, Any], run_dir: Path, run_id: str)
         "title": item["title"],
         "rel_path": rel,
         "url": f"/api/runs/{run_id}/{rel}",
-        "sha256": sha256_file(p),
         "metrics": {**item.get("metrics", {}), **metrics_extra},
     }
+    if with_hash:
+        entry["sha256"] = sha256_file(p)
+    else:
+        entry["provisional"] = True
     if item.get("video_path") and Path(item["video_path"]).exists():
         vp = Path(item["video_path"])
         vrel = vp.relative_to(run_dir).as_posix()
         entry["video_rel_path"] = vrel
         entry["video_url"] = f"/api/runs/{run_id}/{vrel}"
-        entry["video_sha256"] = sha256_file(vp)
+        if with_hash:
+            entry["video_sha256"] = sha256_file(vp)
     out = [entry]
     cp = item.get("clean_path")
     if cp and Path(cp).exists():
@@ -7568,7 +7575,7 @@ def _artifact_manifest_entries(item: dict[str, Any], run_dir: Path, run_id: str)
             "internal": True,
             "rel_path": crel,
             "url": f"/api/runs/{run_id}/{crel}",
-            "sha256": sha256_file(Path(cp)),
+            **({"sha256": sha256_file(Path(cp))} if with_hash else {"provisional": True}),
             "metrics": {**item.get("metrics", {}), **metrics_extra, "unstamped": True},
         })
     return out
@@ -7610,8 +7617,28 @@ def execute_job(job_id: str, req: RunRequest) -> None:
         branches_root.mkdir(parents=True, exist_ok=True)
         comp_dir.mkdir(parents=True, exist_ok=True)
 
+        artifacts: list[dict[str, Any]] = []  # rebound to B1's list below; read by announce_finished_branches
+        announced = [0]
+
+        def announce_finished_branches() -> None:
+            """Show each finished branch's artifacts to a page that is polling, before the whole job ends. These are
+            provisional (unhashed, unsealed); the sealed manifest at the end is the record. Never fails the job."""
+            try:
+                fresh = artifacts[announced[0]:]
+                announced[0] = len(artifacts)
+                entries: list[dict[str, Any]] = []
+                for item in fresh:
+                    if Path(item["path"]).exists():
+                        entries.extend(_artifact_manifest_entries(item, run_dir, req.run_id, with_hash=False))
+                if entries:
+                    with JOBS_LOCK:
+                        JOBS[job_id].setdefault("partial_artifacts", []).extend(entries)
+            except Exception:  # noqa: BLE001 - a display aid must not stop an analysis
+                logger.exception("Job %s: could not announce finished branches", job_id)
+
         def log_step(msg: str, pct: int) -> None:
             cancel_cb()
+            announce_finished_branches()  # the stage that just ended is complete once the next one starts
             logger.info("[%s] (%d%%) %s", job_id, pct, msg)
             with JOBS_LOCK:
                 JOBS[job_id]["logs"].append(msg)
@@ -7692,6 +7719,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 warnings=b1_warnings,
             )
         log_note(st.summary())
+        announce_finished_branches()  # B1 is complete: a polling page can show it while the other branches run
         stab_vid = b1_dir / "stabilized_mirror.mp4"
         rpca_lifted = b1_dir / "rpca_lowrank.png"  # the pure low-rank frame (name kept for B6 below)
         raw_ref = b1_dir / "raw_reference.png"
@@ -7990,6 +8018,7 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 if vid_art:
                     artifacts.append(vid_art)
 
+        announce_finished_branches()
         manifest_artifacts = []
         for item in artifacts:
             manifest_artifacts.extend(_artifact_manifest_entries(item, run_dir, req.run_id))
@@ -8764,6 +8793,8 @@ def api_job_status(job_id: str) -> dict[str, Any]:
             "manifest": job["manifest"],
             "manifest_sha256": job.get("manifest_sha256"),
             "error": job["error"],
+            # finished branches of a job that is still running (provisional, unhashed); the manifest has the final set
+            "partial_artifacts": list(job.get("partial_artifacts", [])) if job["status"] in {"queued", "running"} else [],
         }
 
 

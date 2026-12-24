@@ -29,7 +29,7 @@ test('fitRect letterboxes inside the cell and keeps the aspect ratio', () => {
 
 // Behaviour of renderCompareWipe / setCompareViewMode with the canvas layer replaced.
 function modeCtx() {
-  const ctx = loadPage('COMPARE_MODES', 'QUAD_PREFERRED_IDS', 'quadDefaultIndices', 'blinkPhaseAt', 'fitRect', 'compareActiveArtifacts', 'getMaxComparatorFrames', 'renderCompareWipe', 'setCompareViewMode', 'updateCompareModeUi', 'populateQuadPickers', 'blinkState');
+  const ctx = loadPage('COMPARE_MODES', 'QUAD_PREFERRED_IDS', 'quadDefaultIndices', 'blinkPhaseAt', 'fitRect', 'compareActiveArtifacts', 'getMaxComparatorFrames', 'renderCompareWipe', 'setCompareViewMode', 'OVERLAY_BLENDS', 'overlayOpts', 'overlayLabel', 'updateCompareModeUi', 'populateQuadPickers', 'blinkState');
   const els = {};
   const el = (id) => (els[id] ??= { id, value: '2', textContent: '', style: {}, disabled: false, attrs: {}, options: [], classList: { set: new Set(['hidden']), add(c) { this.set.add(c); }, remove(c) { this.set.delete(c); }, toggle(c, on) { on ? this.set.add(c) : this.set.delete(c); } }, setAttribute(k, v) { this.attrs[k] = v; }, add(o) { this.options.push(o); }, set innerHTML(v) { this.options = []; } });
   const calls = [];
@@ -87,4 +87,53 @@ test('an unknown mode is ignored', () => {
   const { ctx } = modeCtx();
   ctx.setCompareViewMode('sideways');
   assert.equal(ctx.state.compareViewMode, 'wipe');
+});
+
+test('overlay mode draws B over A with the chosen blend and opacity; holding B still shows B alone', () => {
+  const { ctx, calls, els } = modeCtx();
+  const seen = [];
+  ctx.paintCompareFrame = (t, l, r, a, b, f, wipe, opts) => { seen.push(opts); calls.push(['pair', wipe, opts ? opts.decor : true]); return true; };
+  ctx.state.overlayBlend = 'difference';
+  ctx.state.overlayAlpha = 0.25;
+  ctx.setCompareViewMode('overlay');
+  assert.equal(els['overlay-controls'].classList.set.has('hidden'), false, 'blend and opacity controls are shown');
+  assert.equal(els['compare-left-select'].disabled, false, 'both streams are still chosen with the A and B selects');
+  ctx.renderCompareWipe();
+  assert.equal(seen.at(-1).overlay.blend, 'difference');
+  assert.equal(seen.at(-1).overlay.alpha, 0.25);
+  ctx.state.blinkHold = true;
+  ctx.renderCompareWipe();
+  assert.equal(seen.at(-1).overlay, undefined, 'the hold-B key flips to the right stream whole');
+  ctx.setCompareViewMode('wipe');
+  assert.equal(els['overlay-controls'].classList.set.has('hidden'), true);
+});
+
+test('overlay opacity is clamped and every canvas blend operation is offered once', () => {
+  const { ctx } = modeCtx();
+  ctx.state.overlayAlpha = 7; assert.equal(ctx.overlayOpts().alpha, 1);
+  ctx.state.overlayAlpha = -1; assert.equal(ctx.overlayOpts().alpha, 0);
+  ctx.state.overlayAlpha = NaN; assert.equal(ctx.overlayOpts().alpha, 0.5);
+  const ops = Array.from(ctx.OVERLAY_BLENDS, (b) => b[0]);
+  assert.equal(new Set(ops).size, ops.length);
+  for (const need of ['source-over', 'multiply', 'screen', 'overlay', 'difference', 'soft-light', 'hard-light', 'darken', 'lighten', 'luminosity']) assert.ok(ops.includes(need), need);
+  assert.equal(ctx.overlayLabel({ blend: 'multiply', alpha: 0.5 }), 'Multiply 50%');
+});
+
+test('paintCompareFrame in overlay mode draws A plainly, then B with the blend operation and opacity set', () => {
+  const ctx = loadPage('OVERLAY_BLENDS', 'overlayOpts', 'overlayLabel', 'paintCompareFrame');
+  const log = [];
+  const g = {
+    _op: 'source-over', _a: 1,
+    get globalCompositeOperation() { return this._op; }, set globalCompositeOperation(v) { this._op = v; },
+    get globalAlpha() { return this._a; }, set globalAlpha(v) { this._a = v; },
+    fillRect() {}, save() {}, restore() {}, beginPath() {}, rect() {}, clip() {}, fillText() {}, measureText: () => ({ width: 50 }),
+    drawImage(img) { log.push([img.name, this._op, this._a]); },
+  };
+  const target = { width: 0, height: 0, getContext: () => g };
+  Object.assign(ctx, { drawArtifactFrameToOffscreen: () => true });
+  const L = { name: 'A', width: 40, height: 20 }, R = { name: 'B', width: 40, height: 20 };
+  const ok = ctx.paintCompareFrame(target, L, R, { title: 'one', bannerH: 0 }, { title: 'two', bannerH: 0 }, 0, 0, { decor: false, overlay: { blend: 'multiply', alpha: 0.4 } });
+  assert.equal(ok, true);
+  assert.deepEqual(log, [['A', 'source-over', 1], ['B', 'multiply', 0.4]]);
+  assert.deepEqual([target.width, target.height], [40, 20]);
 });

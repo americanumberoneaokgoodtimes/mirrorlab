@@ -806,6 +806,12 @@
           <button id="btn-view-wipe" type="button" class="px-2.5 py-1 rounded-lg font-semibold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 transition" aria-pressed="true">Wipe</button>
           <button id="btn-view-blink" type="button" class="px-2.5 py-1 rounded-lg font-semibold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 transition" aria-pressed="false">Blink</button>
           <button id="btn-view-quad" type="button" class="px-2.5 py-1 rounded-lg font-semibold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 transition" aria-pressed="false">2×2 Quad</button>
+          <button id="btn-view-overlay" type="button" class="px-2.5 py-1 rounded-lg font-semibold bg-cyan-500/20 hover:bg-cyan-500/30 text-cyan-300 border border-cyan-500/40 transition" aria-pressed="false" title="Lay stream B over stream A with a blend mode and a transparency">Overlay</button>
+          <span id="overlay-controls" class="hidden flex flex-wrap items-center gap-1">
+            <select id="overlay-blend" class="px-2 py-1 rounded-lg bg-lab-850 border border-lab-700 text-xs text-slate-200" title="How B is combined with A (A is the base, B is drawn on top)"></select>
+            <input id="overlay-opacity" type="range" min="0" max="100" step="1" value="50" style="width:7rem" title="Opacity of B over A" aria-label="Opacity of stream B over stream A">
+            <span id="overlay-opacity-val" class="font-mono text-slate-400">50%</span>
+          </span>
           <select id="blink-rate" class="hidden px-2 py-1 rounded-lg bg-lab-850 border border-lab-700 text-xs text-slate-200" title="Blink rate">
             <option value="1">1 Hz</option>
             <option value="2" selected>2 Hz</option>
@@ -1249,7 +1255,8 @@
       compareLeftIdx: 0,
       compareRightIdx: 1,
       wipeRatio: 0.5,
-      compareViewMode: 'wipe',   // wipe | blink | quad (T6.4)
+      compareViewMode: 'wipe',   // wipe | blink | quad | overlay (T6.4)
+      overlayBlend: 'source-over', overlayAlpha: 0.5,  // overlay mode: canvas blend operation for B over A, and B's opacity
       blinkHold: false,
       quadIdx: [null, null, null, null],
       ruler: { on: false, target: null, p0: null, p1: null, dragging: false, stream: 'right' },  // T6.3
@@ -1910,14 +1917,33 @@
 
     // Swaps in a finished run's results. Until then the previous ones stay, with their manifest.
     function publishRunResults(artifacts, manifest, fps) {
-      clearArtifactsAndRevokeUrls();
+      // A Python run shows each branch as it finishes (showPartialPythonResults): then the array is already the live one
+      // and its object URLs must survive; only another run's results are cleared.
+      const wasLive = state.artifacts === artifacts;
+      // Early results from the browser engine are a separate set that the final one replaces: keep what the examiner
+      // had on screen (the same two streams, the same frame) by artifact id.
+      const prior = !wasLive && state.artifacts.some((a) => a.provisional) ? {
+        left: (state.artifacts[state.compareLeftIdx] || {}).id, right: (state.artifacts[state.compareRightIdx] || {}).id,
+        frame: state.resFrameIdx, playing: state.resIsPlaying,
+      } : null;
+      if (!wasLive) clearArtifactsAndRevokeUrls();
       state.artifacts = artifacts;
       state.compareLoupeLock = null;
       state.manifest = manifest;
       state.processedFps = fps;
       $('manifest-preview').textContent = JSON.stringify(manifest, null, 2);
       $('preview-badge').classList.toggle('hidden', manifest.mode !== 'preview');
-      populateResultsTab();
+      populateResultsTab({ keep: wasLive });
+      if (prior) {
+        const li = artifacts.findIndex((a) => a.id === prior.left), ri = artifacts.findIndex((a) => a.id === prior.right);
+        if (li !== -1 && ri !== -1) {
+          state.compareLeftIdx = li; state.compareRightIdx = ri;
+          $('compare-left-select').value = String(li); $('compare-right-select').value = String(ri);
+          state.resFrameIdx = prior.frame; state.resIsPlaying = prior.playing && getMaxComparatorFrames() > 1;
+          $('btn-res-play').textContent = state.resIsPlaying ? 'Pause' : 'Play';
+          renderCompareWipe();
+        }
+      }
       switchTab('results');
     }
 
@@ -2268,7 +2294,7 @@
       };
     }
 
-    async function recordFramesToVideoDownload({ canvas, frameCount, drawFrame, fpsOut, filenameBase, session = null }) {
+    async function recordFramesToVideoDownload({ canvas, frameCount, drawFrame, fpsOut, filenameBase, session = null, note = undefined }) {
       const format = pickSupportedRecorderMime();
       if (!format || typeof canvas.captureStream !== 'function') {
         throw new Error('MediaRecorder / captureStream API unavailable in this browser.');
@@ -2334,8 +2360,8 @@
       a.download = `${filenameBase}.${ext}`;
       a.click();
       setTimeout(() => URL.revokeObjectURL(url), 2500);
-      const audit = await recordExportAudit(blob, `${filenameBase}.${ext}`, 'browser_video_export', slowFactor === 1 ? undefined
-        : `Viewing copy: plays ${slowFactor}x slower than the source (${Number(fpsOut).toFixed(3)} fps recorded at 30 fps); lossy re-encode.`);
+      const audit = await recordExportAudit(blob, `${filenameBase}.${ext}`, 'browser_video_export', slowFactor === 1 ? note
+        : (note ? note + ' ' : '') + `Viewing copy: plays ${slowFactor}x slower than the source (${Number(fpsOut).toFixed(3)} fps recorded at 30 fps); lossy re-encode.`);
       return { ext, sizeBytes: blob.size, sha256: audit ? audit.sha256 : null };
     }
 
@@ -2676,7 +2702,23 @@
     const CV_WORKER_SOURCE = `
       'use strict';
 
+      // One line per branch, stamped into every output's metrics (the 'done' message and the interim copies alike).
+      const BRANCH_METHODS_BROWSER = {
+        B1_HOMOGRAPHY_RPCA: 'translation-search stabilization, JS Robust PCA (IALM; anchor-basis rank 5 above 60 frames)',
+        B2_OPTICAL_FLOW: 'block Lucas-Kanade flow (JS)',
+        B3_RETINEXFORMER: 'luminance multi-scale Retinex approximation, no model',
+        B4_MULTIFRAME_SR: 'shared: temporal medians, bilinear 2x, bilateral 5, unsharp sigma 1.4',
+        B5_WINDOWSEAT: 'heuristic reflection suppression (exploratory, no model)',
+        B8_GHOST_DECONV: 'shared: Laplacian-autocorrelation signed 2-D offset with sparsity sign test, Wiener deconvolution (reg 0.015)',
+        B11_DARK_ENVELOPE: 'shared: per-pixel, per-channel nearest-rank low percentile over the stabilised 8-bit frames',
+        B12_IR_CHANNEL_ISO: 'shared: (R+B)/2-G magenta excess, raw R/G/B planes, BT.601 Cr/Cb, temporal std heat-map of the excess',
+      };
+
+      // Set by the main handler for the length of a run. Each branch announces itself with postProgress, so the outputs
+      // finished since the last announcement are handed to the page then, while the next branch computes.
+      let interimHook = null;
       function postProgress(label, pct) {
+        if (interimHook) interimHook();
         self.postMessage({ type: 'progress', label, pct });
       }
       function postLog(message, level) {
@@ -5591,6 +5633,7 @@
       }
 
       self.onmessage = async (e) => {
+        interimHook = null;  // a previous run's hook must not outlive it
         if (e.data && e.data.type === 'ghost_estimate') {
           // Pre-analysis ghost check: the same estimateGhost as B8, on the frames the page picked.
           try {
@@ -5678,6 +5721,31 @@
           const needRpca = emitB1 || branches.includes('B3_RETINEXFORMER') || branches.includes('B4_MULTIFRAME_SR') || branches.includes('B5_WINDOWSEAT') || branches.includes('B6_UNCERTAINTY_MAP');
 
           const outputs = [];
+          // Finished outputs go to the page as COPIES (later branches still read the originals, so their buffers cannot
+          // be transferred). A long clip (streamMode) sends stills only: its videos are lazy and would be computed twice.
+          let interimSent = 0;
+          interimHook = () => {
+            try {
+              if (interimSent >= outputs.length) return;
+              const list = [], bufs = [];
+              for (const o of outputs.slice(interimSent)) {
+                const copy = {
+                  id: o.id, branch: o.branch, tier: o.tier, title: o.title, w: o.w, h: o.h,
+                  needsExploratoryBanner: Boolean(o.needsExploratoryBanner), stillOnly: Boolean(streamMode && o.videoFrames),
+                  metrics: Object.assign({}, o.metrics, { engine: 'browser', method: BRANCH_METHODS_BROWSER[o.branch] || 'browser implementation' }),
+                  still: o.still.slice(), videoFrames: null,
+                };
+                bufs.push(copy.still.buffer);
+                if (!streamMode && o.videoFrames && o.videoFrames.length > 1) {
+                  copy.videoFrames = Array.from(o.videoFrames, (f) => f.slice());
+                  for (const f of copy.videoFrames) bufs.push(f.buffer);
+                }
+                list.push(copy);
+              }
+              interimSent = outputs.length;
+              self.postMessage({ type: 'interim_outputs', outputs: list }, bufs);
+            } catch (err) { /* a display aid: it must never stop the analysis */ }
+          };
           outputs.push({
             id: 'raw_baseline', branch: 'SOURCE', tier: 'FORENSIC',
             title: 'Raw Rectified Window Clip',
@@ -6224,16 +6292,6 @@
               .find(hasVideoOutput) || null;
           }
 
-          const BRANCH_METHODS_BROWSER = {
-            B1_HOMOGRAPHY_RPCA: 'translation-search stabilization, JS Robust PCA (IALM; anchor-basis rank 5 above 60 frames)',
-            B2_OPTICAL_FLOW: 'block Lucas-Kanade flow (JS)',
-            B3_RETINEXFORMER: 'luminance multi-scale Retinex approximation, no model',
-            B4_MULTIFRAME_SR: 'shared: temporal medians, bilinear 2x, bilateral 5, unsharp sigma 1.4',
-            B5_WINDOWSEAT: 'heuristic reflection suppression (exploratory, no model)',
-            B8_GHOST_DECONV: 'shared: Laplacian-autocorrelation signed 2-D offset with sparsity sign test, Wiener deconvolution (reg 0.015)',
-            B11_DARK_ENVELOPE: 'shared: per-pixel, per-channel nearest-rank low percentile over the stabilised 8-bit frames',
-            B12_IR_CHANNEL_ISO: 'shared: (R+B)/2-G magenta excess, raw R/G/B planes, BT.601 Cr/Cb, temporal std heat-map of the excess',
-          };
           for (const o of outputs) {
             o.metrics = Object.assign({}, o.metrics, { engine: 'browser', method: BRANCH_METHODS_BROWSER[o.branch] || 'browser implementation' });
           }
@@ -6270,6 +6328,7 @@
               o.still = null;
               o.videoFrames = null;
             }
+            interimHook = null;
             self.postMessage({
               type: 'done', streamed: true, outputs: heads,
               T_n, effectiveStep, unverifiedFraction, perFrameRatios, compositeRightId, branchSkips, branchErrors, warnings,
@@ -6289,6 +6348,7 @@
                 for (const vf of o.videoFrames) addBuf(vf);
               }
             }
+            interimHook = null;
             self.postMessage({
               type: 'done',
               outputs,
@@ -6383,7 +6443,7 @@
       };
     }
 
-    function runCvPipelineInWorker(payload, outputStore) {
+    function runCvPipelineInWorker(payload, outputStore, onInterim = null) {
       return new Promise((resolve, reject) => {
         const assembler = makeOutputAssembler(outputStore);
         if (typeof Worker === 'undefined') {
@@ -6412,6 +6472,8 @@
             setProgress(msg.label, msg.pct);
           } else if (msg.type === 'log') {
             addLog(msg.message, msg.level);
+          } else if (msg.type === 'interim_outputs') {
+            if (onInterim) onInterim(msg);
           } else if (msg.type === 'done') {
             cleanup();
             worker.terminate();
@@ -8843,6 +8905,14 @@
           (cropped ? `, cropped to the ROI box ${box.w}×${box.h} (of ${state.width}×${state.height})` : ' at full size (unmasked search needs the whole frame)') +
           ` = ${fmtBytes(sentBytes)} instead of ${fmtBytes(trimmedFrames.length * state.width * state.height * 4)}.`, 'INFO');
 
+        // Finished branches are shown while later ones compute; the calls run one after another.
+        const liveBrowser = { began: false, dead: false, arts: [], shown: 0 };
+        let liveChain = Promise.resolve();
+        const onInterim = (msg) => {
+          liveChain = liveChain.then(() => showPartialBrowserResults(msg.outputs, liveBrowser, source, Boolean(params.preview))).catch((err) => {
+            addLog(`Could not show an early result: ${err && err.message ? err.message : err}`, 'WARN');
+          });
+        };
         const workerRes = await runCvPipelineInWorker({
           clipFps,
           frames: workerFrames,
@@ -8857,7 +8927,9 @@
           params,
           rangeLabel,
           prePicked: { effectiveStep: picked.effectiveStep },
-        });
+        }, undefined, onInterim);
+        await liveChain;  // no early result may still be arriving when the final set is built
+        liveBrowser.dead = true;
         assertSameSource(source.generation);
 
         const effStep = Math.max(1.0, Number(workerRes.effectiveStep || params.frame_step || 1));
@@ -9034,6 +9106,13 @@
     async function buildPythonRunArtifacts(manifest, { apiUrl, decodeLimit, importAll, outputFps, generation }, runArtifacts) {
       for (const a of manifest.artifacts) {
         if (a.internal) continue; // unstamped internal files are evidence only, never displayed
+        const shown = runArtifacts.find((x) => x.id === a.id);
+        if (shown) {  // already on screen from a partial update: take the sealed record's values, keep the loaded pixels
+          shown.sha256 = a.sha256; shown.metrics = a.metrics || {}; shown.title = a.title; shown.tier = a.tier;
+          shown.provisional = false;
+          if (shown.lazyVideo) shown.lazyVideo.outputFps = outputFps;
+          continue;
+        }
         const rawImgUrl = `${apiUrl}${a.url}`;
         const rawVidUrl = a.video_url ? `${apiUrl}${a.video_url}` : null;
         let displayImgUrl = rawImgUrl;
@@ -9089,10 +9168,34 @@
           isVideoObjectUrl: isVidObj,
           bannerH: a.id === 'b5_windowseat' ? 34 : 0,
           sha256: a.sha256,
+          provisional: Boolean(a.provisional),  // listed while its job runs: not hashed or sealed yet
           metrics: a.metrics || {},
         });
         assertSameSource(generation);
     }
+    }
+
+    // Shows the branches a running Python job has finished, so B1 can be examined while B2 computes. The entries are
+    // provisional (no hash yet); the sealed manifest replaces their values when the job completes. The first call
+    // replaces the previous run's results with this run's live list.
+    async function showPartialPythonResults(entries, opts, runArtifacts, live) {
+      const known = new Set(runArtifacts.map((a) => a.id));
+      const fresh = (entries || []).filter((e) => !e.internal && !known.has(e.id));
+      if (!fresh.length) return;
+      const keep = live.began;
+      if (!live.began) {
+        live.began = true;
+        clearArtifactsAndRevokeUrls();
+        state.artifacts = runArtifacts;
+        state.manifest = null;  // the sealed manifest does not exist yet
+        state.processedFps = null;  // the clip's output rate is in the manifest; the readout falls back to the import rate
+        state.compareLoupeLock = null;
+        $('manifest-preview').textContent = JSON.stringify({ status: 'job running', note: 'The sealed manifest appears here when the job completes. Results shown meanwhile are provisional: not hashed or sealed yet.' }, null, 2);
+      }
+      await buildPythonRunArtifacts({ artifacts: fresh }, opts, runArtifacts);
+      populateResultsTab({ keep });
+      addLog(`Ready to view while the job continues (provisional, not yet sealed): ${fresh.map((e) => e.title).join('; ')}.`, 'INFO');
+      showToast(`${fresh.length} result${fresh.length === 1 ? '' : 's'} ready in the Results tab. The job is still running.`, 'info');
     }
 
     async function runPipelineOnPythonBackend(branches, params, maskOutside, generation) {
@@ -9142,6 +9245,11 @@
       addLog(`Remote job started: job_id=${job_id} (${formatSec(startSec)}–${formatSec(endSec)}, b1_frames=${params.b1_frames || 'ALL'}, step=${params.frame_step}, mask=${maskOutside})`);
 
       const runArtifacts = [];
+      const live = { began: false };
+      let published = false;
+      const decodeLimit = params.b1_frames > 0
+        ? Math.max(24, params.b1_frames)
+        : Math.max(120, state.frames.length || 300);
       let jobTerminal = false;  // the server has said completed, error or cancelled
       try {
         let done = false;
@@ -9194,18 +9302,19 @@
             ? 'Queued (waiting for worker slot)...'
             : (job.logs[job.logs.length - 1] || 'Processing...');
           setProgress(latestLog, job.status === 'queued' ? 5 : (job.progress || 25));
+          if (job.status === 'running' && Array.isArray(job.partial_artifacts) && job.partial_artifacts.length) {
+            await showPartialPythonResults(job.partial_artifacts, { apiUrl, decodeLimit, importAll: params.b1_frames === 0, outputFps: Number(state.fps || 15), generation }, runArtifacts, live);
+            assertSameSource(generation);
+          }
 
           if (job.status === 'cancelled') throw new Error('Cancelled by user.');
           if (job.status === 'error') throw new Error(job.error || 'Unknown backend error');
           if (job.status === 'completed') {
             done = true;
             const outputFps = Number(job.manifest.output_fps || state.fps || 15.0);
-            const decodeLimit = params.b1_frames > 0
-              ? Math.max(24, params.b1_frames)
-              : Math.max(120, state.frames.length || 300);
-
             await buildPythonRunArtifacts(job.manifest, { apiUrl, decodeLimit, importAll: params.b1_frames === 0, outputFps, generation }, runArtifacts);
             publishRunResults(runArtifacts, job.manifest, outputFps);
+            published = true;
             if (job.manifest_sha256) {
               addLog(`Manifest SHA-256 ${job.manifest_sha256}. Write it in your case notes, outside the evidence folder: it anchors every artifact hash in the bundle.`, 'SUCCESS');
             }
@@ -9222,6 +9331,9 @@
         }
       } finally {
         if (state.artifacts !== runArtifacts) revokeArtifactUrls(runArtifacts);
+        if (live.began && !published && state.artifacts === runArtifacts) {
+          addLog('The job did not finish. The results on screen are the branches that completed before it stopped; they are provisional (not hashed or sealed). The run files on the server are unchanged.', 'WARN');
+        }
         if (jobTerminal) {
           state.activeJobId = null;
           $('btn-cancel-job').classList.add('hidden');
@@ -9414,7 +9526,50 @@
     // -------------------------------------------------------------------------
     // Results Tab, Split-Screen Video Comparator, Safe DOM Cards & Exports
     // -------------------------------------------------------------------------
-    function populateResultsTab() {
+    // The browser engine's counterpart of showPartialPythonResults: the worker hands over copies of each branch's
+    // outputs as the next branch starts. They become provisional artifacts on screen; the final set replaces them.
+    async function showPartialBrowserResults(outs, live, source, preview) {
+      for (const out of outs) {
+        if (live.dead || source.generation !== state.uploadGeneration || state.browserCancelRequested) return;
+        if (!live.began) {
+          live.began = true;
+          clearArtifactsAndRevokeUrls();
+          state.artifacts = live.arts;
+          state.manifest = null;  // the manifest is written when the run is sealed
+          state.processedFps = null;
+          state.compareLoupeLock = null;
+          $('manifest-preview').textContent = JSON.stringify({ status: 'run in progress', note: 'The manifest is written when the run completes. Results shown meanwhile are provisional.' }, null, 2);
+        }
+        if (preview) { out.tier = 'EXPLORATORY'; out.metrics = { ...(out.metrics || {}), preview: true }; }
+        const stillImg = new ImageData(new Uint8ClampedArray(out.still), out.w, out.h);
+        const vidFrames = out.videoFrames ? out.videoFrames.map((vf) => new ImageData(vf, out.w, out.h)) : null;
+        let art;
+        if (out.needsExploratoryBanner) {
+          const stampedStill = stampExploratoryBannerCanvas(stillImg);
+          art = await registerArtifact(out.id, out.branch, out.tier, out.title, stampedStill.stampedImg, out.metrics,
+            vidFrames ? vidFrames.map((vf) => stampExploratoryBannerCanvas(vf).stampedImg) : null, stampedStill.bannerH);
+        } else {
+          art = await registerArtifact(out.id, out.branch, out.tier, out.title, stillImg, out.metrics, vidFrames, 0);
+        }
+        art.provisional = true;
+        if (out.stillOnly) art.stillOnlyNote = 'long clip: video appears when the run finishes';
+        if (live.dead || source.generation !== state.uploadGeneration) { revokeArtifactUrls([art]); return; }
+        live.arts.push(art);
+      }
+      if (!live.arts.length) return;
+      const shown = live.shown || 0;
+      populateResultsTab({ keep: shown > 0 });
+      const fresh = live.arts.slice(shown);
+      live.shown = live.arts.length;
+      addLog(`Ready to view while the run continues (provisional): ${fresh.map((a) => a.title).join('; ')}.` +
+        (fresh.some((a) => a.stillOnlyNote) ? ' Long clip: only the still frames are shown for now; the videos appear when the run finishes.' : ''), 'INFO');
+      if (shown > 0 || fresh.length > 1 || fresh[0].id !== 'raw_baseline') {
+        showToast(`${fresh.length} result${fresh.length === 1 ? '' : 's'} ready in the Results tab. The run is still going.`, 'info');
+      }
+    }
+
+    // keep: a live update while a job runs. The pair on screen, the frame and the playback state stay as the user left them.
+    function populateResultsTab({ keep = false } = {}) {
       const count = state.artifacts.length;
       $('results-count-badge').textContent = String(count);
       $('compare-empty-state').classList.toggle('hidden', count > 0);
@@ -9439,20 +9594,29 @@
         rightSel.add(new Option(a.title, idx));
       });
 
-      state.quadIdx = quadDefaultIndices(state.artifacts);
-      if (state.compareViewMode === 'quad') populateQuadPickers();
-      state.compareLeftIdx = 0;
       const rpcaIdx = state.artifacts.findIndex(a => a.id === 'b1_rpca');
-      state.compareRightIdx = rpcaIdx !== -1 ? rpcaIdx : Math.min(1, count - 1);
+      if (!keep || !state.quadIdx || state.quadIdx.some((i) => i === null)) state.quadIdx = quadDefaultIndices(state.artifacts);
+      if (state.compareViewMode === 'quad') populateQuadPickers();
+      if (!keep) {
+        state.compareLeftIdx = 0;
+        state.compareRightIdx = rpcaIdx !== -1 ? rpcaIdx : Math.min(1, count - 1);
+      } else {
+        state.compareLeftIdx = Math.min(state.compareLeftIdx, count - 1);
+        state.compareRightIdx = Math.min(state.compareRightIdx, count - 1);
+        // Both sides on one stream (only one result existed): move B to the best other one as soon as there is one.
+        if (state.compareLeftIdx === state.compareRightIdx && count > 1) state.compareRightIdx = rpcaIdx !== -1 && rpcaIdx !== state.compareLeftIdx ? rpcaIdx : (state.compareLeftIdx === 0 ? 1 : 0);
+      }
       leftSel.value = String(state.compareLeftIdx);
       rightSel.value = String(state.compareRightIdx);
 
       const maxVidFrames = getMaxComparatorFrames();
-      state.resFrameIdx = 0;
-      state.resIsPlaying = maxVidFrames > 1;
+      if (!keep) {
+        state.resFrameIdx = 0;
+        state.resIsPlaying = maxVidFrames > 1;
+        $('res-frame-scrubber').value = '0';
+      }
       $('results-playback-bar').classList.toggle('hidden', maxVidFrames <= 1);
       $('res-frame-scrubber').max = String(Math.max(0, maxVidFrames - 1));
-      $('res-frame-scrubber').value = '0';
       $('btn-res-play').textContent = state.resIsPlaying ? 'Pause' : 'Play';
 
       const grid = $('artifacts-grid');
@@ -9530,7 +9694,9 @@
         footer.className = 'flex items-center justify-between text-[10px] font-mono text-slate-400';
 
         const shaSpan = document.createElement('span');
-        shaSpan.textContent = `SHA: ${String(a.sha256 || '').slice(0, 10)}…`;
+        shaSpan.textContent = a.provisional ? 'provisional · not sealed yet' : `SHA: ${String(a.sha256 || '').slice(0, 10)}…`;
+        if (a.provisional) shaSpan.className = 'text-amber-300';
+        if (a.stillOnlyNote) shaSpan.title = a.stillOnlyNote;
         footer.appendChild(shaSpan);
 
         const actions = document.createElement('div');
@@ -11068,6 +11234,27 @@
         target.height = h;
       }
 
+      if (opts && opts.overlay) {
+        // A whole, then B on top with the chosen blend and opacity. A's banner (if any) is kept; B's is not drawn.
+        compareCtx.fillStyle = '#070a10';
+        compareCtx.fillRect(0, 0, w, h);
+        if (bL > 0) compareCtx.drawImage(offL, 0, 0, offL.width, bL, 0, 0, w, topBanner);
+        compareCtx.drawImage(offL, 0, bL, offL.width, offL.height - bL, 0, topBanner, w, bodyH);
+        compareCtx.save();
+        compareCtx.globalAlpha = opts.overlay.alpha;
+        compareCtx.globalCompositeOperation = opts.overlay.blend;
+        if (compareCtx.globalCompositeOperation !== opts.overlay.blend) compareCtx.globalCompositeOperation = 'source-over';  // this browser lacks the mode
+        compareCtx.drawImage(offR, 0, bR, offR.width, offR.height - bR, 0, topBanner, w, bodyH);
+        compareCtx.restore();
+        const txt = 'A ' + leftA.title + '  +  B ' + rightA.title + '  ·  ' + overlayLabel(opts.overlay);
+        compareCtx.font = 'bold 11px "JetBrains Mono", monospace';
+        const tw = Math.min(w - 16, compareCtx.measureText(txt).width + 14);
+        compareCtx.fillStyle = 'rgba(7, 10, 16, 0.84)';
+        compareCtx.fillRect(10, topBanner + 10, tw, 22);
+        compareCtx.fillStyle = '#e2e8f0';
+        compareCtx.fillText(txt, 17, topBanner + 25, tw - 14);
+        return true;
+      }
       const splitX = Math.round(w * wipeRatio);
       compareCtx.fillStyle = '#070a10';
       compareCtx.fillRect(0, 0, w, h);
@@ -11127,7 +11314,22 @@
     }
 
     // ---- Blink comparator and 2x2 quad view (T6.4) ----
-    const COMPARE_MODES = ['wipe', 'blink', 'quad'];
+    const COMPARE_MODES = ['wipe', 'blink', 'quad', 'overlay'];
+    // Blend operations the canvas offers, for the overlay view. A is the base and B is drawn on top.
+    const OVERLAY_BLENDS = [
+      ['source-over', 'Normal (cross-fade)'], ['difference', 'Difference'], ['exclusion', 'Exclusion'], ['multiply', 'Multiply'],
+      ['screen', 'Screen'], ['overlay', 'Overlay'], ['soft-light', 'Soft light'], ['hard-light', 'Hard light'],
+      ['darken', 'Darken'], ['lighten', 'Lighten'], ['color-dodge', 'Color dodge'], ['color-burn', 'Color burn'],
+      ['hue', 'Hue'], ['saturation', 'Saturation'], ['color', 'Color'], ['luminosity', 'Luminosity'],
+    ];
+    function overlayOpts() {
+      const alpha = Math.max(0, Math.min(1, Number(state.overlayAlpha)));
+      return { blend: state.overlayBlend, alpha: Number.isFinite(alpha) ? alpha : 0.5 };
+    }
+    function overlayLabel(o) {
+      const name = (OVERLAY_BLENDS.find((b) => b[0] === o.blend) || [o.blend, o.blend])[1];
+      return name + ' ' + Math.round(o.alpha * 100) + '%';
+    }
     const QUAD_PREFERRED_IDS = ['raw_baseline', 'b1_rpca', 'b8_ghost_deconv', 'b9_lens_glint'];
     const _offQuad = [0, 1, 2, 3].map(() => document.createElement('canvas'));
     const blinkState = { timer: null, phase: 0 };  // phase 0 = left stream, 1 = right stream
@@ -11205,6 +11407,7 @@
       }
       $('blink-rate').classList.toggle('hidden', state.compareViewMode !== 'blink');
       $('quad-pickers').classList.toggle('hidden', state.compareViewMode !== 'quad');
+      $('overlay-controls').classList.toggle('hidden', state.compareViewMode !== 'overlay');
       compareCanvas.style.cursor = state.compareViewMode === 'wipe' ? 'ew-resize' : 'default';
       $('compare-left-select').disabled = state.compareViewMode === 'quad';
       $('compare-right-select').disabled = state.compareViewMode === 'quad';
@@ -11251,6 +11454,8 @@
       let painted;
       if (mode === 'quad') {
         painted = paintQuadFrame(compareCanvas, _offQuad, state.quadIdx.map((i) => (i === null ? null : state.artifacts[i] || null)), state.resFrameIdx);
+      } else if (mode === 'overlay' && !state.blinkHold) {
+        painted = paintCompareFrame(compareCanvas, _offL, _offR, leftA, rightA, state.resFrameIdx, 0, { decor: false, overlay: overlayOpts() });
       } else if (mode === 'blink' || state.blinkHold) {
         // The wipe at 0 or 1 shows one stream whole; no divider or handle is drawn, so nothing marks the join.
         const showRight = state.blinkHold ? true : blinkState.phase === 1;
@@ -11321,6 +11526,8 @@
       state.resIsPlaying = false;
       $('btn-res-play').textContent = 'Play';
       const wipe = state.wipeRatio;
+      const ovl = state.compareViewMode === 'overlay' ? overlayOpts() : null;  // the file shows what the screen shows
+      const paintOpts = ovl ? { decor: false, overlay: ovl } : undefined;
       try {
         const recCanvas = document.createElement('canvas');
         const recL = document.createElement('canvas');
@@ -11328,18 +11535,19 @@
         const reels = [leftA, rightA].map((a) => a.videoFrames).filter((v) => v && v.isReel);
         const loadFrame = (i) => Promise.all(reels.map((r) => r.load(i)));
         await loadFrame(0);
-        if (!paintCompareFrame(recCanvas, recL, recR, leftA, rightA, 0, wipe)) throw new Error('first frame is not decodable yet');
+        if (!paintCompareFrame(recCanvas, recL, recR, leftA, rightA, 0, wipe, paintOpts)) throw new Error('first frame is not decodable yet');
         showToast(`Recording ${maxF}-frame split-screen video...`, 'info');
         const { ext } = await recordFramesToVideoDownload({
           canvas: recCanvas,
           frameCount: maxF,
           drawFrame: async (f) => {
             await loadFrame(f);
-            if (!paintCompareFrame(recCanvas, recL, recR, leftA, rightA, f, wipe)) throw new Error(`frame ${f + 1} could not be drawn`);
+            if (!paintCompareFrame(recCanvas, recL, recR, leftA, rightA, f, wipe, paintOpts)) throw new Error(`frame ${f + 1} could not be drawn`);
             loadFrame(f + 1).catch(() => {});  // ready before the recorder asks for it
           },
           fpsOut: state.processedFps || state.fps || 15,
-          filenameBase: `mirrorlab_${leftA.id}_vs_${rightA.id}_${Date.now()}`,
+          filenameBase: `mirrorlab_${leftA.id}_${ovl ? 'over' : 'vs'}_${rightA.id}_${Date.now()}`,
+          note: ovl ? `Overlay view: ${leftA.id} (base) with ${rightA.id} drawn on top, ${overlayLabel(ovl)}. A derived picture from two artifacts, not an analysis artifact; lossy re-encode.` : undefined,
           session,
         });
         showToast(`Split-screen video (.${ext}) exported!`, 'success');
@@ -12837,6 +13045,15 @@
       });
 
       for (const m of COMPARE_MODES) $('btn-view-' + m).addEventListener('click', () => setCompareViewMode(m));
+      for (const [value, label] of OVERLAY_BLENDS) $('overlay-blend').add(new Option(label, value));
+      $('overlay-blend').value = state.overlayBlend;
+      $('overlay-opacity').value = String(Math.round(state.overlayAlpha * 100));
+      $('overlay-blend').addEventListener('change', () => { state.overlayBlend = $('overlay-blend').value; renderCompareWipe(); });
+      $('overlay-opacity').addEventListener('input', () => {
+        state.overlayAlpha = Number($('overlay-opacity').value) / 100;
+        $('overlay-opacity-val').textContent = $('overlay-opacity').value + '%';
+        renderCompareWipe();
+      });
       $('btn-ruler-stage').addEventListener('click', () => setRulerTarget('stage'));
       $('btn-ruler-compare').addEventListener('click', () => setRulerTarget('compare'));
       $('btn-ruler-clear').addEventListener('click', () => { state.ruler.p0 = state.ruler.p1 = null; updateRulerPanel(); if (state.frames.length) renderStageFrame(); if (state.artifacts.length) renderCompareWipe(); });
