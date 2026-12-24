@@ -136,7 +136,7 @@
             <div id="meta-motion" class="font-mono text-emerald-300 font-semibold mt-0.5 truncate">LATERAL_PARALLAX</div>
           </div>
           <div class="bg-lab-950/70 border border-lab-800 rounded-xl p-2.5">
-            <div class="text-slate-400">Dark Floor / 8×8 Blk</div>
+            <div class="text-slate-400">Dark Floor / 8×8 blockiness (×1.00 = clean)</div>
             <div id="meta-darkfloor" class="font-mono text-slate-100 font-semibold mt-0.5 truncate">-- / --</div>
           </div>
           <div class="bg-lab-950/70 border border-lab-800 rounded-xl p-2.5">
@@ -7321,6 +7321,52 @@
       return search(STREAM_MIN_FRAMES, cap) || search(1, STREAM_MIN_FRAMES - 1);
     }
 
+    // Frame Range import: 1-based frame numbers of the source file to seconds at the source's rate.
+    function frameRangeToSeconds(startFrame, endFrame, sourceFps) {
+      const fps = Number(sourceFps) > 0 ? Number(sourceFps) : 30;
+      const s = Math.max(0, (startFrame - 1) / fps);
+      return [s, Math.max(s, (endFrame - 1) / fps)];
+    }
+
+    // Coarse label for the pre-analysis panel from the mean absolute red-channel difference between the first and last
+    // frame of the trim inside the ROI. It is a hint, not a measurement of camera motion (the Python engine registers
+    // features instead). Below the noise floor the scene is still; with nothing measured it is unknown.
+    const MOTION_STILL_LEVEL = 1.5;
+    const MOTION_PARALLAX_LEVEL = 8;
+    function browserMotionProfile({ hasRange, measured, meanAbsDiff }) {
+      if (!hasRange) return 'STATIC';
+      if (!(measured > 0)) return 'UNKNOWN';
+      if (meanAbsDiff < MOTION_STILL_LEVEL) return 'STATIC';
+      return meanAbsDiff > MOTION_PARALLAX_LEVEL ? 'LATERAL_PARALLAX' : 'ROTATIONAL_PAN';
+    }
+
+    // On-grid / off-grid step ratio over 8-pixel block boundaries inside the mask (about 1 = no block structure; the
+    // Python engine's blockiness_ratio is the same measure). null when there is no grid or nothing inside the mask.
+    function blockinessRatio(lum, w, h, mask) {
+      if (w < 16 || h < 16) return null;
+      let onS = 0, onN = 0, offS = 0, offN = 0;
+      for (let y = 0; y < h; y++) {
+        for (let x = 0; x < w - 1; x++) {
+          const p = y * w + x;
+          if (mask && !(mask[p] && mask[p + 1])) continue;
+          const d = Math.abs(lum[p + 1] - lum[p]);
+          if ((x + 1) % 8 === 0) { onS += d; onN++; } else { offS += d; offN++; }
+        }
+      }
+      for (let y = 0; y < h - 1; y++) {
+        for (let x = 0; x < w; x++) {
+          const p = y * w + x;
+          if (mask && !(mask[p] && mask[p + w])) continue;
+          const d = Math.abs(lum[p + w] - lum[p]);
+          if ((y + 1) % 8 === 0) { onS += d; onN++; } else { offS += d; offN++; }
+        }
+      }
+      if (!onN || !offN) return null;
+      const on = onS / onN, off = offS / offN;
+      if (off < 1e-6) return on < 1e-6 ? 1 : null;
+      return on / off;
+    }
+
     function evaluateRamGate(nFrames, natW, natH, decodeW, decodeH, branchCount) {
       const budget = getRamBudget();
       const est = state.engineMode === 'python'
@@ -7623,10 +7669,10 @@
           reportImportShortfall(res.summary, res.planned.length, res.notes, { index_basis: 'file_frame_index', sampling_mode: 'step', truncated_by_budget: res.truncated });
         } else {
           let sSec = 0, eSec = probe ? probe.duration : null;
-          const refFps = importOpts.targetFps > 0 ? importOpts.targetFps : (probe?.detectedFps || 30);
           if (importOpts.scope === 'frame_range') {
-            sSec = Math.max(0, (importOpts.startFrame - 1) / refFps);
-            eSec = Math.max(sSec, (importOpts.endFrame - 1) / refFps);
+            // Frame numbers are frames of the source file, so only the source's own rate converts them. The target
+            // rate only resamples what is imported; using it here moved the range whenever a target was set.
+            [sSec, eSec] = frameRangeToSeconds(importOpts.startFrame, importOpts.endFrame, probe?.detectedFps || 30);
           } else if (importOpts.scope === 'time_range') {
             sSec = importOpts.startSec;
             eSec = importOpts.endSec;
@@ -7956,7 +8002,7 @@
         showToast('No mirror outline found: the ROI is a default inset. Set the corners yourself.', 'warn');
       }
       $('meta-motion').textContent = `${analysis.motion_profile} (${analysis.median_parallax_px}px)`;
-      const blk = analysis.blockiness_index !== undefined ? Number(analysis.blockiness_index).toFixed(1) : '--';
+      const blk = Number.isFinite(analysis.blockiness_index) ? '×' + Number(analysis.blockiness_index).toFixed(2) : 'n/a';
       $('meta-darkfloor').textContent = `P10 ${analysis.dark_floor_p10} · Blk ${blk}`;
       setGhostReadout(analysis.ghosting, analysis.ghosting.red_blue_transmission_skew);
       if (analysis.hardware) {
@@ -8469,40 +8515,24 @@
       }
       const rbSkew = darkCnt ? ((rSum / darkCnt + 1) / (bSum / darkCnt + 1)).toFixed(2) : '1.00';
 
-      let blkSum = 0, blkCnt = 0;
-      for (let y = 8; y < h - 1; y += 8) {
-        for (let x = 1; x < w - 1; x++) {
-          const p = y * w + x;
-          if (mask[p] && mask[p - w]) {
-            blkSum += Math.abs(lumGrid[p] - lumGrid[p - w]);
-            blkCnt++;
-          }
-        }
-      }
-      for (let y = 1; y < h - 1; y++) {
-        for (let x = 8; x < w - 1; x += 8) {
-          const p = y * w + x;
-          if (mask[p] && mask[p - 1]) {
-            blkSum += Math.abs(lumGrid[p] - lumGrid[p - 1]);
-            blkCnt++;
-          }
-        }
-      }
-      const blockiness = blkCnt ? (blkSum / blkCnt).toFixed(1) : '0.0';
+      // The 8x8 grid only exists at the file's own size: frames that were resized on import have none to measure.
+      const scaled = state.nativeWidth > 0 && state.width !== state.nativeWidth;
+      const blkRatio = scaled ? null : blockinessRatio(lumGrid, w, h, mask);
+      const blockiness = blkRatio === null ? 'n/a' + (scaled ? ' (scaled)' : '') : '×' + blkRatio.toFixed(2);
 
-      let diffSum = 0;
-      if (state.trimEndIdx > state.trimStartIdx) {
+      let diffSum = 0, diffCount = 0;
+      const hasRange = state.trimEndIdx > state.trimStartIdx;
+      if (hasRange) {
         const a = state.frames[state.trimStartIdx].data;
         const b = state.frames[state.trimEndIdx].data;
-        let cnt = 0;
         for (let p = 0; p < w * h; p += 4) {
           if (!mask[p]) continue;
           diffSum += Math.abs(a[p * 4] - b[p * 4]);
-          cnt++;
+          diffCount++;
         }
-        diffSum /= Math.max(1, cnt);
+        diffSum /= Math.max(1, diffCount);
       }
-      const motion = state.trimEndIdx <= state.trimStartIdx ? 'STATIC' : diffSum > 8 ? 'LATERAL_PARALLAX' : 'ROTATIONAL_PAN';
+      const motion = browserMotionProfile({ hasRange, measured: diffCount, meanAbsDiff: diffSum });
       $('meta-motion').textContent = motion;
       $('meta-darkfloor').textContent = `P10 ${p10.toFixed(1)} · Blk ${blockiness}`;
       setGhostReadout(null, rbSkew);
@@ -12637,19 +12667,23 @@
       try { headerWasCollapsed = localStorage.getItem(HEADER_COLLAPSED_KEY) === '1'; } catch (_) {}
       if (headerWasCollapsed) setHeaderCollapsed(true);
 
-      const syncApiUrlInput = () => {
-        const prev = state.apiUrl;
+      // Each keystroke changes the address the page would use, but the run id belongs to the server it came from: it is
+      // dropped only when a different address is committed (change: Enter or leaving the box), not while typing.
+      let committedApiUrl = getApiUrl();
+      const onApiUrlInput = () => { getApiUrl(); saveUserSettings(); };
+      const onApiUrlChange = () => {
         const next = getApiUrl();
         saveUserSettings();
-        if (next !== prev) {
+        if (next !== committedApiUrl) {
+          committedApiUrl = next;
           state.pythonRunId = null;
           syncRemoteRunButtons();
           syncReimportButton();
           $('api-status-dot').className = 'w-2 h-2 rounded-full bg-slate-500';
         }
       };
-      $('api-url-input').addEventListener('input', syncApiUrlInput);
-      $('api-url-input').addEventListener('change', syncApiUrlInput);
+      $('api-url-input').addEventListener('input', onApiUrlInput);
+      $('api-url-input').addEventListener('change', onApiUrlChange);
       $('api-token-input').addEventListener('input', () => { state.apiToken = $('api-token-input').value.trim(); });
       $('btn-delete-remote-run').addEventListener('click', handleDeleteRemoteRun);
       $('btn-delete-run-manifest').addEventListener('click', handleDeleteRemoteRun);

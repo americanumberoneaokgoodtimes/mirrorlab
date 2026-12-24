@@ -3922,6 +3922,34 @@ def detect_mirror_quad(frame_bgr: np.ndarray, info: dict[str, Any] | None = None
     return clamp_quad_to_frame(order_quad_clockwise(best_quad), w, h)
 
 
+def blockiness_ratio(lum: np.ndarray, mask: np.ndarray | None = None) -> float | None:
+    """Block-codec artefact index: the mean absolute luminance step across 8-pixel block boundaries divided by the mean
+    step between all other neighbouring pixels. About 1.0 for a picture with no block structure; clearly above 1 when
+    8x8 blocks show. Measured on the decoded frame as it is (a warp or a resize moves the grid), inside `mask`.
+    None when there is no grid to measure (too small, or no pixel inside the mask); 1.0 for a perfectly flat area."""
+    lum = np.asarray(lum, dtype=np.float32)
+    h, w = lum.shape[:2]
+    if h < 16 or w < 16:
+        return None
+    m = np.ones((h, w), bool) if mask is None else np.asarray(mask).astype(bool)
+    on_sum = on_n = off_sum = off_n = 0.0
+    for d, mm, axis_len in ((np.abs(np.diff(lum, axis=1)), m[:, 1:] & m[:, :-1], w), (np.abs(np.diff(lum, axis=0)), m[1:, :] & m[:-1, :], h)):
+        # a step between pixel i and i+1 crosses a block boundary when (i + 1) % 8 == 0
+        boundary = ((np.arange(axis_len - 1) + 1) % 8) == 0
+        if axis_len == w:
+            on, off = d[:, boundary][mm[:, boundary]], d[:, ~boundary][mm[:, ~boundary]]
+        else:
+            on, off = d[boundary, :][mm[boundary, :]], d[~boundary, :][mm[~boundary, :]]
+        on_sum += float(on.sum()); on_n += on.size
+        off_sum += float(off.sum()); off_n += off.size
+    if on_n == 0 or off_n == 0:
+        return None
+    on_mean, off_mean = on_sum / on_n, off_sum / off_n
+    if off_mean < 1e-6:
+        return 1.0 if on_mean < 1e-6 else None
+    return float(on_mean / off_mean)
+
+
 def compute_ghosting_metrics(roi_bgr: np.ndarray, roi_frames: Any = None) -> dict[str, Any]:
     """Pre-analysis ghost check: estimate_ghost over the rectified ROI frames (the mid frame alone when
     roi_frames is empty), plus the red/blue skew of the mid frame's dark pixels."""
@@ -4081,12 +4109,8 @@ def finish_analysis(
 
     lum = cv2.cvtColor(roi_crop, cv2.COLOR_BGR2YCrCb)[:, :, 0].astype(np.float32)
     dark_p10 = float(np.percentile(lum, 10))
-    if lum.shape[0] > 16 and lum.shape[1] > 16:
-        h_diff = np.abs(lum[:, 7:-1:8] - lum[:, 8::8])
-        v_diff = np.abs(lum[7:-1:8, :] - lum[8::8, :])
-        blockiness = float((np.mean(h_diff) + np.mean(v_diff)) * 0.5)
-    else:
-        blockiness = 0.0
+    # Blockiness is measured on the decoded frame, not on the warped crop: the warp resamples the 8x8 grid away.
+    blockiness = blockiness_ratio(cv2.cvtColor(mid_frame, cv2.COLOR_BGR2YCrCb)[:, :, 0], roi_mask > 0)
 
     roi_frames: list[np.ndarray] = []
     if col.orb_gray:
@@ -4122,7 +4146,8 @@ def finish_analysis(
         "roi_quad": roi_quad,
         "roi_source": roi_source,
         "dark_floor_p10": round(dark_p10, 2),
-        "blockiness_index": round(blockiness, 3),
+        "blockiness_index": None if blockiness is None else round(blockiness, 3),
+        "blockiness_note": "on-grid / off-grid step ratio on the decoded frame inside the ROI: about 1.0 is clean, well above 1 means 8x8 block artefacts",
         "ghosting": ghosting,
         "hardware": hw,
         "preview_width": pw,

@@ -66,3 +66,17 @@ test('the browser manifest records the analysis size and the cap (plan task 24)'
   assert.match(d.note, /Python engine only/);
   assert.match(page, /analysis_resolution: describeAnalysisResolution\(q, rectW, rectH\)/);
 });
+
+test('typing in the API URL does not drop the run id; committing a different URL does (plan task 36)', () => {
+  const i = page.indexOf('const onApiUrlInput = () =>');
+  assert.ok(i > 0);
+  const body = page.slice(i, page.indexOf("$('api-token-input')", i));
+  // the handler wired to every keystroke only saves; the one that resets the run id is wired to 'change'
+  const wired = [...body.matchAll(/\$\('api-url-input'\)\.addEventListener\('(\w+)', (\w+)\)/g)].map((m) => [m[1], m[2]]);
+  const onInput = wired.find((w) => w[0] === 'input')[1];
+  const onChange = wired.find((w) => w[0] === 'change')[1];
+  assert.notEqual(onInput, onChange, 'input and change must not share one handler');
+  const fnBody = (name) => { const s = body.indexOf(`const ${name} = `); const e = body.slice(s + 10).search(/\n      (const |\$\()/); return body.slice(s, s + 10 + e); };
+  assert.doesNotMatch(fnBody(onInput), /pythonRunId = null/);
+  assert.match(fnBody(onChange), /pythonRunId = null/);
+});

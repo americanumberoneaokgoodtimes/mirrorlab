@@ -197,7 +197,10 @@ Method: each task's named identifiers and behaviour were looked up in the curren
 | T37 contact sheet | **Fixed 2026-12-24:** both engines print a header band on the sheet (version and engine, run and job id for Python, source name and SHA-256, UTC time, range, frame count; the browser marks a preview run). The plan's case-number and examiner fields were not added: they need a place to enter them and a decision on what goes in the sealed manifest. |
 | T36 UI state | **Partly fixed 2026-12-24:** the profile import already checked the ROI and clamped numbers; it now also refuses a dropdown value that is not one of the control's options (it used to blank the control) and names what it ignored. The I and O trim shortcuts now work only on the Stage tab. Not touched: typing in the API URL dropping the run id, and the histogram not following trim. |
 | T19 pre-analysis | **Partly fixed 2026-12-24:** `analysis.roi_source` (`detected`, `default_inset`, `user_override`) is returned, and the page warns when the ROI is the default inset. Not checked: the browser motion profile for identical frames, and blockiness measured on the source ROI. |
-| T15, T39 | Not checked (frame-range conversion with the source fps; benchmarks). |
+| T15 frame range | **Fixed 2026-12-24:** the Frame Range import used the target rate to turn source frame numbers into seconds; it now uses the source rate. |
+| T19 rest | **Fixed 2026-12-24:** the browser motion label (still, noisy-still, unknown) and blockiness as an on-grid / off-grid ratio on the unwarped decoded frame in both engines. |
+| T36 rest | **Fixed 2026-12-24:** the API URL no longer drops the run id while typing. The histogram and pre-analysis already follow trim changes (`scheduleBrowserPreAnalysis` runs from every trim handler); only playback position is not followed, and that is left. |
+| T39 benchmarks | **Done 2026-12-24:** `tests/bench.py` and `tests/js/bench.mjs`, baseline table in the CHANGELOG. The plan's hot-path optimisations (cache the B8 filter, histogram percentiles, and so on) were not done: nothing measured says they matter, and the plan said to change only what the measurement supports. |
 
 ## 5. Ordered work plan
 
