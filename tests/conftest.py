@@ -22,6 +22,11 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(REPO))
 
 
+def pytest_configure(config):
+    config.addinivalue_line(
+        "markers", "slow: runs the Node engine alongside Python (over 10 s each); skip with -m 'not slow'")
+
+
 @pytest.fixture(scope="session")
 def M(tmp_path_factory):
     """The MirrorLab module. Importing it creates ./runs, so import from a scratch directory."""

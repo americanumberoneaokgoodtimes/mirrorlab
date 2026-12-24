@@ -31,4 +31,4 @@ Import the helpers with `from conftest import run_job, write_video`.
 Arrays and objects returned from a context belong to another realm, so `assert.deepStrictEqual`
 rejects them against local literals. Compare `JSON.stringify` output or spread into a local value.
 
-The full Python suite takes about 6 minutes on a phone and the JS suite about 3; run the one file you touched first (`pytest tests/test_x.py -q`, `node --test tests/js/x.test.mjs`) and the full suites before a commit. Do not add a second `-q`: it hides the pass count.
+The full Python suite takes about 6 minutes on a phone and the JS suite about 3; run the one file you touched first (`pytest tests/test_x.py -q`, `node --test tests/js/x.test.mjs`) and the full suites before a commit. Do not add a second `-q`: it hides the pass count. The three tests that run the Node engine next to Python are marked `slow` (about 48 s of the run); `-m 'not slow'` skips them for a quick pass, but run them before a commit that touches B8.

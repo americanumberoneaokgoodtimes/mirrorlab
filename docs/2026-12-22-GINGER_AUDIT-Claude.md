@@ -147,7 +147,7 @@ scale factors or use clip-level statistics. Metrics add `stretch: per_frame|clip
 - The 2026-12-14 plan's status column is still all `[ ]` (G-16, N-13).
 - The full pytest run takes over 10 minutes on this device and `-q` hides the count; add a `slow` marker, a `tests/README.md` line for the
   quick subset, and use `-q` without the second `-q`.
-- [x] Line counts and README note. [ ] `slow` marker not added; the 2026-12-14 plan status column is still stale.
+- [x] Line counts and README note. [x] `slow` marker added 2026-12-23 on the three Node-vs-Python ghost tests (the rest of the run is a long tail under 6 s each). The 2026-12-14 plan has no status column to update; that part of the finding was mistaken.
 
 ## 4a. Real-footage validation (2026-12-23)
 

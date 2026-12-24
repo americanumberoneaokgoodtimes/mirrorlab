@@ -242,12 +242,14 @@ def node_dump():
     return json.loads(out)
 
 
+@pytest.mark.slow
 def test_fixtures_are_identical_in_both_languages():
     js = node_dump()["checksums"]
     for name in gf.CASES:
         assert js[name] == gf.checksum(gf.case_clip(name)), name
 
 
+@pytest.mark.slow
 def test_python_and_browser_engines_agree_on_offsets_and_deconvolution(M):
     js = node_dump()
     for name in gf.CASES:
@@ -271,6 +273,7 @@ def test_python_and_browser_engines_agree_on_offsets_and_deconvolution(M):
     assert int(np.abs(out[:, :, 0].astype(np.int16) - jd).max()) <= 3
 
 
+@pytest.mark.slow
 def test_sign_test_arithmetic_is_identical_in_both_engines(M):
     """The review's lattice case split the engines because the Wiener sign test padded differently
     (power of two in the browser, unpadded in Python). The deconvolved planes now agree."""
