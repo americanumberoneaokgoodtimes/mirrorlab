@@ -1,5 +1,7 @@
 # Evidence: uploaded source media and results. Never commit.
 runs/
+.env
+*.log
 
 # Environments, caches and tool state
 .venv/
@@ -14,3 +16,11 @@ node_modules/
 gpu/mirrorlab-gpu
 gpu/*.spv
 gpu/.shm_*
+
+# tailwind/rebuild.sh temporaries
+tailwind/.scan.html
+tailwind/out.css
+
+# External model checkouts
+Retinexformer/
+windowseat-reflection-removal/

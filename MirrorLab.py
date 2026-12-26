@@ -1615,7 +1615,14 @@ class H264Writer:
             proc.stdin.close()  # type: ignore[union-attr]
         except OSError:
             pass
-        err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()  # type: ignore[union-attr]
+        err = ""
+        try:
+            err = (proc.stderr.read() or b"").decode("utf-8", "replace").strip()  # type: ignore[union-attr]
+        finally:
+            try:
+                proc.stderr.close()  # type: ignore[union-attr]
+            except OSError:
+                pass
         try:
             proc.wait(timeout=300)
         except subprocess.TimeoutExpired:
@@ -2373,8 +2380,13 @@ class HeldFileResponse(FileResponse):
     the use count; this releases it exactly once, even if the transfer is cancelled."""
 
     def __init__(self, *args: Any, run_id: str, **kwargs: Any) -> None:
-        super().__init__(*args, **kwargs)
-        self._held_run_id: str | None = run_id
+        self._held_run_id: str | None = None
+        try:
+            super().__init__(*args, **kwargs)
+        except BaseException:
+            _release_run_use(run_id)
+            raise
+        self._held_run_id = run_id
 
     def _release(self) -> None:
         run_id, self._held_run_id = self._held_run_id, None
@@ -5059,20 +5071,19 @@ def run_b1_homography_rpca(
             )
         finally:
             sink.close()
+        if aligner.count == 0:
+            raise RuntimeError("No frames decoded for B1 branch.")
+        out_fps = float(meta.get("output_fps", meta.get("fps", 15.0)))
+        summary = _source_decode_summary(meta)
+        summary["stream"] = _ffprobe_stream_facts(video_path)
+        if decode_report is not None:
+            decode_report.update(summary)
+        if not summary["decode_complete"]:
+            say(f"WARNING: {summary['decode_warning']}")
+        stab = aligner.finish()
     except BaseException:
         aligner.abort()
         raise
-    if aligner.count == 0:
-        aligner.abort()
-        raise RuntimeError("No frames decoded for B1 branch.")
-    out_fps = float(meta.get("output_fps", meta.get("fps", 15.0)))
-    summary = _source_decode_summary(meta)
-    summary["stream"] = _ffprobe_stream_facts(video_path)
-    if decode_report is not None:
-        decode_report.update(summary)
-    if not summary["decode_complete"]:
-        say(f"WARNING: {summary['decode_warning']}")
-    stab = aligner.finish()
     if geometry is not None:  # rectified -> source pixels (reference frame), for B9's source_xy
         geometry["rect_to_source"] = np.linalg.inv(aligner.H_init)
     T_n = len(stab)
@@ -6033,10 +6044,11 @@ def run_b4_multiframe_sr(
             blended = np.clip(np.rint(0.60 * local_med + 0.40 * fused_bg), 0, 255).astype(np.uint8)
             if state["use_gpu"] and gpu_share(idx) and gpu_gate.acquire():
                 try:
-                    res = GPU.b4post(blended, dst_w, dst_h, sharp_amt)
-                    with count_lock:
-                        state["gpu_frames"] += 1
-                    return res
+                    if state["use_gpu"]:
+                        res = GPU.b4post(blended, dst_w, dst_h, sharp_amt)
+                        with count_lock:
+                            state["gpu_frames"] += 1
+                        return res
                 except Exception as exc:
                     state["use_gpu"] = False
                     state["compute_error"] = f"GPU failed at frame {idx}: {exc}"
@@ -8547,12 +8559,16 @@ async def api_analyze(
     run_id = f"{ts}_{uuid.uuid4().hex[:8]}"
     run_dir = safe_run_dir(run_id)
     src_dir = run_dir / "00_source"
-    src_dir.mkdir(parents=True, exist_ok=True)
-    dst_path = src_dir / safe_name
 
     hold = run_in_use(run_id)  # a concurrent upload's quota pass must not prune this one
     hold.__enter__()
     total_written, source_sha = 0, None
+    try:
+        src_dir.mkdir(parents=True, exist_ok=True)
+    except BaseException:
+        hold.__exit__(None, None, None)
+        raise
+    dst_path = src_dir / safe_name
 
     def discard(reason: str) -> str:
         """Remove this upload's workspace, leaving a record of what was removed; returns that record as text."""
@@ -8848,23 +8864,23 @@ def api_job_status(job_id: str) -> dict[str, Any]:
         raise HTTPException(status_code=400, detail="Invalid job_id.")
     with JOBS_LOCK:
         job = JOBS.get(job_id)
-        if not job:
-            recovered = _job_from_disk(job_id)
-            if recovered is None:
-                raise HTTPException(status_code=404, detail="Job not found.")
-            return recovered
-        return {
-            "job_id": job["job_id"],
-            "run_id": job["run_id"],
-            "status": job["status"],
-            "progress": job["progress"],
-            "logs": list(job["logs"]),
-            "manifest": job["manifest"],
-            "manifest_sha256": job.get("manifest_sha256"),
-            "error": job["error"],
-            # finished branches of a job that is still running (provisional, unhashed); the manifest has the final set
-            "partial_artifacts": list(job.get("partial_artifacts", [])) if job["status"] in {"queued", "running"} else [],
-        }
+        if job is not None:
+            return {
+                "job_id": job["job_id"],
+                "run_id": job["run_id"],
+                "status": job["status"],
+                "progress": job["progress"],
+                "logs": list(job["logs"]),
+                "manifest": job["manifest"],
+                "manifest_sha256": job.get("manifest_sha256"),
+                "error": job["error"],
+                # finished branches of a job that is still running (provisional, unhashed); the manifest has the final set
+                "partial_artifacts": list(job.get("partial_artifacts", [])) if job["status"] in {"queued", "running"} else [],
+            }
+    recovered = _job_from_disk(job_id)
+    if recovered is None:
+        raise HTTPException(status_code=404, detail="Job not found.")
+    return recovered
 
 
 BUNDLE_LAYOUT = (
@@ -8893,7 +8909,11 @@ def main(argv):
         i = args.index("--key")
         if i + 1 >= len(args):
             print("--key needs a key file name"); return 2
-        key = open(args[i + 1], "rb").read().strip() or None
+        try:
+            with open(args[i + 1], "rb") as kf:
+                key = kf.read().strip() or None
+        except OSError as exc:
+            print("Cannot read key file %s: %s" % (args[i + 1], exc)); return 2
         del args[i:i + 2]
     target = args[0] if args else os.path.dirname(os.path.abspath(__file__))
     zf = None
@@ -8901,70 +8921,78 @@ def main(argv):
         zf = zipfile.ZipFile(target)
     elif not os.path.isdir(target):
         print("Not a zip file or folder: " + target); return 2
-    names = set(zf.namelist()) if zf else {os.path.relpath(os.path.join(d, f), target).replace(os.sep, "/")
-                                          for d, _, fs in os.walk(target) for f in fs}
-    def opener(rel):
-        return zf.open(rel) if zf else open(os.path.join(target, rel), "rb")
-    def sha(rel):
-        h = hashlib.sha256()
-        with opener(rel) as fh:
-            for chunk in iter(lambda: fh.read(1 << 20), b""):
-                h.update(chunk)
-        return h.hexdigest()
-    def read(rel):
-        with opener(rel) as fh:
-            return fh.read()
-    bad, ok = [], 0
-    def check(rel, expect):
-        nonlocal ok
-        if rel.startswith("/") or ".." in rel.split("/"):
-            bad.append((rel, "unsafe path")); return
-        if rel not in names:
-            bad.append((rel, "MISSING")); return
-        got = sha(rel)
-        if got != expect:
-            bad.append((rel, "ALTERED (expected %s.. got %s..)" % (expect[:12], got[:12])))
-        else:
-            ok += 1
-    for need in ("manifest.json", "manifest.sha256", "CHECKSUMS.sha256"):
-        if need not in names:
-            bad.append((need, "MISSING"))
-    if not bad:
-        want = read("manifest.sha256").decode("utf-8", "replace").split()
-        if len(want) >= 1:
-            check("manifest.json", want[0])
-        if "manifest.hmac" in names:
-            tag = read("manifest.hmac").decode("utf-8", "replace").strip()
-            if key is None:
-                print("note: manifest.hmac is present; give --key KEYFILE (or set MIRRORLAB_SEAL_KEY) to verify the seal")
-            elif not hmac.compare_digest(hmac.new(key, read("manifest.json"), hashlib.sha256).hexdigest(), tag):
-                bad.append(("manifest.hmac", "SEAL DOES NOT MATCH the manifest and key"))
+    try:
+        names = set(zf.namelist()) if zf else {os.path.relpath(os.path.join(d, f), target).replace(os.sep, "/")
+                                              for d, _, fs in os.walk(target) for f in fs}
+        def opener(rel):
+            return zf.open(rel) if zf else open(os.path.join(target, rel), "rb")
+        def sha(rel):
+            h = hashlib.sha256()
+            with opener(rel) as fh:
+                for chunk in iter(lambda: fh.read(1 << 20), b""):
+                    h.update(chunk)
+            return h.hexdigest()
+        def read(rel):
+            with opener(rel) as fh:
+                return fh.read()
+        bad, ok = [], 0
+        def check(rel, expect):
+            nonlocal ok
+            if rel.startswith("/") or ".." in rel.split("/"):
+                bad.append((rel, "unsafe path")); return
+            if rel not in names:
+                bad.append((rel, "MISSING")); return
+            got = sha(rel)
+            if got != expect:
+                bad.append((rel, "ALTERED (expected %s.. got %s..)" % (expect[:12], got[:12])))
             else:
                 ok += 1
-        elif key is not None:
-            bad.append(("manifest.hmac", "MISSING although a key was given"))
-        listed = set()
-        for line in read("CHECKSUMS.sha256").decode("utf-8", "replace").splitlines():
-            if line.strip():
-                digest, _, rel = line.partition("  ")
-                listed.add(rel); check(rel, digest.strip())
-        if "source_integrity.json" in names:
-            try:
-                rec = json.loads(read("source_integrity.json").decode("utf-8"))
-                src = "00_source/" + str(rec.get("file"))
-                if src in names:
-                    check(src, rec.get("sha256", ""))
+        for need in ("manifest.json", "manifest.sha256", "CHECKSUMS.sha256"):
+            if need not in names:
+                bad.append((need, "MISSING"))
+        if not bad:
+            want = read("manifest.sha256").decode("utf-8", "replace").split()
+            if not want:
+                bad.append(("manifest.sha256", "EMPTY"))
+            else:
+                check("manifest.json", want[0])
+            if "manifest.hmac" in names:
+                tag = read("manifest.hmac").decode("utf-8", "replace").strip()
+                if key is None:
+                    print("note: manifest.hmac is present; give --key KEYFILE (or set MIRRORLAB_SEAL_KEY) to verify the seal")
+                elif not hmac.compare_digest(hmac.new(key, read("manifest.json"), hashlib.sha256).hexdigest(), tag):
+                    bad.append(("manifest.hmac", "SEAL DOES NOT MATCH the manifest and key"))
                 else:
-                    print("note: the original source file is not in this bundle (it was exported without it)")
-            except ValueError:
-                bad.append(("source_integrity.json", "unreadable"))
-        for extra in sorted(names - listed - {"manifest.sha256", "manifest.hmac", "CHECKSUMS.sha256", "verify_bundle.py"}):
-            if not extra.endswith("/") and not extra.startswith("00_source/"):
-                print("note: not covered by CHECKSUMS.sha256: " + extra)
-    for rel, why in bad:
-        print("FAIL  %s  %s" % (rel, why))
-    print("%d file(s) verified, %d problem(s)" % (ok, len(bad)))
-    return 1 if bad else 0
+                    ok += 1
+            elif key is not None:
+                bad.append(("manifest.hmac", "MISSING although a key was given"))
+            listed = set()
+            for line in read("CHECKSUMS.sha256").decode("utf-8", "replace").splitlines():
+                if line.strip():
+                    digest, _, rel = line.partition("  ")
+                    listed.add(rel); check(rel, digest.strip())
+            if "source_integrity.json" in names:
+                try:
+                    rec = json.loads(read("source_integrity.json").decode("utf-8"))
+                    if not isinstance(rec, dict):
+                        raise ValueError("not an object")
+                    src = "00_source/" + str(rec.get("file"))
+                    if src in names:
+                        check(src, rec.get("sha256", ""))
+                    else:
+                        print("note: the original source file is not in this bundle (it was exported without it)")
+                except ValueError:
+                    bad.append(("source_integrity.json", "unreadable"))
+            for extra in sorted(names - listed - {"manifest.sha256", "manifest.hmac", "CHECKSUMS.sha256", "verify_bundle.py"}):
+                if not extra.endswith("/") and not extra.startswith("00_source/"):
+                    print("note: not covered by CHECKSUMS.sha256: " + extra)
+        for rel, why in bad:
+            print("FAIL  %s  %s" % (rel, why))
+        print("%d file(s) verified, %d problem(s)" % (ok, len(bad)))
+        return 1 if bad else 0
+    finally:
+        if zf is not None:
+            zf.close()
 
 if __name__ == "__main__":
     sys.exit(main(sys.argv))
@@ -9124,6 +9152,8 @@ def _write_bundle(
             problems.append({"path": rel, "status": "no_recorded_hash"})
         else:
             plan.append((rel, p, sha))
+    if problems:
+        raise BundleIntegrityError(problems)
 
     with zipfile.ZipFile(zip_path, "w", compression=zipfile.ZIP_DEFLATED) as zf:
         for rel, p, sha in plan:
@@ -9364,23 +9394,24 @@ def api_serve_source(run_id: str, name: str) -> FileResponse:
 @app.get("/api/runs/{run_id}/video_info")
 def api_video_info(run_id: str, path: str) -> dict[str, Any]:
     target = _video_artifact(run_id, path)
-    try:
-        info = VIDEO_FRAMES.info(target)
-    except (OSError, ValueError) as exc:
-        raise HTTPException(status_code=422, detail=f"Video not readable: {exc}") from exc
-    # Where a time comes from is stated, never assumed (see CLAUDE.md): a source file's OpenCV fps is a demuxer
-    # default for raw MJPEG and wrong for variable-rate files, so only constant-rate files get `index / fps`.
-    info["timing_basis"] = "container_fps"
-    if Path(path).parts[:1] == ("00_source",):
-        if target.suffix.lower() in MJPEG_EXTENSIONS:
-            info["timing_basis"], info["fps"] = "unknown", 0.0
-        else:
-            times = _variable_rate_timestamps(target)
-            if times is not None and len(times) == info["count"]:
-                info["timing_basis"], info["times"] = "pts", [round(t, 6) for t in times]
-            elif times is not None:
+    with run_in_use(run_id):
+        try:
+            info = VIDEO_FRAMES.info(target)
+        except (OSError, ValueError) as exc:
+            raise HTTPException(status_code=422, detail=f"Video not readable: {exc}") from exc
+        # Where a time comes from is stated, never assumed (see CLAUDE.md): a source file's OpenCV fps is a demuxer
+        # default for raw MJPEG and wrong for variable-rate files, so only constant-rate files get `index / fps`.
+        info["timing_basis"] = "container_fps"
+        if Path(path).parts[:1] == ("00_source",):
+            if target.suffix.lower() in MJPEG_EXTENSIONS:
                 info["timing_basis"], info["fps"] = "unknown", 0.0
-    return info
+            else:
+                times = _variable_rate_timestamps(target)
+                if times is not None and len(times) == info["count"]:
+                    info["timing_basis"], info["times"] = "pts", [round(t, 6) for t in times]
+                elif times is not None:
+                    info["timing_basis"], info["fps"] = "unknown", 0.0
+        return info
 
 
 @app.get("/api/runs/{run_id}/video_frame")

@@ -17,9 +17,9 @@ def _bundle_zip(M, client, tmp_path, **params):
     return path, manifest
 
 
-def _verify(script, target):
+def _verify(script, target, *extra):
     # -I: isolated mode, so nothing from the working directory can shadow a standard-library module.
-    return subprocess.run([sys.executable, "-I", str(script), str(target)], capture_output=True, text=True, timeout=60)
+    return subprocess.run([sys.executable, "-I", str(script), str(target), *extra], capture_output=True, text=True, timeout=60)
 
 
 def _rewrite(src, dst, change):
@@ -91,3 +91,32 @@ def test_bad_usage_exits_2(tmp_path):
     script = tmp_path / "v.py"
     script.write_text(VERIFY_BUNDLE_PY)
     assert _verify(script, tmp_path / "nope").returncode == 2
+    assert _verify(script, str(tmp_path), "--key", str(tmp_path / "missing.key")).returncode == 2
+
+
+def test_empty_manifest_sha_and_non_dict_source_integrity_fail(M, client, tmp_path):
+    path, _ = _bundle_zip(M, client, tmp_path, include_source=0)
+    script = tmp_path / "verify_bundle.py"
+    script.write_bytes(zipfile.ZipFile(path).read("verify_bundle.py"))
+    empty_sha = tmp_path / "empty_sha.zip"
+    _rewrite(path, empty_sha, lambda n, d: b"" if n == "manifest.sha256" else d)
+    res = _verify(script, empty_sha)
+    assert res.returncode == 1 and "FAIL  manifest.sha256  EMPTY" in res.stdout
+    bad_si = tmp_path / "bad_si.zip"
+    _rewrite(path, bad_si, lambda n, d: b"[]" if n == "source_integrity.json" else d)
+    res = _verify(script, bad_si)
+    assert res.returncode == 1 and "FAIL  source_integrity.json  unreadable" in res.stdout
+
+
+def test_held_file_response_releases_run_use_on_init_error(M, tmp_path):
+    run_id = "20261225_000000_deadbeef"
+    M._acquire_run_use(run_id)
+    try:
+        try:
+            M.HeldFileResponse(tmp_path / "does_not_exist.bin", run_id=run_id)
+        except RuntimeError:
+            pass
+        assert not M._is_run_active(run_id)
+    finally:
+        with M.JOBS_LOCK:
+            M.RUN_USE_COUNTS.pop(run_id, None)

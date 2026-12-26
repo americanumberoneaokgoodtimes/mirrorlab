@@ -109,3 +109,25 @@ test('the forensic report prints the case number and examiner, and the Python re
   assert.doesNotMatch(ctx.buildForensicReportHtml(base), /Case number/);
   assert.match(page, /mask_outside_roi: maskOutside,\n\s+\.\.\.readCaseFields\(\),/);
 });
+
+test('engine mode cannot be switched while a run is active', async () => {
+  const { loadPage } = await import('./harness.mjs');
+  const ctx = loadPage('setEngineMode', 'setRunActive');
+  const els = {};
+  const fake = () => ({ classList: { toggle() {} }, style: {}, disabled: false, className: '' });
+  ctx.$ = (id) => (els[id] ??= fake());
+  ctx.state = { engineMode: 'browser', runActive: false };
+  ctx.syncEngineOnlyControls = () => {};
+  ctx.syncRemoteRunButtons = () => {};
+  ctx.syncReimportButton = () => {};
+  ctx.updateWindowSeatGate = () => {};
+  ctx.pingPythonApi = () => {};
+  ctx.setRunActive(true);
+  assert.equal(els['btn-engine-browser'].disabled, true);
+  assert.equal(els['btn-engine-python'].disabled, true);
+  ctx.setEngineMode('python');
+  assert.equal(ctx.state.engineMode, 'browser');
+  ctx.setRunActive(false);
+  ctx.setEngineMode('python');
+  assert.equal(ctx.state.engineMode, 'python');
+});

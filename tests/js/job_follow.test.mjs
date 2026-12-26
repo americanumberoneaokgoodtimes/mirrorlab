@@ -109,6 +109,15 @@ test('a remembered job that is no longer active tells the user to load it from t
   assert.ok(ctx.toasts.some(([, m]) => /finished while this page was away/.test(m)));
 });
 
+test('a remembered job for another server URL is not cleared when connecting to a different backend', async () => {
+  const ctx = page();
+  ctx.store.set('mirrorlab_active_job', JSON.stringify({ run_id: 'run-a', job_id: 'j9', api_url: 'http://other-host:8000', started: 1 }));
+  ctx.fetch = async () => json({ jobs: [] });
+  await ctx.resumeServerJobs();
+  assert.equal(ctx.store.has('mirrorlab_active_job'), true);
+  assert.equal(ctx.toasts.length, 0);
+});
+
 test('nothing is followed while this page is running its own job', async () => {
   const ctx = page();
   ctx.state.runActive = true;

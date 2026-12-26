@@ -230,11 +230,12 @@ for (const when of ['polling', 'asset download']) {
 
 // exportSelectedWindowVideoClip on the Python engine, held at its export request.
 function windowExport() {
-  const ctx = page('exportSelectedWindowVideoClip');
+  const ctx = page('exportSelectedWindowVideoClip', 'downloadUrlSafe');
   const reply = deferred();
   const link = fakeEl();
-  let downloads = 0;
+  let downloads = 0, fetchCalls = 0;
   link.click = () => { downloads++; };
+  link.remove = () => {};
   Object.assign(ctx, {
     isQuadConvexAndValid: () => true,
     orderQuadClockwise: (q) => q,
@@ -243,9 +244,8 @@ function windowExport() {
     getApiUrl: () => '',
     getApiHeaders: () => ({}),
     sourceFpsHint: () => ({}),
-    fetch: () => reply.promise,
-    fetchProtectedAssetBlobUrl: async (url) => ({ url, isObjectUrl: false }),
-    document: { createElement: () => link },
+    fetch: () => (++fetchCalls === 1 ? reply.promise : Promise.resolve({ ok: true, blob: async () => ({}) })),
+    document: { createElement: () => link, body: { appendChild() {} } },
   });
   Object.assign(ctx.state, { engineMode: 'python', pythonRunId: 'run-a' });
   const run = ctx.exportSelectedWindowVideoClip();

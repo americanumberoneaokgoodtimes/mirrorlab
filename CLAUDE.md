@@ -6,8 +6,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 MirrorLab Forensic Optical Workbench: a tool for examining two-way mirrors and reflections in video. It has two main parts, each a single large file, and there is no package manifest or linter config. Small side builds: the inlined CSS (`tailwind/rebuild.sh`) and the optional Vulkan helper (`gpu/build.sh`).
 
-- `index.html` (~12.9k lines): the whole frontend (inlined Tailwind build, vanilla JS in one IIFE). It also contains a complete **in-browser CV engine**.
-- `MirrorLab.py` (~9.3k lines): an optional FastAPI backend (`APP_VERSION = "0.9.3"`).
+- `index.html` (~13.3k lines): the whole frontend (inlined Tailwind build, vanilla JS in one IIFE). It also contains a complete **in-browser CV engine**.
+- `MirrorLab.py` (~9.6k lines): an optional FastAPI backend (`APP_VERSION = "0.9.3"`).
 
 Versioning convention: releases are tracked in git, and files are edited in place (up to 0.9.2 each release was a new `serverNNN.py` copy). Keep `APP_VERSION` in the backend and frontend (`'0.9.3-browser'`, plus the `<title>` and header badge) in sync when bumping.
 
@@ -92,6 +92,6 @@ Node cannot show browser-only failures. A headless Chromium from Playwright's ca
 - **B4 is reproducible**: with the GPU on, the device for each frame is a fixed function of its index (`B4_GPU_PERIOD`, `B4_GPU_SLOTS`), never of which worker found the GPU idle. Do not reintroduce a greedy hand-off; the GPU result differs from the CPU one by up to 2/255, so a timing-dependent split changes the output bytes run to run. Check any scheduler change by running one job several times and comparing `video_sha256` values.
 - **Jobs outlive the page.** The page remembers the running job (`localStorage` key `mirrorlab_active_job`), polls through connection outages of up to 10 minutes, keeps Cancel visible until the server reports a terminal state, and `GET /api/jobs?active=1` lets a reloaded page find and follow (`resumeServerJobs`, `watchRemoteJob`) or cancel it. With one worker slot an orphaned job blocks every later run.
 - **Source integrity** states: `verified`, `unverified` (no record, runs but warns), `MISMATCH` and `RECORD_DAMAGED` (a record exists but cannot be read; both refuse the job). Re-import, ROI re-analysis and window export verify the source too (`verify_source_for_route`; the export re-hashes). The sealed manifest's SHA-256 is returned as `manifest_sha256` and logged so it can be kept outside the evidence folder.
-- **Optional seal:** `MIRRORLAB_SEAL_KEY` makes the server write `manifest.hmac` beside each sealed manifest (`write_manifest_seal`; a stale one is removed when no key is set) and bundle it; `verify_bundle.py --key FILE` verifies it. The key must never be stored in the runs directory.
+- **Optional seal:** `MIRRORLAB_SEAL_KEY` makes the server write `manifest.hmac` beside each sealed manifest (`write_manifest_seal`; a stale one is removed when no key is set) and bundle it; `verify_bundle.py --key FILE` (bundled inside exported `bundle.zip` archives via `VERIFY_BUNDLE_PY`) verifies it. The key must never be stored in the runs directory.
 - A run deletion that fails half-way leaves a `.deleting-*` directory (logged `_FAILED`); `_sweep_deleting_dirs` finishes it at the next start and the quota counts it.
 - `runs/` holds real evidence (uploaded source media). Don't delete or rewrite it casually.

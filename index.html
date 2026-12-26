@@ -2138,21 +2138,22 @@
         if (!r.ok) return;
         const jobs = (await r.json()).jobs || [];
         const remembered = recalledActiveJob();
-        const pick = jobs.find((j) => remembered && j.job_id === remembered.job_id) || jobs[0];
+        const sameServer = remembered && (!remembered.api_url || remembered.api_url === getApiUrl());
+        const pick = jobs.find((j) => sameServer && j.job_id === remembered.job_id) || jobs[0];
         if (pick) {
           showToast(`A job (${pick.status}, ${pick.progress}%) is running on the server. Following it; Cancel stops it.`, 'warn');
           watchRemoteJob(pick.job_id, pick.run_id);
-        } else if (remembered) {
+        } else if (sameServer) {
           forgetActiveJob();
           showToast('The last job finished while this page was away. Load its run from Tab 4, Remote Workspaces.', 'info');
         }
       } catch (_) { /* the next connect tries again */ }
     }
 
-    // While a run is active, the controls that would load or re-slice a source are off.
+    // While a run is active, the controls that would load, re-slice, or switch engine are off.
     function setRunActive(active) {
       state.runActive = active;
-      for (const id of ['btn-run-pipeline', 'file-upload-input', 'btn-load-demo', 'btn-recover-demo',
+      for (const id of ['btn-run-pipeline', 'btn-engine-browser', 'btn-engine-python', 'file-upload-input', 'btn-load-demo', 'btn-recover-demo',
         'btn-reimport-range', 'sim-preset', 'sim-trans', 'sim-ghost', 'sim-parallax', 'sim-noise']) {
         $(id).disabled = active;
       }
@@ -7294,6 +7295,17 @@
       return { importBytes: working, perFrame: 40000 + natW * natH / Math.max(1, nFrames) };
     }
 
+    function maxPythonFramesWithin(budgetBytes, natW, natH, cap = 200000) {
+      if (!Number.isFinite(budgetBytes)) return Infinity;
+      let lo = 1, hi = cap, best = 0;
+      while (lo <= hi) {
+        const mid = Math.floor((lo + hi) / 2);
+        if (estimatePythonBytes(mid, natW, natH).importBytes <= budgetBytes) { best = mid; lo = mid + 1; }
+        else hi = mid - 1;
+      }
+      return best;
+    }
+
     // Largest frame count whose browser estimate fits the budget. The estimate is not one straight line (a clip over
     // STREAM_MIN_FRAMES streams and is cheaper per frame), so each side of that boundary is searched on its own.
     function maxBrowserFramesWithin(budgetBytes, w, h, branchCount, cap = 200000) {
@@ -7391,7 +7403,7 @@
       const need = est.importBytes;
       const ratio = need / budget.bytes;
       const fitFrames = state.engineMode === 'python'
-        ? (Number.isFinite(budget.bytes) ? Math.max(0, Math.floor(budget.bytes / est.perFrame)) : Infinity)
+        ? maxPythonFramesWithin(budget.bytes, natW, natH)
         : maxBrowserFramesWithin(budget.bytes, decodeW, decodeH, branchCount);
       const level = ratio > 1 ? 'refuse' : ratio > RAM_WARN_FRACTION ? 'warn' : 'ok';
       let reason = '';
@@ -8698,18 +8710,12 @@
             });
             if (!resp.ok) throw new Error(await httpErrorText(resp));
             const data = await resp.json();
-            const rawDlUrl = `${apiUrl}${data.url}`;
-            const asset = await fetchProtectedAssetBlobUrl(rawDlUrl);
             if (generation !== state.uploadGeneration) {
-              if (asset.isObjectUrl) URL.revokeObjectURL(asset.url);
               addLog(`Window export of run ${runId} discarded: the source changed while it was running.`, 'WARN');
               return;
             }
-            const a = document.createElement('a');
-            a.href = asset.url;
-            a.download = `mirrorlab_window_${runId}.mp4`;
-            a.click();
-            if (asset.isObjectUrl) setTimeout(() => URL.revokeObjectURL(asset.url), 2500);
+            const rawDlUrl = `${apiUrl}${data.url}`;
+            if (!(await downloadUrlSafe(rawDlUrl, `mirrorlab_window_${runId}.mp4`))) return;
             addLog(`Exported ROI window MP4 (${data.width}×${data.height}, ${data.frames_exported}f @ ${data.fps}fps, step=${frameStep}, rectify=${rectifyMode}, SHA256=${data.sha256.slice(0, 12)}…).`, 'SUCCESS');
             showToast(`Window MP4 exported (${data.frames_exported}f @ ${data.fps}fps)!`, 'success');
           } catch (err) {
@@ -8976,23 +8982,27 @@
             addLog(`Could not show an early result: ${err && err.message ? err.message : err}`, 'WARN');
           });
         };
-        const workerRes = await runCvPipelineInWorker({
-          clipFps,
-          frames: workerFrames,
-          width: box.w,
-          height: box.h,
-          q: cropped ? q.map(p => [p[0] - box.x, p[1] - box.y]) : q,
-          cropOrigin: cropped ? [box.x, box.y] : [0, 0],
-          rectW,
-          rectH,
-          refInsetMask: fullMask && cropped ? cropPlane(fullMask, state.width, box, 1) : fullMask,
-          branches,
-          params,
-          rangeLabel,
-          prePicked: { effectiveStep: picked.effectiveStep },
-        }, undefined, onInterim);
-        await liveChain;  // no early result may still be arriving when the final set is built
-        liveBrowser.dead = true;
+        let workerRes;
+        try {
+          workerRes = await runCvPipelineInWorker({
+            clipFps,
+            frames: workerFrames,
+            width: box.w,
+            height: box.h,
+            q: cropped ? q.map(p => [p[0] - box.x, p[1] - box.y]) : q,
+            cropOrigin: cropped ? [box.x, box.y] : [0, 0],
+            rectW,
+            rectH,
+            refInsetMask: fullMask && cropped ? cropPlane(fullMask, state.width, box, 1) : fullMask,
+            branches,
+            params,
+            rangeLabel,
+            prePicked: { effectiveStep: picked.effectiveStep },
+          }, undefined, onInterim);
+        } finally {
+          liveBrowser.dead = true;
+          await liveChain;  // no early result may still be arriving when the final set is built or on error
+        }
         assertSameSource(source.generation);
 
         const effStep = Math.max(1.0, Number(workerRes.effectiveStep || params.frame_step || 1));
@@ -9154,7 +9164,7 @@
       } finally {
         if (state.artifacts !== runArtifacts) revokeArtifactUrls(runArtifacts);
         setRunActive(false);
-        $('btn-cancel-job').classList.add('hidden');
+        if (!state.activeJobId) $('btn-cancel-job').classList.add('hidden');
       }
     }
 
@@ -11880,12 +11890,7 @@
         try {
           const apiUrl = getApiUrl();
           showToast('Packaging SWGDE Evidence Bundle (.zip) on Linux backend...', 'info');
-          const asset = await fetchProtectedAssetBlobUrl(evidenceBundleUrl(apiUrl, state.pythonRunId, $('chk-bundle-include-source').checked));
-          const a = document.createElement('a');
-          a.href = asset.url;
-          a.download = `mirrorlab_evidence_${state.pythonRunId}.zip`;
-          a.click();
-          if (asset.isObjectUrl) setTimeout(() => URL.revokeObjectURL(asset.url), 3000);
+          if (!(await downloadUrlSafe(evidenceBundleUrl(apiUrl, state.pythonRunId, $('chk-bundle-include-source').checked), `mirrorlab_evidence_${state.pythonRunId}.zip`))) return;
           addLog(`Downloaded SWGDE Evidence Bundle (mirrorlab_evidence_${state.pythonRunId}.zip).`, 'SUCCESS');
           showToast('SWGDE Evidence Bundle (.zip) downloaded!', 'success');
         } catch (err) {
@@ -12143,6 +12148,7 @@
     // Engine Mode Switching & Hardware Gating
     // -------------------------------------------------------------------------
     function setEngineMode(mode) {
+      if (state.runActive) return;
       state.engineMode = mode;
       const isPy = mode === 'python';
       $('python-api-controls').classList.toggle('hidden', !isPy);
