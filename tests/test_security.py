@@ -83,6 +83,11 @@ def test_host_header_forms(client):
     assert client.get("/api/health", headers={"Host": "[::1]:8000"}).status_code == 200
 
 
+def test_origin_guard_checks_scheme_and_host(client):
+    assert client.get("/api/runs", headers={"Origin": "https://localhost:8000", "Host": "localhost:8000"}).status_code == 403
+    assert client.get("/api/runs", headers={"Origin": "http://localhost:8000", "Host": "localhost:8000"}).status_code == 200
+
+
 def test_chunked_oversize_upload_returns_413_not_500(M, client, monkeypatch):
     """T1.1: a body over the limit with no honest Content-Length must give 413 JSON, not a 500."""
     monkeypatch.setattr(M, "MAX_UPLOAD_BYTES", 1000)

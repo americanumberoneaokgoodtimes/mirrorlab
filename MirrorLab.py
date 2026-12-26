@@ -239,7 +239,7 @@ MAX_UPLOAD_BYTES = 2 * 1024 * 1024 * 1024  # 2 GB safety cap
 # No cap on how many frames an import or run may hold (0 = every frame in the selected range). What limits a
 # job is memory: `estimate_decode_bytes` + `ram_gate` refuse an import that would not fit. The name is kept for
 # the many clamps that use it; the value is simply "larger than any clip".
-MAX_ANALYSIS_FRAMES = 2**31 - 1
+MAX_ANALYSIS_FRAMES = 1_000_000
 # Only a guess at the length of a clip whose decoder reports none (raw MJPEG without an index).
 UNKNOWN_CLIP_FRAMES = 2000
 MAX_UNREPORTED_STREAM_FRAMES = 10000
@@ -833,7 +833,7 @@ def estimate_decode_bytes(
     if end_frame is None and end_sec is not None:
         end_frame = max(0, int(round(float(end_sec) * fps)))
     s_f = start_frame or 0
-    e_f = end_frame if end_frame is not None else (total - 1 if total > 0 else s_f + UNKNOWN_CLIP_FRAMES)
+    e_f = end_frame if end_frame is not None else (total - 1 if total > 0 else s_f + MAX_UNREPORTED_STREAM_FRAMES - 1)
     if total > 0:
         e_f = min(e_f, total - 1)
     n = max(1, (max(0, e_f - s_f) // max(1, frame_step)) + 1)
@@ -8359,7 +8359,14 @@ class OriginGuardMiddleware:
             path = scope.get("path", "")
             if origin and method != "OPTIONS" and origin not in ALLOWED_ORIGINS:
                 host = headers.get(b"host", b"").decode("latin-1").strip().lower()
-                same_origin = origin != "null" and urlsplit(origin).netloc.lower() == host and bool(host)
+                parsed_origin = urlsplit(origin)
+                req_scheme = str(scope.get("scheme") or "http").lower()
+                same_origin = (
+                    origin != "null"
+                    and bool(host)
+                    and parsed_origin.netloc.lower() == host
+                    and parsed_origin.scheme.lower() == req_scheme
+                )
                 guarded = (path.startswith("/api/") and path != "/api/health") or method not in ("GET", "HEAD")
                 if guarded and not same_origin:
                     await JSONResponse(

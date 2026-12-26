@@ -42,3 +42,17 @@ def test_there_is_no_frame_cap_on_an_import(M, tmp_path):
     frames, _info = M.decode_media_frames(video, max_frames=0)
     assert len(frames) == 2300
     assert len(M.decode_media_frames(video, max_frames=2100)[0]) == 2100
+
+
+def test_unknown_length_stream_estimates_up_to_unreported_cap(M, tmp_path):
+    """R-08: an unreadable/unknown-length stream is budgeted at MAX_UNREPORTED_STREAM_FRAMES, not 2000."""
+    # Force _probe_dims_fallback to return known dims with total=0 (unknown length).
+    orig = M._probe_dims_fallback
+    M._probe_dims_fallback = lambda _p: (320, 240, 0, 25.0)
+    try:
+        dummy = tmp_path / "stream.mkv"
+        dummy.write_bytes(b"not-a-real-mkv")
+        _, _, _, n = M.estimate_decode_bytes(dummy, M.MAX_ANALYSIS_FRAMES, 1, None, None)
+        assert n == M.MAX_UNREPORTED_STREAM_FRAMES
+    finally:
+        M._probe_dims_fallback = orig
