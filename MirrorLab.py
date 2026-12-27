@@ -56,7 +56,9 @@ import time
 import uuid
 import zipfile
 from datetime import datetime, timezone
+from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
+from types import SimpleNamespace
 from typing import Any, Callable
 
 # Some 64-bit ARM Linux CPUs (e.g. Android phones under Termux/proot) crash the pip OpenBLAS
@@ -243,7 +245,7 @@ MAX_ANALYSIS_FRAMES = 1_000_000
 # Only a guess at the length of a clip whose decoder reports none (raw MJPEG without an index).
 UNKNOWN_CLIP_FRAMES = 2000
 MAX_UNREPORTED_STREAM_FRAMES = 10000
-RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}$")
+RUN_ID_RE = re.compile(r"^[A-Za-z0-9_-]{4,64}\Z")  # \Z: "$" would also accept a trailing newline
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 DEFAULT_ASSUMED_FPS = 15.0
 FPS_ORIGINS = {"container", "measured", "user", "assumed_default"}
@@ -260,7 +262,11 @@ BRANCH_METHODS_PYTHON: dict[str, str] = {
     "B3_RETINEXFORMER": "Retinexformer model when installed, else float32 luminance multi-scale Retinex",
     "B4_MULTIFRAME_SR": "shared: temporal medians, bilinear 2x, bilateral 5, unsharp sigma 1.4",
     "B5_WINDOWSEAT": "WindowSeat model subprocess (exploratory)",
+    "B6_UNCERTAINTY_MAP": "normalised-Sobel edge disagreement with the reference, per-frame SSIM/PSNR/edge recall (area resize)",
+    "B7_SPECTRAL_CHROMA": "per-frame colour transform: dstretch, rb_skew or lab_chroma (see mode and method_note)",
     "B8_GHOST_DECONV": "shared: Laplacian-autocorrelation signed 2-D offset with sparsity sign test, Wiener deconvolution (reg 0.015)",
+    "B9_LENS_GLINT": "multi-radius centre/ring contrast on the time-mean luma and chroma, gated on robust z, contrast and texture floor",
+    "B10_TEMPORAL_AMP": "temporal band filter (EMA difference for low and mid, three-tap high-pass) with tanh-limited gain",
     "B11_DARK_ENVELOPE": "shared: per-pixel, per-channel nearest-rank low percentile over the stabilised 8-bit frames",
     "B12_IR_CHANNEL_ISO": "shared: (R+B)/2-G magenta excess, raw R/G/B planes, BT.601 Cr/Cb, temporal std heat-map of the excess",
 }
@@ -412,17 +418,51 @@ def clean_case_field(v: str | None) -> str | None:
     return text or None
 
 
-class RunRequest(BaseModel):
-    """Payload submitted by the Web UI or CLI to start selected processing branches."""
+class _SourceWindowRequest(BaseModel):
+    """What every request on a stored run shares: the run id and an optional time/frame window.
+
+    The roi_quad and sampling_mode rules apply to the subclasses that declare those fields."""
 
     run_id: str
-    roi_quad: list[list[int]] = Field(min_length=4, max_length=4)
-    branches: list[str] = Field(min_length=1)
-    params: dict[str, Any] = Field(default_factory=dict)
     start_sec: float | None = Field(default=None, ge=0.0)
     end_sec: float | None = Field(default=None, ge=0.0)
     start_frame: int | None = Field(default=None, ge=0)
     end_frame: int | None = Field(default=None, ge=0)
+
+    @field_validator("run_id")
+    @classmethod
+    def validate_run_id(cls, v: str) -> str:
+        if not RUN_ID_RE.match(v):
+            raise ValueError("Invalid run_id format.")
+        return v
+
+    @field_validator("roi_quad", check_fields=False)
+    @classmethod
+    def validate_roi_quad(cls, v: list[list[int]] | None) -> list[list[int]] | None:
+        return _validate_quad(v) if v is not None else None
+
+    @field_validator("sampling_mode", check_fields=False)
+    @classmethod
+    def validate_sampling_mode(cls, v: str) -> str:
+        if v not in {"step", "autofit"}:
+            raise ValueError("sampling_mode must be 'step' or 'autofit'.")
+        return v
+
+    @model_validator(mode="after")
+    def validate_range(self) -> "_SourceWindowRequest":
+        if self.start_sec is not None and self.end_sec is not None and self.end_sec < self.start_sec:
+            raise ValueError("end_sec must be >= start_sec.")
+        if self.start_frame is not None and self.end_frame is not None and self.end_frame < self.start_frame:
+            raise ValueError("end_frame must be >= start_frame.")
+        return self
+
+
+class RunRequest(_SourceWindowRequest):
+    """Payload submitted by the Web UI or CLI to start selected processing branches."""
+
+    roi_quad: list[list[int]] = Field(min_length=4, max_length=4)
+    branches: list[str] = Field(min_length=1)
+    params: dict[str, Any] = Field(default_factory=dict)
     mask_outside_roi: bool = True
     # Who and what this run is for. Free text typed by the examiner; recorded in the manifest and on the contact sheet,
     # never used by an analysis.
@@ -433,18 +473,6 @@ class RunRequest(BaseModel):
     @classmethod
     def clean_case_text(cls, v: str | None) -> str | None:
         return clean_case_field(v)
-
-    @field_validator("run_id")
-    @classmethod
-    def validate_run_id(cls, v: str) -> str:
-        if not RUN_ID_RE.match(v):
-            raise ValueError("Invalid run_id format.")
-        return v
-
-    @field_validator("roi_quad")
-    @classmethod
-    def validate_roi_quad(cls, v: list[list[int]]) -> list[list[int]]:
-        return _validate_quad(v)
 
     @field_validator("branches")
     @classmethod
@@ -487,32 +515,11 @@ class RunRequest(BaseModel):
             out[key] = val
         return out
 
-    @model_validator(mode="after")
-    def validate_time_range(self) -> "RunRequest":
-        if (
-            self.start_sec is not None
-            and self.end_sec is not None
-            and self.end_sec < self.start_sec
-        ):
-            raise ValueError("end_sec must be greater than or equal to start_sec.")
-        if (
-            self.start_frame is not None
-            and self.end_frame is not None
-            and self.end_frame < self.start_frame
-        ):
-            raise ValueError("end_frame must be greater than or equal to start_frame.")
-        return self
 
-
-class WindowExportRequest(BaseModel):
+class WindowExportRequest(_SourceWindowRequest):
     """Export the selected time-range and ROI window directly as a video clip."""
 
-    run_id: str
     roi_quad: list[list[int]] = Field(min_length=4, max_length=4)
-    start_sec: float | None = Field(default=None, ge=0.0)
-    end_sec: float | None = Field(default=None, ge=0.0)
-    start_frame: int | None = Field(default=None, ge=0)
-    end_frame: int | None = Field(default=None, ge=0)
     rectify: bool = True
     mask_outside_roi: bool = True
     max_frames: int = Field(default=300, ge=0, le=MAX_ANALYSIS_FRAMES)
@@ -522,91 +529,18 @@ class WindowExportRequest(BaseModel):
     source_fps: float | None = Field(default=None, ge=1.0, le=240.0)
     source_fps_origin: str | None = None
 
-    @field_validator("run_id")
-    @classmethod
-    def validate_run_id(cls, v: str) -> str:
-        if not RUN_ID_RE.match(v):
-            raise ValueError("Invalid run_id format.")
-        return v
 
-    @field_validator("roi_quad")
-    @classmethod
-    def validate_roi_quad(cls, v: list[list[int]]) -> list[list[int]]:
-        return _validate_quad(v)
-
-    @field_validator("sampling_mode")
-    @classmethod
-    def validate_sampling_mode(cls, v: str) -> str:
-        if v not in {"step", "autofit"}:
-            raise ValueError("sampling_mode must be 'step' or 'autofit'.")
-        return v
-
-    @model_validator(mode="after")
-    def validate_range(self) -> "WindowExportRequest":
-        if (
-            self.start_sec is not None
-            and self.end_sec is not None
-            and self.end_sec < self.start_sec
-        ):
-            raise ValueError("end_sec must be >= start_sec.")
-        if (
-            self.start_frame is not None
-            and self.end_frame is not None
-            and self.end_frame < self.start_frame
-        ):
-            raise ValueError("end_frame must be >= start_frame.")
-        return self
-
-
-class ReanalyzeRoiRequest(BaseModel):
+class ReanalyzeRoiRequest(_SourceWindowRequest):
     """Re-run optical diagnostics strictly inside an updated ROI window quad."""
 
-    run_id: str
     roi_quad: list[list[int]] = Field(min_length=4, max_length=4)
-    start_sec: float | None = Field(default=None, ge=0.0)
-    end_sec: float | None = Field(default=None, ge=0.0)
-    start_frame: int | None = Field(default=None, ge=0)
-    end_frame: int | None = Field(default=None, ge=0)
     source_fps: float | None = Field(default=None, ge=1.0, le=240.0)
     source_fps_origin: str | None = None
 
-    @field_validator("run_id")
-    @classmethod
-    def validate_run_id(cls, v: str) -> str:
-        if not RUN_ID_RE.match(v):
-            raise ValueError("Invalid run_id format.")
-        return v
 
-    @field_validator("roi_quad")
-    @classmethod
-    def validate_roi_quad(cls, v: list[list[int]]) -> list[list[int]]:
-        return _validate_quad(v)
-
-    @model_validator(mode="after")
-    def validate_range(self) -> "ReanalyzeRoiRequest":
-        if (
-            self.start_sec is not None
-            and self.end_sec is not None
-            and self.end_sec < self.start_sec
-        ):
-            raise ValueError("end_sec must be >= start_sec.")
-        if (
-            self.start_frame is not None
-            and self.end_frame is not None
-            and self.end_frame < self.start_frame
-        ):
-            raise ValueError("end_frame must be >= start_frame.")
-        return self
-
-
-class ReimportRangeRequest(BaseModel):
+class ReimportRangeRequest(_SourceWindowRequest):
     """Re-extract preview frames for a chosen frame/time range on an existing run_id (zero re-upload)."""
 
-    run_id: str
-    start_sec: float | None = Field(default=None, ge=0.0)
-    end_sec: float | None = Field(default=None, ge=0.0)
-    start_frame: int | None = Field(default=None, ge=0)
-    end_frame: int | None = Field(default=None, ge=0)
     max_preview_frames: int = Field(default=300, ge=0, le=MAX_ANALYSIS_FRAMES)
     frame_step: int = Field(default=1, ge=1, le=30)
     sampling_mode: str = Field(default="step")
@@ -614,41 +548,6 @@ class ReimportRangeRequest(BaseModel):
     roi_quad: list[list[int]] | None = Field(default=None, min_length=4, max_length=4)
     source_fps: float | None = Field(default=None, ge=1.0, le=240.0)
     source_fps_origin: str | None = None
-
-    @field_validator("run_id")
-    @classmethod
-    def validate_run_id(cls, v: str) -> str:
-        if not RUN_ID_RE.match(v):
-            raise ValueError("Invalid run_id format.")
-        return v
-
-    @field_validator("roi_quad")
-    @classmethod
-    def validate_roi_quad(cls, v: list[list[int]] | None) -> list[list[int]] | None:
-        return _validate_quad(v) if v is not None else None
-
-    @field_validator("sampling_mode")
-    @classmethod
-    def validate_sampling_mode(cls, v: str) -> str:
-        if v not in {"step", "autofit"}:
-            raise ValueError("sampling_mode must be 'step' or 'autofit'.")
-        return v
-
-    @model_validator(mode="after")
-    def validate_range(self) -> "ReimportRangeRequest":
-        if (
-            self.start_sec is not None
-            and self.end_sec is not None
-            and self.end_sec < self.start_sec
-        ):
-            raise ValueError("end_sec must be >= start_sec.")
-        if (
-            self.start_frame is not None
-            and self.end_frame is not None
-            and self.end_frame < self.start_frame
-        ):
-            raise ValueError("end_frame must be >= start_frame.")
-        return self
 
 
 # ==============================================================================
@@ -3363,38 +3262,64 @@ def decode_media_frames(
     suffix = path.suffix.lower()
 
     if suffix in IMAGE_EXTENSIONS:
-        img = cv2.imread(str(path), cv2.IMREAD_COLOR)
-        if img is None:
-            raise RuntimeError(f"Could not decode image file: {path.name}")
-        h, w = img.shape[:2]
-        img_emit = _FrameEmitter(sink)
-        img_emit.begin(1, out_fps=1.0)
-        img_emit(img)
-        return img_emit.frames, {
-            "width": w,
-            "height": h,
-            "fps": 1.0,
-            "output_fps": 1.0,
-            "frame_step": 1,
-            "effective_step": 1.0,
-            "sampling_mode": sampling_mode,
-            "frame_count": 1,
-            "duration_sec": 0.0,
-            "range_start_sec": 0.0,
-            "range_end_sec": 0.0,
-            "range_start_frame": 0,
-            "range_end_frame": 0,
-            "selected_frame_indices": [0],
-            "active_range_sec": 0.0,
-            "sampled_count": 1,
-            "frame_cap_reached": False,
-            "truncated_by_max_frames": False,
-            "decoder": "opencv_image",
-            "fps_source": "not_applicable_still_image",
-            **_decode_completeness([0], [0]),
-        }
+        return _decode_still_image(path, sink, sampling_mode)
 
+    # One emitter for all three video decoders: a fallback delivers to the same sink.
     emit = _FrameEmitter(sink, adjust_fps=adjust_fps)
+    request: dict[str, Any] = {
+        "max_frames": max_frames, "start_sec": start_sec, "end_sec": end_sec, "start_frame": start_frame,
+        "end_frame": end_frame, "frame_step": frame_step, "sampling_mode": sampling_mode, "adjust_fps": adjust_fps,
+        "source_fps": source_fps, "source_fps_origin": source_fps_origin,
+    }
+    # Tried in this order; a decoder that delivers no frame returns None. FFmpeg, the last one, raises instead.
+    return (
+        _decode_with_opencv(path, emit, **request)
+        or _decode_with_mjpeg_parser(path, emit, **request)
+        or _decode_with_ffmpeg(path, emit, **request)
+    )
+
+
+def _decode_still_image(
+    path: Path, sink: Callable[[np.ndarray], None] | None, sampling_mode: str
+) -> tuple[list[np.ndarray], dict[str, Any]]:
+    img = cv2.imread(str(path), cv2.IMREAD_COLOR)
+    if img is None:
+        raise RuntimeError(f"Could not decode image file: {path.name}")
+    h, w = img.shape[:2]
+    img_emit = _FrameEmitter(sink)
+    img_emit.begin(1, out_fps=1.0)
+    img_emit(img)
+    return img_emit.frames, {
+        "width": w,
+        "height": h,
+        "fps": 1.0,
+        "output_fps": 1.0,
+        "frame_step": 1,
+        "effective_step": 1.0,
+        "sampling_mode": sampling_mode,
+        "frame_count": 1,
+        "duration_sec": 0.0,
+        "range_start_sec": 0.0,
+        "range_end_sec": 0.0,
+        "range_start_frame": 0,
+        "range_end_frame": 0,
+        "selected_frame_indices": [0],
+        "active_range_sec": 0.0,
+        "sampled_count": 1,
+        "frame_cap_reached": False,
+        "truncated_by_max_frames": False,
+        "decoder": "opencv_image",
+        "fps_source": "not_applicable_still_image",
+        **_decode_completeness([0], [0]),
+    }
+
+
+def _decode_with_opencv(
+    path: Path, emit: _FrameEmitter, *, max_frames: int, start_sec: float | None, end_sec: float | None,
+    start_frame: int | None, end_frame: int | None, frame_step: int, sampling_mode: str, adjust_fps: bool,
+    source_fps: float | None, source_fps_origin: str | None,
+) -> tuple[list[np.ndarray], dict[str, Any]] | None:
+    suffix = path.suffix.lower()
     decoded_indices: list[int] = []
     frame_cap_reached = False
     truncated_by_max = False
@@ -3625,6 +3550,15 @@ def decode_media_frames(
                 ),
             }
 
+    return None
+
+
+def _decode_with_mjpeg_parser(
+    path: Path, emit: _FrameEmitter, *, max_frames: int, start_sec: float | None, end_sec: float | None,
+    start_frame: int | None, end_frame: int | None, frame_step: int, sampling_mode: str, adjust_fps: bool,
+    source_fps: float | None, source_fps_origin: str | None,
+) -> tuple[list[np.ndarray], dict[str, Any]] | None:
+    suffix = path.suffix.lower()
     if suffix in MJPEG_EXTENSIONS or suffix in {".avi", ".mov", ".stream", ".raw"}:
         logger.info("Trying fast two-phase pure-Python MJPEG marker parser on %s", path.name)
         fps, fps_source = _resolve_client_fps(source_fps, source_fps_origin)
@@ -3677,6 +3611,14 @@ def decode_media_frames(
                 ),
             }
 
+    return None
+
+
+def _decode_with_ffmpeg(
+    path: Path, emit: _FrameEmitter, *, max_frames: int, start_sec: float | None, end_sec: float | None,
+    start_frame: int | None, end_frame: int | None, frame_step: int, sampling_mode: str, adjust_fps: bool,
+    source_fps: float | None, source_fps_origin: str | None,
+) -> tuple[list[np.ndarray], dict[str, Any]]:
     logger.info("Trying FFmpeg subprocess fallback on %s", path.name)
     probed_fps, probed_dur = _ffprobe_video(path)
     if probed_fps is not None:
@@ -5128,6 +5070,22 @@ def run_b1_homography_rpca(
         + f" Anchor: {aligner.anchor}."
     )
 
+    return _b1_separate_and_write(
+        out_dir, kf_dir, aligner, stab, align_metrics, out_fps, timings, t_phase=t_phase,
+        clahe_clip=clahe_clip, lambda_scale=lambda_scale, emit_rpca_artifacts=emit_rpca_artifacts, need_rpca=need_rpca,
+        keep_rpca_frames=keep_rpca_frames, planner=planner, cancel_check=cancel_check, say=say, warnings=warnings,
+    )
+
+
+def _b1_separate_and_write(
+    out_dir: Path, kf_dir: Path, aligner: _B1Aligner, stab: FrameStore, align_metrics: dict[str, Any],
+    out_fps: float, timings: dict[str, float], *, t_phase: float, clahe_clip: float, lambda_scale: float,
+    emit_rpca_artifacts: bool, need_rpca: bool, keep_rpca_frames: bool, planner: MemoryPlanner,
+    cancel_check: Callable[[], None] | None, say: Callable[[str], None], warnings: list[str] | None,
+) -> tuple[list[dict[str, Any]], Path, FrameStore, float, FrameStore]:
+    """B1 after alignment: the median, the low-rank / sparse model and the output videos and keyframes."""
+    T_n = len(stab)
+    rect_w, rect_h = aligner.rect
     stab_vid = out_dir / "stabilized_mirror.mp4"
     artifacts: list[dict[str, Any]] = []
     raw_ref_path = out_dir / "raw_reference.png"
@@ -5278,6 +5236,26 @@ def run_b1_homography_rpca(
 
     rpca_low_path = out_dir / "rpca_lowrank.png"
     cv2.imwrite(str(rpca_low_path), rpca_low)
+    artifacts.extend(_b1_rpca_artifacts(
+        out_dir, aligner, T_n, model, align_metrics, timings, sep_warning, clahe_clip, median_img,
+        {"b1_rpca": (rpca_low, rpca_vid), "b1_sparse": (sparse_mid, sparse_vid),
+         "b1_display": (display_mid, display_vid)},
+        emit_rpca_artifacts=emit_rpca_artifacts,
+    ))
+
+    return artifacts, kf_dir, rpca_store if rpca_store is not None else FrameStore(frames=[]), out_fps, stab
+
+
+def _b1_rpca_artifacts(
+    out_dir: Path, aligner: _B1Aligner, T_n: int, model: dict[str, Any] | None, align_metrics: dict[str, Any],
+    timings: dict[str, float], sep_warning: str | None, clahe_clip: float, median_img: np.ndarray | None,
+    videos: dict[str, tuple[Any, Path | None]], *, emit_rpca_artifacts: bool,
+) -> list[dict[str, Any]]:
+    """B1's still images and their manifest metrics. `videos` maps an artifact id to (still image, video path)."""
+    artifacts: list[dict[str, Any]] = []
+    rpca_low, rpca_vid = videos["b1_rpca"]
+    sparse_mid, sparse_vid = videos["b1_sparse"]
+    display_mid, display_vid = videos["b1_display"]
     ialm = model["info"]["ialm"] if model is not None else None
     rpca_metrics = {
         "alignment": align_metrics,
@@ -5342,7 +5320,7 @@ def run_b1_homography_rpca(
                 item["video_path"] = vid_path
             artifacts.append(item)
 
-    return artifacts, kf_dir, rpca_store if rpca_store is not None else FrameStore(frames=[]), out_fps, stab
+    return artifacts
 
 
 # ==============================================================================
@@ -7652,6 +7630,141 @@ def _artifact_manifest_entries(
     return out
 
 
+@dataclass(frozen=True)
+class StabilisedBranch:
+    """A branch that reads the stabilised frames and needs nothing from other optional branches."""
+
+    branch: str
+    progress: int
+    message: str
+    stage: str
+    out_dir: str
+    # (job context, output directory) -> artifacts. The run function is looked up when called, so tests can replace it.
+    run: Callable[[SimpleNamespace, Path], list[dict[str, Any]]]
+    writes_video: bool = True
+
+
+def _fps_and_cancel(c: SimpleNamespace) -> dict[str, Any]:
+    return {"fps": c.fps, "cancel_check": c.cancel}
+
+
+B2_BRANCH = StabilisedBranch(
+    "B2_OPTICAL_FLOW", 38, "Computing B2 Dense Optical Flow Video & Parallax Divergence...", "B2 optical flow",
+    "B2_optical_flow", lambda c, out: run_b2_optical_flow(c.frames, out, c.hw, c.params, **_fps_and_cancel(c)),
+)
+# These run after B3-B5 and before B6, in this order (it is also the artifact order in the manifest).
+STABILISED_BRANCHES = (
+    StabilisedBranch(
+        "B7_SPECTRAL_CHROMA", 81, "Computing B7 Spectral Chroma & Decorrelation Stretch...", "B7 spectral chroma",
+        "B7_spectral_chroma", lambda c, out: run_b7_spectral_chroma(c.frames, out, c.params, **_fps_and_cancel(c)),
+    ),
+    StabilisedBranch(
+        "B8_GHOST_DECONV", 83, "Computing B8 Glass Ghosting Wiener Deconvolution...", "B8 ghost deconvolution",
+        "B8_ghost_deconv",
+        lambda c, out: run_b8_ghost_deconv(c.frames, out, c.params, skips=c.skips, log=c.log, **_fps_and_cancel(c)),
+    ),
+    StabilisedBranch(
+        "B9_LENS_GLINT", 85, "Running B9 Lens Glint & Dark-Cavity Anomaly Detector...", "B9 lens glint",
+        "B9_lens_glint",
+        lambda c, out: run_b9_lens_glint(c.frames, out, c.params, rect_to_source=c.rect_to_source, **_fps_and_cancel(c)),
+    ),
+    StabilisedBranch(
+        "B10_TEMPORAL_AMP", 86, "Running B10 Eulerian Micro-Motion & Flicker Amplifier...",
+        "B10 temporal amplification", "B10_temporal_amp",
+        lambda c, out: run_b10_temporal_amp(c.frames, out, c.params, **_fps_and_cancel(c)),
+    ),
+    StabilisedBranch(
+        "B11_DARK_ENVELOPE", 87, "Computing B11 low-percentile dark envelope...", "B11 dark envelope",
+        "B11_dark_envelope", lambda c, out: run_b11_dark_envelope(c.frames, out, c.params, cancel_check=c.cancel),
+        writes_video=False,
+    ),
+    StabilisedBranch(
+        "B12_IR_CHANNEL_ISO", 88, "Computing B12 near-IR / channel isolation...", "B12 IR channel isolation",
+        "B12_ir_channel", lambda c, out: run_b12_ir_channel(c.frames, out, c.params, **_fps_and_cancel(c)),
+    ),
+)
+# Which branch supplies the right-hand side of the comparison video: the first of these that wrote a video.
+# B5 is last (exploratory, keeps its own banner).
+COMPARISON_PRIORITY: tuple[str, ...] = (
+    "B1_HOMOGRAPHY_RPCA", "B3_RETINEXFORMER", "B4_MULTIFRAME_SR",
+    *(b.branch for b in STABILISED_BRANCHES if b.writes_video),
+    B2_BRANCH.branch, "B5_WINDOWSEAT",
+)
+COMPARISON_EXCLUDED: dict[str, str] = {
+    "B6_UNCERTAINTY_MAP": "a coherence map, not a candidate image",
+    "B11_DARK_ENVELOPE": "writes stills only",
+}
+
+
+def _build_job_manifest(
+    req: RunRequest, job_id: str, *, preview: bool, source_name: str, integrity: dict[str, Any],
+    source_decode: dict[str, Any], branch_errors: list, branch_skips: list, warnings: list[str], out_fps: float,
+    hw: dict[str, Any], unverified_fraction: float | None, per_frame_fractions: list[float],
+    monitor: MemoryMonitor, planner: MemoryPlanner, artifacts: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """The provenance record of one job. Nothing is written here; execute_job writes and seals it."""
+    manifest = {
+        "run_id": req.run_id,
+        "job_id": job_id,
+        "created_utc": datetime.now(timezone.utc).isoformat(),
+        "version": APP_VERSION,
+        "environment": collect_environment_info(),
+        "manifest_schema": MANIFEST_SCHEMA,
+        "mode": "preview" if preview else "forensic",
+        "source_mode": "upload",
+        "source_file": source_name,
+        # The bytes the job started from (equal to the upload hash when verified). A change during
+        # the job is recorded in source_integrity and never replaces this value.
+        "source_sha256": integrity["sha256_at_job_start"],
+        "source_integrity": integrity,
+        # How completely the source was decoded; decode_warning is set when frames are missing.
+        "source_decode": source_decode,
+        "branch_errors": branch_errors,
+        "branch_skips": branch_skips,
+        "warnings": warnings,
+        "time_range_sec": {
+            "start": req.start_sec,
+            "end": req.end_sec,
+            "frame_step": max(1, min(30, int(req.params.get("frame_step", 1)))),
+            "sampling_mode": str(req.params.get("sampling_mode", "step")),
+            "output_fps": round(float(out_fps), 2),
+        },
+        "output_fps": round(float(out_fps), 2),
+        "source_fps_hint": req.params.get("source_fps"),
+        "source_fps_origin": req.params.get("source_fps_origin"),
+        "roi_quad": req.roi_quad,
+        "mask_outside_roi": req.mask_outside_roi,
+        "case": {"case_id": req.case_id, "examiner": req.examiner},
+        "selected_branches": req.branches,
+        "parameters": req.params,
+        "hardware": hw,
+        "metrics": {
+            "unverified_edge_fraction": unverified_fraction,
+            "per_frame_unverified_edge_fraction": per_frame_fractions,
+        },
+        "engine_notes": ENGINE_NOTES,
+        "resource_usage": {
+            "note": (
+                "Private (anonymous) resident memory of the server process, sampled every 0.1 s; "
+                "process-wide, so concurrent jobs are included. File-backed frame stores are "
+                "page cache and not counted."
+            ),
+            "peak_private_mb": monitor.overall_peak_mb(),
+            "stages": monitor.stages,
+            "frame_stores": planner.decisions,
+        },
+        "bundle_layout": BUNDLE_LAYOUT,
+        "artifacts": artifacts,
+    }
+    if preview:
+        manifest["preview_note"] = PREVIEW_NOTE
+        manifest["preview_profile"] = dict(PREVIEW_PROFILE)
+        for art in manifest["artifacts"]:
+            art["tier"] = "EXPLORATORY"
+            art["metrics"] = {**art.get("metrics", {}), "preview": True}
+    return manifest
+
+
 def execute_job(job_id: str, req: RunRequest) -> None:
     acquired = False
     cancel_cb = lambda: _check_cancelled(job_id)
@@ -7811,20 +7924,21 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 log_note(f"ERROR: {branch} failed and was skipped: {exc}")
                 return default
 
-        if "B2_OPTICAL_FLOW" in req.branches:
-            log_step("Computing B2 Dense Optical Flow Video & Parallax Divergence...", 38)
-            with stage("B2 optical flow") as st:
-                artifacts.extend(
-                    guarded("B2_OPTICAL_FLOW", [], run_b2_optical_flow,
-                        stab_frames,
-                        branches_root / "B2_optical_flow",
-                        hw,
-                        req.params,
-                        fps=out_fps,
-                        cancel_check=cancel_cb,
-                    )
-                )
+        branch_skips: list[dict[str, Any]] = []  # a branch that ran but wrote nothing, with why
+        ctx = SimpleNamespace(
+            frames=stab_frames, hw=hw, params=req.params, fps=out_fps, cancel=cancel_cb,
+            skips=branch_skips, log=log_note, rect_to_source=b1_geometry.get("rect_to_source"),
+        )
+
+        def run_stabilised(spec: StabilisedBranch) -> None:
+            if spec.branch not in req.branches:
+                return
+            log_step(spec.message, spec.progress)
+            with stage(spec.stage) as st:
+                artifacts.extend(guarded(spec.branch, [], spec.run, ctx, branches_root / spec.out_dir))
             log_note(st.summary())
+
+        run_stabilised(B2_BRANCH)
 
         cand_for_b6: Path | None = None
         cand_frames_for_b6: Any = None
@@ -7857,13 +7971,12 @@ def execute_job(job_id: str, req: RunRequest) -> None:
 
         if "B4_MULTIFRAME_SR" in req.branches:
             log_step("Running B4 Multi-Frame 2× Temporal Video Restoration...", 68)
-            sr_input_frames = rpca_vid_frames if need_rpca else stab_frames
             # B3 runs first: if it produced the B6 candidate, B4's store is not needed; if B3 was not
             # selected or failed (guarded), B4 is the candidate and must keep its frames for the coherence video.
             keep_b4 = want_b6 and (b6_pick == "b4" or (b6_pick == "auto" and cand_for_b6 is None))
             with stage("B4 multi-frame restoration") as st:
                 b4_res, sr_vid_frames = guarded("B4_MULTIFRAME_SR", ([], None), run_b4_multiframe_sr,
-                    sr_input_frames,
+                    rpca_vid_frames,
                     branches_root / "B4_multiframe_sr",
                     req.params,
                     fps=out_fps,
@@ -7879,7 +7992,6 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 cand_frames_for_b6 = sr_vid_frames
                 cand_label = "B4_SR"
 
-        branch_skips: list[dict[str, Any]] = []  # a branch that ran but wrote nothing, with why
         b5_sampled_idx: list[int] | None = None  # source frames B5 actually processed (None = all/aligned)
         if "B5_WINDOWSEAT" in req.branches:
             log_step("Running B5 WindowSeat DiT Dereflection Video [EXPLORATORY]...", 78)
@@ -7911,91 +8023,8 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                     cand_label = "B5_WindowSeat"
                     b5_sampled_idx = (b5_res[0].get("metrics") or {}).get("sampled_indices")
 
-        if "B7_SPECTRAL_CHROMA" in req.branches:
-            log_step("Computing B7 Spectral Chroma & Decorrelation Stretch...", 81)
-            with stage("B7 spectral chroma") as st:
-                artifacts.extend(
-                    guarded("B7_SPECTRAL_CHROMA", [], run_b7_spectral_chroma,
-                        stab_frames,
-                        branches_root / "B7_spectral_chroma",
-                        req.params,
-                        fps=out_fps,
-                        cancel_check=cancel_cb,
-                    )
-                )
-            log_note(st.summary())
-
-        if "B8_GHOST_DECONV" in req.branches:
-            log_step("Computing B8 Glass Ghosting Wiener Deconvolution...", 83)
-            with stage("B8 ghost deconvolution") as st:
-                artifacts.extend(
-                    guarded("B8_GHOST_DECONV", [], run_b8_ghost_deconv,
-                        stab_frames,
-                        branches_root / "B8_ghost_deconv",
-                        req.params,
-                        fps=out_fps,
-                        cancel_check=cancel_cb,
-                        skips=branch_skips,
-                        log=log_note,
-                    )
-                )
-            log_note(st.summary())
-
-        if "B9_LENS_GLINT" in req.branches:
-            log_step("Running B9 Lens Glint & Dark-Cavity Anomaly Detector...", 85)
-            with stage("B9 lens glint") as st:
-                artifacts.extend(
-                    guarded("B9_LENS_GLINT", [], run_b9_lens_glint,
-                        stab_frames,
-                        branches_root / "B9_lens_glint",
-                        req.params,
-                        fps=out_fps,
-                        cancel_check=cancel_cb,
-                        rect_to_source=b1_geometry.get("rect_to_source"),
-                    )
-                )
-            log_note(st.summary())
-
-        if "B10_TEMPORAL_AMP" in req.branches:
-            log_step("Running B10 Eulerian Micro-Motion & Flicker Amplifier...", 86)
-            with stage("B10 temporal amplification") as st:
-                artifacts.extend(
-                    guarded("B10_TEMPORAL_AMP", [], run_b10_temporal_amp,
-                        stab_frames,
-                        branches_root / "B10_temporal_amp",
-                        req.params,
-                        fps=out_fps,
-                        cancel_check=cancel_cb,
-                    )
-                )
-            log_note(st.summary())
-
-        if "B11_DARK_ENVELOPE" in req.branches:
-            log_step("Computing B11 low-percentile dark envelope...", 87)
-            with stage("B11 dark envelope") as st:
-                artifacts.extend(
-                    guarded("B11_DARK_ENVELOPE", [], run_b11_dark_envelope,
-                        stab_frames,
-                        branches_root / "B11_dark_envelope",
-                        req.params,
-                        cancel_check=cancel_cb,
-                    )
-                )
-            log_note(st.summary())
-
-        if "B12_IR_CHANNEL_ISO" in req.branches:
-            log_step("Computing B12 near-IR / channel isolation...", 88)
-            with stage("B12 IR channel isolation") as st:
-                artifacts.extend(
-                    guarded("B12_IR_CHANNEL_ISO", [], run_b12_ir_channel,
-                        stab_frames,
-                        branches_root / "B12_ir_channel",
-                        req.params,
-                        fps=out_fps,
-                        cancel_check=cancel_cb,
-                    )
-                )
-            log_note(st.summary())
+        for spec in STABILISED_BRANCHES:
+            run_stabilised(spec)
 
         hallucination_ratio: float | None = None  # None = not computed (B6 not run or failed), never 0.0
         per_frame_ratios: list[float] = []
@@ -8075,20 +8104,11 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                     None,
                 )
 
-            # Priority: B1 RPCA > B3 > B4 > B7-B10 > B2 flow > B5 (exploratory, keeps its own banner).
-            extra_vid = _vid_of({"B7_SPECTRAL_CHROMA", "B8_GHOST_DECONV", "B9_LENS_GLINT", "B10_TEMPORAL_AMP"})
-            b4_vid = _vid_of({"B4_MULTIFRAME_SR"})
-            b5_vid = _vid_of({"B5_WINDOWSEAT"})
-            right_vid = (
-                rpca_vid if rpca_vid.exists() else
-                ret_vid if ret_vid.exists() else
-                b4_vid if b4_vid is not None else
-                extra_vid if extra_vid is not None else
-                flow_vid if flow_vid.exists() else
-                b5_vid if b5_vid is not None else
-                flow_vid
-            )
-            if right_vid.exists():
+            # B1, B3 and B2 write several files; these are the ones to compare. Others: the branch's own artifact.
+            named = {"B1_HOMOGRAPHY_RPCA": rpca_vid, "B3_RETINEXFORMER": ret_vid, "B2_OPTICAL_FLOW": flow_vid}
+            candidates = (named[b] if b in named else _vid_of({b}) for b in COMPARISON_PRIORITY)
+            right_vid = next((v for v in candidates if v is not None and v.exists()), None)
+            if right_vid is not None:
                 log_step("Encoding Synchronized Comparison Video...", 97)
                 with stage("comparison video") as st:
                     vid_art = guarded("OUT_COMPOSITE_VID", None, build_comparison_video,
@@ -8097,6 +8117,10 @@ def execute_job(job_id: str, req: RunRequest) -> None:
                 log_note(st.summary())
                 if vid_art:
                     artifacts.append(vid_art)
+            else:
+                text = "no selected branch wrote a video that can be compared with the stabilised mirror"
+                log_note(f"OUT_COMPOSITE_VID produced no output: {text}.")
+                branch_skips.append({"branch": "OUT_COMPOSITE_VID", "reason": "no_comparable_video", "reason_text": text})
 
         announce_finished_branches()
         manifest_artifacts = []
@@ -8114,65 +8138,12 @@ def execute_job(job_id: str, req: RunRequest) -> None:
             )
             log_note(integrity["summary"])
         integrity["sha256_at_job_end"] = _final_source_sha
-        manifest = {
-            "run_id": req.run_id,
-            "job_id": job_id,
-            "created_utc": datetime.now(timezone.utc).isoformat(),
-            "version": APP_VERSION,
-            "environment": collect_environment_info(),
-            "manifest_schema": MANIFEST_SCHEMA,
-            "mode": "preview" if preview else "forensic",
-            "source_mode": "upload",
-            "source_file": video_path.name,
-            # The bytes the job started from (equal to the upload hash when verified). A change during
-            # the job is recorded in source_integrity and never replaces this value.
-            "source_sha256": integrity["sha256_at_job_start"],
-            "source_integrity": integrity,
-            # How completely the source was decoded; decode_warning is set when frames are missing.
-            "source_decode": source_decode,
-            "branch_errors": branch_errors,
-            "branch_skips": branch_skips,
-            "warnings": b1_warnings,
-            "time_range_sec": {
-                "start": req.start_sec,
-                "end": req.end_sec,
-                "frame_step": max(1, min(30, int(req.params.get("frame_step", 1)))),
-                "sampling_mode": str(req.params.get("sampling_mode", "step")),
-                "output_fps": round(float(out_fps), 2),
-            },
-            "output_fps": round(float(out_fps), 2),
-            "source_fps_hint": req.params.get("source_fps"),
-            "source_fps_origin": req.params.get("source_fps_origin"),
-            "roi_quad": req.roi_quad,
-            "mask_outside_roi": req.mask_outside_roi,
-            "case": {"case_id": req.case_id, "examiner": req.examiner},
-            "selected_branches": req.branches,
-            "parameters": req.params,
-            "hardware": hw,
-            "metrics": {
-                "unverified_edge_fraction": hallucination_ratio,
-                "per_frame_unverified_edge_fraction": per_frame_ratios,
-            },
-            "engine_notes": ENGINE_NOTES,
-            "resource_usage": {
-                "note": (
-                    "Private (anonymous) resident memory of the server process, sampled every 0.1 s; "
-                    "process-wide, so concurrent jobs are included. File-backed frame stores are "
-                    "page cache and not counted."
-                ),
-                "peak_private_mb": monitor.overall_peak_mb(),
-                "stages": monitor.stages,
-                "frame_stores": planner.decisions,
-            },
-            "bundle_layout": BUNDLE_LAYOUT,
-            "artifacts": manifest_artifacts,
-        }
-        if preview:
-            manifest["preview_note"] = PREVIEW_NOTE
-            manifest["preview_profile"] = dict(PREVIEW_PROFILE)
-            for art in manifest["artifacts"]:
-                art["tier"] = "EXPLORATORY"
-                art["metrics"] = {**art.get("metrics", {}), "preview": True}
+        manifest = _build_job_manifest(
+            req, job_id, preview=preview, source_name=video_path.name, integrity=integrity,
+            source_decode=source_decode, branch_errors=branch_errors, branch_skips=branch_skips,
+            warnings=b1_warnings, out_fps=out_fps, hw=hw, unverified_fraction=hallucination_ratio,
+            per_frame_fractions=per_frame_ratios, monitor=monitor, planner=planner, artifacts=manifest_artifacts,
+        )
         write_json_atomic(job_root / "manifest.json", manifest)
         # The bundle proves its files match this manifest, but only a hash held outside the archive proves the
         # manifest itself was not rewritten; report it so the examiner can record it in their case notes.
@@ -8295,7 +8266,10 @@ app.add_middleware(UploadSizeLimitMiddleware)
 
 @app.middleware("http")
 async def api_token_guard(request: Request, call_next: Any) -> Any:
-    if API_TOKEN and request.url.path.startswith("/api/") and request.method != "OPTIONS":
+    # The page at "/" stays open (the token is typed into it). The API and its generated documentation do not.
+    path = request.url.path
+    protected = path.startswith(("/api/", "/docs", "/redoc")) or path == "/openapi.json"
+    if API_TOKEN and protected and request.method != "OPTIONS":
         provided = request.headers.get("X-MirrorLab-Token", "")
         if not provided:
             auth = request.headers.get("Authorization", "")
@@ -8494,6 +8468,8 @@ def health() -> dict[str, Any]:
         "hardware": probe_hardware(),
         "disk_free_gb": round(free / (1024**3), 2) if free is not None else None,
         "disk_reserve_gb": round(DISK_RESERVE_BYTES / (1024**3), 2),
+        "max_concurrent_jobs": JOB_SLOTS,
+        "max_runs_gb": MAX_RUNS_GB,
     }
 
 
@@ -9213,12 +9189,34 @@ def api_list_runs() -> dict[str, Any]:
             continue
         total_bytes += sz
         src_files = sorted(p.name for p in (child / "00_source").glob("*") if p.is_file())
+        manifest_path = child / "manifest.json"
+        has_manifest = manifest_path.is_file()
+        run_mode: str | None = None
+        case_id: str | None = None
+        examiner: str | None = None
+        if has_manifest:
+            try:
+                man_data = json.loads(manifest_path.read_text(encoding="utf-8"))
+                if isinstance(man_data, dict):
+                    if isinstance(man_data.get("mode"), str):
+                        run_mode = man_data["mode"]
+                    case_obj = man_data.get("case")
+                    if isinstance(case_obj, dict):
+                        if isinstance(case_obj.get("case_id"), str):
+                            case_id = case_obj["case_id"]
+                        if isinstance(case_obj.get("examiner"), str):
+                            examiner = case_obj["examiner"]
+            except Exception:
+                pass
         runs.append(
             {
                 "run_id": child.name,
                 "source_file": src_files[0] if src_files else None,
                 "size_mb": round(sz / (1024**2), 2),
-                "has_manifest": (child / "manifest.json").is_file(),
+                "has_manifest": has_manifest,
+                "mode": run_mode,
+                "case_id": case_id,
+                "examiner": examiner,
                 "active": _is_run_active(child.name),
                 "modified_utc": mtime,
             }
@@ -9338,7 +9336,8 @@ def _public_artifact(run_id: str, file_path: str) -> Path:
         raise HTTPException(status_code=404, detail="Artifact not found.")
     # Internal working files are not artifacts: scratch stores, B5 raw/unstamped frames, B5 input
     # sequences, in-progress writes and dot-files, and the original source (it leaves via the bundle).
-    rel_parts = target.relative_to(run_root).parts
+    # Lower-cased: on a case-insensitive filesystem "00_SOURCE" opens the same folder as "00_source".
+    rel_parts = tuple(part.lower() for part in target.relative_to(run_root).parts)
     if (
         any(part in INTERNAL_ARTIFACT_DIRS or part.startswith(".") or part.endswith(".part") for part in rel_parts)
         or rel_parts[0] == "00_source"

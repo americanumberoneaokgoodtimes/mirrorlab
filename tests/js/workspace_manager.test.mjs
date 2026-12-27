@@ -81,6 +81,18 @@ test('the list shows each run with Load / Bundle / Delete, badges, and a source 
   assert.equal(els['ws-quota-bar'].style.width, '25%');
 });
 
+test('every button on a listed row runs its click handler without throwing', async () => {
+  const { ctx, els } = setup();
+  ctx.openRemoteWorkspace = async () => {};
+  ctx.downloadWorkspaceBundle = async () => {};
+  ctx.deleteRemoteRunById = async () => true;
+  ctx.refreshWorkspaceList = () => {};
+  ctx.renderWorkspaceList(RUNS);
+  const buttons = els['ws-list'].all().filter((e) => e.tag === 'button');
+  assert.ok(buttons.length >= 6, 'Load, Bundle and Delete for both runs');
+  for (const b of buttons) await b.listeners.click({ stopPropagation() {}, preventDefault() {} });
+});
+
 test('outside Python mode the list is empty and says why', async () => {
   const { ctx, els } = setup({ engineMode: 'browser' });
   await ctx.refreshWorkspaceList();
