@@ -4,32 +4,29 @@ import vm from 'node:vm';
 
 const html = () => fs.readFileSync(new URL('../../index.html', import.meta.url), 'utf8');
 
-// [start, end) of the text between the backticks of the CV_WORKER_SOURCE template.
+// [start, end) of the worker script inside <template id="cv-worker-template">.
 function workerSpan(h) {
-  const marker = 'const CV_WORKER_SOURCE = `';
+  const marker = '<template id="cv-worker-template"><script>';
   const at = h.indexOf(marker);
-  if (at < 0) throw new Error('CV_WORKER_SOURCE not found in index.html');
-  let i = at + marker.length;
-  while (h[i] !== '`') { if (h[i] === '\\') i++; i++; }
-  return [at + marker.length, i];
+  if (at < 0) throw new Error('cv-worker-template not found in index.html');
+  const start = at + marker.length;
+  return [start, h.indexOf('</script>', start)];
 }
 
 const makeContext = (extra) => vm.createContext({
   console, performance, TextEncoder, TextDecoder, Blob, URL, setTimeout, clearTimeout, ...extra,
 });
 
-/** The worker's source text exactly as the browser builds the Blob (template literal evaluated). */
+/** The worker's source text exactly as the browser builds the Blob (the template script's textContent). */
 export function workerSourceText() {
   const h = html();
   const [a, b] = workerSpan(h);
-  return vm.runInNewContext('`' + h.slice(a, b) + '`');
+  return h.slice(a, b);
 }
 
 /** The browser CV engine: the worker's functions are properties of the returned context. */
 export function loadWorker() {
-  const h = html();
-  const [a, b] = workerSpan(h);
-  const src = vm.runInNewContext('`' + h.slice(a, b) + '`');
+  const src = workerSourceText();
   const ctx = makeContext({ self: { postMessage() {} }, postMessage() {}, navigator: {} });
   vm.runInContext(src, ctx, { filename: 'cv-worker.js' });
   return ctx;
@@ -71,11 +68,10 @@ function cutDeclaration(script, name) {
  */
 export function loadPage(...names) {
   const h = html();
-  const [a, b] = workerSpan(h);
-  const start = h.indexOf("'use strict';", h.lastIndexOf('<script>', a));
-  const end = h.indexOf('</script>', b);
-  // The worker template is blanked so its functions cannot be mistaken for page functions.
-  const script = h.slice(start, a) + h.slice(b, end);
+  // The page script is the one after the worker template, so worker functions cannot be mistaken for page functions.
+  const [, b] = workerSpan(h);
+  const start = h.indexOf("'use strict';", h.indexOf('<script>', b));
+  const script = h.slice(start, h.indexOf('</script>', start));
   const cuts = names.map((name) => cutDeclaration(script, name)).sort((x, y) => x.at - y.at);
   const ctx = makeContext();
   const expose = names.map((n) => `globalThis[${JSON.stringify(n)}] = ${n};`);

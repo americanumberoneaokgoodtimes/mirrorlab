@@ -24,7 +24,7 @@ Import the helpers with `from conftest import run_job, write_video`.
 
 ## Page (`js/harness.mjs`)
 
-- `loadWorker()`: evaluates `CV_WORKER_SOURCE`; its functions are properties of the returned context.
+- `loadWorker()`: evaluates the worker script from `<template id="cv-worker-template">`; its functions are properties of the returned context.
 - `loadPage(...names)`: cuts the named `function` / `const` declarations out of the page script and
   returns a context holding them. Set stubs such as `state` or `$` on the context before calling.
 
